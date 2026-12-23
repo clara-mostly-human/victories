@@ -57,6 +57,7 @@ pub struct Ways {
     pub ahead: u32,
     pub join: u32,
     pub known: u32,
+    pub pull: f32,
 }
 
 struct Store {
@@ -251,6 +252,7 @@ fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
     seat.store.flow.ahead_of(ways.ahead);
     seat.store.flow.under_way(ways.waiting);
     seat.store.flow.joining(ways.join);
+    seat.store.flow.pulling(ways.pull);
     if seat.store.flow.lost() {
         seat.kept = false;
         if !seat.store.flow.recover() {
@@ -269,7 +271,9 @@ impl Seat {
 
     /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
     /// from there when the game went into it. With `Nothing` the search without the setting is next.
-    pub fn search(&mut self, e: &Engine, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
+    /// `net`: the network for the processor, for `PvConfig::odds`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>) -> Result<Found, Nothing> {
         let (map, kept, out) = (self.map, self.kept, self.out);
         let stamp = self.stamped();
         let flow = &mut self.store.flow;
@@ -292,7 +296,7 @@ impl Seat {
             }
         }
         let before = flow.visits();
-        let whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s })).is_ok();
+        let whole = flow.run(lines, until, out, Some(&Lead { e, cfg, root: s, net })).is_ok();
         let lines = flow.visits().saturating_sub(before);
         if !whole {
             self.folder.stalled(&e.map.name);

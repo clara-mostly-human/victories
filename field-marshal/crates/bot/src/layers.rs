@@ -6,10 +6,16 @@
 //! cores, `layers_deep`: the ticks gone through with the real waits.
 
 use crate::policy::Playbook;
+use crate::tracker::Tracker;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
+use victris_engine::movemap::{turn_of, GOS};
+use victris_engine::route::{Ask, Route};
 use victris_engine::state::State;
+use victris_engine::stayout::go_of;
+use victris_engine::turn::AttackIn;
 use victris_engine::{Engine, RawTurn};
 use victris_exact::layers::Layers;
 
@@ -38,17 +44,51 @@ pub fn work_out(pb: &Playbook, e: &Engine) -> Option<&'static Layers> {
     }).as_ref()
 }
 
+/// VICTRIS_LAYERS_RECORD=DIR: what every layer said of every move, a line a turn, a file a match and seat.
+fn record() -> Option<&'static String> {
+    static RECORD: OnceLock<Option<String>> = OnceLock::new();
+    RECORD.get_or_init(|| std::env::var("VICTRIS_LAYERS_RECORD").ok()).as_ref()
+}
+
+fn note(dir: &str, e: &Engine, seed: i64, me: usize, line: &Value) {
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/{}-{seed}-{me}.jsonl", e.map.name));
+    if let Err(why) = file.and_then(|mut f| writeln!(f, "{line}")) {
+        eprintln!("layers: no record: {why}");
+    }
+}
+
 /// Our turn in `s` and what the tactics and the nudge make of it, in hp. None: no tables for the map, or not read yet.
 pub fn turn(pb: &Playbook, e: &Engine, s: &State, me: usize, seed: i64, ms: u32) -> Option<(RawTurn, f32)> {
     let l = slot(pb, e).get()?.as_ref()?;
     let p = l.turn(s, me, ms.min(pb.layers_ms) as f64 / 1e3, pb.layers_threads)?;
-    // VICTRIS_LAYERS_RECORD=DIR: what every layer said of every move, a line a turn, a file a match and seat
-    static RECORD: OnceLock<Option<String>> = OnceLock::new();
-    if let Some(dir) = RECORD.get_or_init(|| std::env::var("VICTRIS_LAYERS_RECORD").ok()) {
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/{}-{seed}-{me}.jsonl", e.map.name));
-        if let Err(why) = file.and_then(|mut f| writeln!(f, "{}", l.record(s, me, &p))) {
-            eprintln!("layers: no record: {why}");
-        }
+    if let Some(dir) = record() {
+        note(dir, e, seed, me, &l.record(s, me, &p));
     }
     Some((p.turn, p.found.list.first()?.total()))
+}
+
+/// At how many of the places the other can be the end of a way is looked at.
+const PLACES: usize = 160;
+
+/// The turn in place of `had` with the other out of sight: the first move of the best way (`dark::routes`), with the attack of `had` where it can be made from there.
+/// None: `layers_unseen` is off, or there are no tables or no picture of the other.
+pub fn unseen(t: &Tracker, pb: &Playbook, s: &State, had: &RawTurn) -> Option<RawTurn> {
+    let (e, me) = (&t.engine, t.me);
+    let (l, d) = (slot(pb, e).get().filter(|_| !pb.layers_unseen.is_empty())?.as_ref()?, t.dark.as_ref()?);
+    let began = std::time::Instant::now();
+    let afar = l.afar(s, me, d.their_power() - s.tick);
+    let turns: Vec<RawTurn> = (0..GOS).map(turn_of).collect();
+    let routes = crate::dark::routes(t, s, &turns, &Ask { worth: &afar.worth(), of: PLACES })?;
+    let brings = |x: &Route| x.gain - x.danger;
+    let go = (0..GOS).filter(|g| routes[*g].is_some()).max_by(|a, b| brings(routes[*a].as_ref().unwrap()).total_cmp(&brings(routes[*b].as_ref().unwrap())))?;
+    if let Some(dir) = record() {
+        let ways: Vec<_> = routes.iter().enumerate().filter_map(|(g, x)| x.as_ref().map(|x| json!({ "go": g, "gain": x.gain, "danger": x.danger, "end": x.way.last().map(|w| w.0) }))).collect();
+        note(dir, e, t.seed, me, &json!({ "tick": s.tick, "seat": me, "hidden": true, "had": go_of(had), "played": go, "ways": ways, "power": d.their_power() - s.tick, "ms": began.elapsed().as_millis() as u64 }));
+    }
+    let with = RawTurn { attack: had.attack, ..turns[go] };
+    let AttackIn::Named { attack, .. } = had.attack else { return Some(with) };
+    let (mut n, mut both) = (*s, [turn_of(0); 2]);
+    both[me] = with;
+    e.step(&mut n, &both);
+    Some(if n.fighters[me].cd_attack[attack as usize] > 0 { with } else { turns[go] })
 }

@@ -50,8 +50,9 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
     let hidden = PV_GUESS_STATS[0].load(Relaxed);
     for (map, seed) in [("columns-21", 11), ("pillars-21", 12), ("arena-21", 13)] {
         let before = counts();
-        // (on one map with all ways to a position sharing it)
-        let joined = Playbook { tree_pv_flow_join: 1, ..with.clone() };
+        // (on one map with all ways to a position sharing it, and every attack there is at a fighter out of sight)
+        let joined = Playbook { tree_pv_flow_join: 1, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_frost: true, tree_pv_unseen_lead: true, tree_pv_unseen_lanes: true, ..with.clone() };
+        assert_eq!((joined.corner_for(0, map), with.corner_for(0, map)), ([3; 2], [0; 2]));
         let with = if map == "pillars-21" { &joined } else { &with };
         let g = play(&Engine::shipped(map), seed, [with, with]);
         let after = counts();
@@ -80,7 +81,7 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
 
     // a network that decides every tick out of sight: from the first one on, with all the shots, and while we can't act too
     let before = counts();
-    let own = Playbook { tree_pv_open: true, tree_pv_carry: true, tree_pv_unseen_lead: true, tree_pv_fog_ticks: 1000, tree_pv_corner_shots: true, tree_pv_wall_shots: true, track_unseen: true, tree_pv_flow_out: 1, ..with.clone() };
+    let own = Playbook { tree_pv_open: true, tree_pv_carry: true, tree_pv_unseen_lead: true, tree_pv_fog_ticks: 1000, tree_pv_corner_shots: true, tree_pv_wall_shots: true, tree_pv_unseen_lanes: true, tree_pv_unseen_odds: 2, track_unseen: true, tree_pv_flow_out: 1, ..with.clone() };
     let g = play(&Engine::shipped("columns-21"), 15, [&own, &own]);
     let searches = counts()[0] - before[0];
     println!("every tick: {} ticks, {searches} searches", g.ticks);

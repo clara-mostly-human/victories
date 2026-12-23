@@ -11,6 +11,11 @@
 //! it takes, is worked out once for a map (`Still`). On the board only the ticks until then are gone through, over the
 //! places the two can be in by then.
 
+#[path = "ahead.rs"]
+pub mod ahead;
+#[path = "eight.rs"]
+mod eight;
+
 use crate::geom::chebyshev;
 use crate::habits::{self, Odds};
 use crate::map::PadKind;
@@ -202,6 +207,11 @@ impl<'a> Crossing<'a> {
     /// The number the other has a position by where we are on home `h` and it is on tile `b`, `waits`: ours and its.
     pub(crate) fn from_there(&self, h: usize, waits: (usize, usize), b: usize) -> usize {
         self.number((b, waits.1), (self.m.place(self.m.homes[h]), waits.0))
+    }
+
+    /// The odds of the moves of fighter `i` of `s` over the whole map.
+    pub fn odds(&self, e: &Engine, s: &State, i: usize) -> Odds {
+        Odds::new(self.facts, e, s, i, &self.habits)
     }
 
     /// The waits `s` can lead to: `who` are the fighters, the seeker first. None of either: those of the map alone.
@@ -993,6 +1003,17 @@ impl Crossing<'_> {
         let (a2, b2) = self.meet(a, b, ours, theirs);
         let k = l.places[0][1].at[a2 * w + wa2] as usize * l.places[1][1].list.len() + l.places[1][1].at[b2 * w + wb2] as usize;
         (FADE * l.hp[0][k], l.go[0][k] == START)
+    }
+
+    /// What each first move of the seeker's is worth against the other's by its odds, in hp.
+    pub fn firsts(&self, l: &Look) -> [Option<f32>; GOS] {
+        let (n, (a, wa), (b, wb)) = (self.m.tiles.len(), l.places[0][0].list[0], l.places[1][0].list[0]);
+        let (a, b, can) = (a as usize, b as usize, l.feet.can[wb as usize]);
+        std::array::from_fn(|go| {
+            self.moves(&l.feet, 0, 0, a, wa as usize).find(|x| x.0 == go)?;
+            let odds = &l.odds[self.seen(a, b, go)];
+            Some(self.moves(&l.feet, 1, 0, b, wb as usize).map(|(g, _)| if can == 0 { 1.0 } else { odds[(can * GOS + g) * n + b] } * self.after(l, go, g)).sum())
+        })
     }
 
     /// The seeker's best first move by what it expects to get into, over the other's moves by their odds, and what that is.

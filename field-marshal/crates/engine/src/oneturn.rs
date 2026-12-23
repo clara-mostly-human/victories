@@ -11,6 +11,7 @@ use crate::shots::Danger;
 use crate::crossing::{kind, Cell, Crossing, Feet, Places, Target, FADE, NONE};
 use crate::geom::{chebyshev, DIR_VEC, P};
 use crate::healths::Missing;
+use crate::late::Late;
 use crate::habits::{may, ARMED, FAR, FEET, KINDS};
 use crate::map::PadKind;
 use crate::movemap::facts::Facts;
@@ -165,10 +166,10 @@ struct Pass {
 /// gun, push and frost still bring that have not been used by then, and theirs.
 type Worth = [f32; 8];
 
-fn ours_of(x: &Worth) -> f32 {
+pub(super) fn ours_of(x: &Worth) -> f32 {
     x[0] + x[2] + x[3] + x[4]
 }
-fn theirs_of(x: &Worth) -> f32 {
+pub(super) fn theirs_of(x: &Worth) -> f32 {
     x[1] + x[5] + x[6] + x[7]
 }
 
@@ -242,6 +243,22 @@ impl Kept {
     }
 }
 
+/// What `OnePass::there` reads the tables with at the beginning of a tick.
+pub(super) struct Then<'a> {
+    begins: i32,
+    settled: &'a Mix,
+    /// the tables of the end of the game, and how the settled ones are read with nobody powered
+    closing: Option<(&'a Late, Mix)>,
+    /// the power pads and the health pads that count
+    coming: Vec<Coming>,
+    lying: Vec<usize>,
+    missing: Option<&'a Missing>,
+    /// what the zone leaves of the health pads' worth, for us and for them by place
+    visits: Option<&'a [Vec<f32>; 2]>,
+    /// how much more the hits of the two are
+    pay: [f32; 2],
+}
+
 /// What the places after some ticks are worth (`OnePass::ends`).
 pub struct Ends<'a> {
     o: &'a OnePass<'a>,
@@ -264,7 +281,7 @@ pub struct Ends<'a> {
 const WAITS: usize = 16;
 
 /// Which of the tables' waits comes nearest to one, by step, dash and held.
-fn near_waits(m: &MoveMap) -> Vec<u8> {
+pub(super) fn near_waits(m: &MoveMap) -> Vec<u8> {
     let find = |ok: &dyn Fn(&Wait) -> bool| m.waits.iter().position(|w| ok(w));
     let one = |k: usize| {
         let w = Wait { step: (k / WAITS / WAITS) as i32, dash: (k / WAITS % WAITS) as i32, held: (k % WAITS) as i32 };
@@ -276,8 +293,12 @@ fn near_waits(m: &MoveMap) -> Vec<u8> {
 
 /// The place of a fighter that stands there and waits so. `waits`: `near_waits`.
 fn near_place(m: &MoveMap, waits: &[u8], at: P, w: Wait) -> (u16, u8) {
-    let k = [w.step, w.dash, w.held].iter().fold(0, |k, v| k * WAITS + (*v).clamp(0, WAITS as i32 - 1) as usize);
-    (m.place(m.tile_at(at)) as u16, waits[k])
+    (m.place(m.tile_at(at)) as u16, wait_nr(waits, w))
+}
+
+/// Which of the tables' waits this one is taken for.
+pub(super) fn wait_nr(waits: &[u8], w: Wait) -> u8 {
+    waits[[w.step, w.dash, w.held].iter().fold(0, |k, v| k * WAITS + (*v).clamp(0, WAITS as i32 - 1) as usize)]
 }
 
 impl Ends<'_> {
@@ -335,8 +356,14 @@ impl OnePass<'_> {
         }
         // (all as deep as the deepest)
         let least = if self.own == 2 { runs.iter().map(|r| self.blast(&r.1, x)).max().unwrap_or(0) } else { 0 };
-        let one = |r: &Run| self.run(e, s, r, least, x, replies, habit, &strikes);
-        if threads > 1 { std::thread::scope(|sc| runs.iter().map(|r| sc.spawn(move || one(r))).collect::<Vec<_>>().into_iter().flat_map(|h| h.join().unwrap()).collect()) } else { runs.iter().flat_map(one).collect() }
+        // (the other moves without knowing which weapon we use this very turn, so its odds are those of the turn without one)
+        let plain = self.leads(e, &runs[0].1, x, None, least);
+        let known = self.blind.then(|| self.answers(&plain, replies, habit));
+        let first = self.run(e, s, &runs[0], least, x, replies, habit, &strikes, known.as_deref(), Some(plain));
+        let one = |r: &Run| self.run(e, s, r, least, x, replies, habit, &strikes, known.as_deref(), None);
+        let others = &runs[1..];
+        let others: Vec<Way> = if threads > 1 { std::thread::scope(|sc| others.iter().map(|r| sc.spawn(move || one(r))).collect::<Vec<_>>().into_iter().flat_map(|h| h.join().unwrap()).collect()) } else { others.iter().flat_map(one).collect() };
+        first.into_iter().chain(others).collect()
     }
 
     /// Where setups would be started this turn (`started`).
@@ -435,7 +462,9 @@ impl OnePass<'_> {
         replies.iter().zip(odds).map(|(r, q)| (r.0, q / all.max(1e-9))).collect()
     }
 
-    fn run(&self, e: &Engine, s: &State, (attack, then, aim, moves): &Run, least: usize, x: usize, replies: &[(usize, f32)], habit: &[(usize, f32)], strikes: &[Option<Strike>; 2]) -> Vec<Way> {
+    /// `known`: the odds of the other's moves of this turn; none: as it would answer this very weapon. `leads`: what `OnePass::leads` says, where it is there already.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&self, e: &Engine, s: &State, (attack, then, aim, moves): &Run, least: usize, x: usize, replies: &[(usize, f32)], habit: &[(usize, f32)], strikes: &[Option<Strike>; 2], known: Option<&[(usize, f32)]>, leads: Option<Vec<(usize, Vec<After>)>>) -> Vec<Way> {
         let c = self.c;
         let mean = self.mean_now(e, s, x);
         let icy = aim.map(|_| c.facts.slows(s, 1 - x).first().copied().unwrap_or_default());
@@ -447,8 +476,8 @@ impl OnePass<'_> {
         let more = more(e, waits(s, x, &weapons(e)).1 > 0);
         let now = self.started_now(e, s, x);
         let out = self.ring.as_ref().map_or_else(|| c.zone_out(e, s, x, 0).get(a).copied().unwrap_or(0.0), |r| r.held(s.tick, a));
-        let leads = self.leads(e, then, x, icy, least);
-        let answers = self.answers(&leads, replies, habit);
+        let leads = leads.unwrap_or_else(|| self.leads(e, then, x, icy, least));
+        let answers = known.map_or_else(|| self.answers(&leads, replies, habit), <[_]>::to_vec);
         let replies = &answers[..];
         let leads = if push && self.thrown { self.after_push(e, s, x, leads) } else if push && self.slams { self.after_slam(e, s, x, leads, least) } else { leads };
         leads.into_iter().filter(|x| moves >> x.0 & 1 != 0).map(|(go, after)| {
@@ -533,7 +562,7 @@ impl OnePass<'_> {
                         let (without, n) = (&bare[i * theirs.len() + j], after(*go, *h, AttackIn::Named { attack: attack as u8, target: *aim }));
                         let hp = (without.fighters[x].hp - n.fighters[x].hp) as f32;
                         one[*go] = Blow { hp, slam: hp > 0.0 && wait_of(&n, x).held > wait_of(without, x).held, to: place(n.fighters[x].pos), thrown: thrown(without, &n) };
-                        brings += hp * habit.iter().find(|q| q.0 == *go).map_or(0.0, |q| q.1);
+                        brings += (hp + one[*go].thrown[1]) * habit.iter().find(|q| q.0 == *go).map_or(0.0, |q| q.1);
                         if hp > hits[*go][*h].hp {
                             hits[*go][*h] = one[*go];
                         }
@@ -550,14 +579,20 @@ impl OnePass<'_> {
     }
 
     /// What a push that throws one of the two somewhere else, and holds it there, changes in what we (`x` of `s`) get and what they get, by the settled tables of the
-    /// next tick: from the board without it and the one with it.
+    /// next tick: from the board without it and the one with it. Without `thrown` only what the zone takes from there on, with `shoved`.
     fn throws_to<'t>(&'t self, e: &'t Engine, s: &State, x: usize) -> impl Fn(&State, &State) -> [f32; 2] + 't {
         let mix = self.settled.mix(left(&[x, 1 - x].map(|i| waits(s, i, &weapons(e))), 1));
-        let near = if self.thrown { near_waits(self.c.m) } else { Vec::new() };
+        let ring = self.ring.as_ref().filter(|r| self.shoved && r.on(s.tick));
+        let near = if self.thrown || ring.is_some() { near_waits(self.c.m) } else { Vec::new() };
+        let tick = s.tick;
         move |without, with| {
             let at = |s: &State, i: usize| (s.fighters[i].pos, wait_of(s, i));
-            if !self.thrown || (0..2).all(|i| at(without, i) == at(with, i)) {
+            if (0..2).all(|i| at(without, i) == at(with, i)) {
                 return [0.0; 2];
+            }
+            if !self.thrown {
+                let takes = |s: &State, i: usize| ring.map_or(0.0, |r| { let (place, wait) = near_place(self.c.m, &near, s.fighters[i].pos, wait_of(s, i)); r.from(tick, place as usize, wait as usize) });
+                return [1 - x, x].map(|i| takes(with, i) - takes(without, i));
             }
             // (the weapons as they are after the push at both places)
             let with_now = [x, 1 - x].map(|i| waits(with, i, &weapons(e)));
@@ -617,12 +652,11 @@ impl OnePass<'_> {
         // (what each gets after it goes by the place as it is worth without the push)
         let without = self.leads(e, s, x, None, least);
         let (mean, now) = (self.mean_now(e, s, x), self.started_now(e, s, x));
-        let ours = self.c.m.place(self.c.m.tile_at(s.fighters[x].pos));
         for (go, h, hp, to) in slams {
             let find = |l: &[(usize, Vec<After>)]| l.iter().find(|l| l.0 == go).and_then(|l| l.1.iter().position(|a| a.go == h).map(|k| l.1[k]));
             let (Some(then), Some(after)) = (find(&without), leads.iter_mut().find(|l| l.0 == go).and_then(|l| l.1.iter_mut().find(|a| a.go == h))) else { continue };
             let [g, l] = self.paid.we_start([hp, 0.0], self.paid.rest([then.ours, then.theirs], mean), now);
-            let zone = [self.c.m.place(self.c.m.tile_at(to)), ours].map(|a| self.ring.as_ref().map_or(0.0, |r| r.held(s.tick, a)));
+            let zone = [to, self.c.landing(go, s.fighters[x].pos)].map(|p| self.c.m.place(self.c.m.tile_at(p))).map(|a| self.ring.as_ref().map_or(0.0, |r| r.held(s.tick, a)));
             (after.ours, after.theirs) = (g + zone[0], l + zone[1]);
         }
         leads
@@ -647,14 +681,19 @@ impl OnePass<'_> {
             return 0.0;
         }
         let push = AttackIn::Named { attack: weapons(e)[1] as u8, target: TargetIn::Missing };
-        let lost = |attack: AttackIn, h: usize| {
-            let (mut n, mut turns) = (*s, [turn_of(h); 2]);
-            turns[x] = RawTurn { attack, ..turn_of(go) };
-            e.step(&mut n, &turns);
-            (s.fighters[1 - x].hp - n.fighters[1 - x].hp) as f32
+        let thrown = self.throws_to(e, s, x);
+        // (`after_push` has it already with `thrown`)
+        let brings = |h: usize| {
+            let [without, with] = [AttackIn::None, push].map(|attack| {
+                let (mut n, mut turns) = (*s, [turn_of(h); 2]);
+                turns[x] = RawTurn { attack, ..turn_of(go) };
+                e.step(&mut n, &turns);
+                n
+            });
+            (without.fighters[1 - x].hp - with.fighters[1 - x].hp) as f32 + if self.thrown { 0.0 } else { thrown(&without, &with)[0] }
         };
         let all: f32 = replies.iter().map(|r| r.1).sum();
-        replies.iter().filter(|r| r.1 > 0.0 && !(self.slams && !self.thrown && self.slam(e, s, x, go, r.0).is_some())).map(|(h, q)| q * (lost(push, *h) - lost(AttackIn::None, *h))).sum::<f32>() / all.max(1e-9)
+        replies.iter().filter(|r| r.1 > 0.0 && !(self.slams && !self.thrown && self.slam(e, s, x, go, r.0).is_some())).map(|(h, q)| q * brings(*h)).sum::<f32>() / all.max(1e-9)
     }
 
     /// By each move of fighter `x` and each of the other's: what the position after them is worth to both. `icy`: the tiles a step from which is
@@ -982,48 +1021,77 @@ impl OnePass<'_> {
         let c = self.c;
         let coming: Vec<Coming> = p.coming.iter().filter(|x| x.1.is_none_or(|bit| there & bit != 0)).map(|x| x.0).collect();
         let lying: Vec<usize> = p.lying.iter().filter(|x| x.1.is_none_or(|bit| there & bit != 0)).map(|x| x.0).collect();
-        let (n, w) = (c.m.tiles.len(), c.m.n_waits());
+        let late = [0, 1].map(|side| [0, 1, 2].map(|i| (p.with[side].0[3 + i] as usize).saturating_sub(t)));
+        let then = self.then(p.begins + t as i32, &p.settled, coming, lying, p.missing.as_ref(), p.visits.as_ref(), pay);
         let mut out = Tick::default();
-        let closing = self.closing.as_ref().filter(|x| x.on(p.begins + t as i32)).map(|x| (x, self.settled.mix([0, 0])));
         for (a, wa) in &p.places[0][t].list {
-            let (home, mirror) = c.home[*a as usize];
-            let row = (home * w + p.feet.near[*wa as usize]) * w;
             for (b, wb) in &p.places[1][t].list {
-                let k = (row + p.feet.near[*wb as usize]) * n + c.mirrored[mirror][*b as usize] as usize;
-                let (mut g, mut l) = self.settled.at(k, &p.settled);
                 let seats = [(*a as usize, p.feet.near[*wa as usize]), (*b as usize, p.feet.near[*wb as usize])];
-                if let Some([late, theirs]) = closing.as_ref().and_then(|(x, _)| Some([x.at(c, p.begins + t as i32, seats[0], seats[1])?, x.at(c, p.begins + t as i32, seats[1], seats[0])?])) {
-                    // (what a power-up changes comes on top; what the zone takes after this tick is in these tables, and `beside` adds it to every place)
-                    let plain = self.settled.at(k, &closing.as_ref().unwrap().1);
-                    let zone = seats.map(|x| self.ring.as_ref().map_or(0.0, |r| r.after(p.begins + t as i32 - 1, x.0, x.1)));
-                    (g, l) = ((late + g - plain.0).max(0.0) - zone[1], (theirs + l - plain.1).max(0.0) - zone[0]);
-                }
-                g += p.late.get(*b as usize).copied().unwrap_or(0.0);
+                let k = c.number(seats[0], seats[1]);
+                let mut here = self.there(&then, k, seats, late);
+                here[0] += p.late.get(*b as usize).copied().unwrap_or(0.0);
                 let frozen = [(a, wa), (b, wb)].map(|(tile, wait)| *tile as usize * p.feet.n() + *wait as usize);
-                l += p.frozen[0].get(frozen[0]).copied().unwrap_or(0.0);
-                g += p.frozen[1].get(frozen[1]).copied().unwrap_or(0.0);
-                if let (Some(pads), false) = (&self.pads, coming.is_empty()) {
-                    let more = pads.at(&coming, k, (*a as usize, p.feet.near[*wa as usize]), (*b as usize, p.feet.near[*wb as usize]));
-                    (g, l) = (g + more[0], l + more[1]);
-                }
-                if let (Some(healths), Some(missing), false) = (&self.healths, &p.missing, lying.is_empty()) {
-                    let more = healths.at(&lying, missing, |side| if side == 0 { k } else { c.number(seats[1], seats[0]) }, seats);
-                    let left = p.visits.as_ref().map_or([1.0; 2], |x| [x[0][*a as usize], x[1][*b as usize]]);
-                    (g, l) = (g + left[0] * more[0], l + left[1] * more[1]);
-                }
-                let mut here = [g, l, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-                if self.steady.is_none() {
-                    let places = [(*a as usize * n + *b as usize) * w + p.feet.near[*wb as usize], (*b as usize * n + *a as usize) * w + p.feet.near[*wa as usize]];
-                    for (side, i) in (0..2).flat_map(|s| (0..3).map(move |i| (s, i))) {
-                        let late = (p.with[side].0[3 + i] as usize).saturating_sub(t);
-                        here[2 + 3 * side + i] = pay[side] * self.late(side, i, self.hot.of(side, i, places[side]), late, seats);
-                    }
-                }
+                here[1] += p.frozen[0].get(frozen[0]).copied().unwrap_or(0.0);
+                here[0] += p.frozen[1].get(frozen[1]).copied().unwrap_or(0.0);
                 out.hp.push(here);
                 out.begun.push(self.settled.begins(k, &p.settled));
             }
         }
         out
+    }
+
+    /// What holds for every place the two can be at when tick `begins` begins, for `there`.
+    pub(super) fn then<'p>(&'p self, begins: i32, settled: &'p Mix, coming: Vec<Coming>, lying: Vec<usize>, missing: Option<&'p Missing>, visits: Option<&'p [Vec<f32>; 2]>, pay: [f32; 2]) -> Then<'p> {
+        let closing = self.closing.as_ref().filter(|x| x.on(begins)).map(|x| (x, self.settled.mix([0, 0])));
+        Then { begins, settled, closing, coming, lying, missing, visits, pay }
+    }
+
+    /// What the settled tables say of a position (`k`: its number, `seats`: our place and wait, theirs), without what the zone takes: what we get and they, and what the
+    /// weapons change in it that load for `late` ticks more, ours and theirs.
+    pub(super) fn there(&self, p: &Then, k: usize, seats: [(usize, usize); 2], late: [[usize; 3]; 2]) -> [f32; 8] {
+        let (c, [(a, wa), (b, wb)]) = (self.c, seats);
+        let (mut g, mut l) = self.settled.at(k, p.settled);
+        if let Some((closing, plain)) = &p.closing {
+            if let (Some(ours), Some(theirs)) = (closing.at(c, p.begins, seats[0], seats[1]), closing.at(c, p.begins, seats[1], seats[0])) {
+                // (what a power-up changes comes on top; what the zone takes after this tick is in these tables, and whoever asks adds it to every place)
+                let plain = self.settled.at(k, plain);
+                let zone = seats.map(|x| self.ring.as_ref().map_or(0.0, |r| r.after(p.begins - 1, x.0, x.1)));
+                (g, l) = ((ours + g - plain.0).max(0.0) - zone[1], (theirs + l - plain.1).max(0.0) - zone[0]);
+            }
+        }
+        if let (Some(pads), false) = (&self.pads, p.coming.is_empty()) {
+            let more = pads.at(&p.coming, k, seats[0], seats[1]);
+            (g, l) = (g + more[0], l + more[1]);
+        }
+        if let (Some(healths), Some(missing), false) = (&self.healths, p.missing, p.lying.is_empty()) {
+            let more = healths.at(&p.lying, missing, |side| if side == 0 { k } else { c.number(seats[1], seats[0]) }, seats);
+            let left = p.visits.map_or([1.0; 2], |x| [x[0][a], x[1][b]]);
+            (g, l) = (g + left[0] * more[0], l + left[1] * more[1]);
+        }
+        let mut here = [g, l, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        if self.steady.is_none() {
+            let (n, w) = (c.m.tiles.len(), c.m.n_waits());
+            let places = [(a * n + b) * w + wb, (b * n + a) * w + wa];
+            for (side, i) in (0..2).flat_map(|s| (0..3).map(move |i| (s, i))) {
+                here[2 + 3 * side + i] = p.pay[side] * self.late(side, i, self.hot.of(side, i, places[side]), late[side][i], seats);
+            }
+        }
+        here
+    }
+
+    /// What the settled table says of the position as it is, for us and for them, and what our gun, push and frost and theirs change in it by how long they load.
+    pub fn parts(&self, e: &Engine, s: &State, x: usize) -> [[f32; 4]; 2] {
+        let c = self.c;
+        let feet = c.feet_of(e, s, [x, 1 - x]);
+        let with = [x, 1 - x].map(|i| waits(s, i, &weapons(e)));
+        let seats = [x, 1 - x].map(|i| (c.m.place(c.m.tile_at(s.fighters[i].pos)), feet.near[feet.waits.iter().position(|w| *w == wait_of(s, i)).unwrap()]));
+        let ((a, wa), (b, wb), n, w) = (seats[0], seats[1], c.m.tiles.len(), c.m.n_waits());
+        let (g, l) = self.settled.at(c.number(seats[0], seats[1]), &self.settled.mix(left(&with, 0)));
+        let places = [(a * n + b) * w + wb, (b * n + a) * w + wa];
+        [(0, g), (1, l)].map(|(side, table)| {
+            let late = |i: usize| more(e, with[side].1 > 0) * self.late(side, i, self.hot.of(side, i, places[side]), with[side].0[3 + i] as usize, seats);
+            [table, late(0), late(1), late(2)]
+        })
     }
 
     /// What weapon `i` (gun, push, frost) being ready only in `late` ticks from the last tick gone through makes of what the settled table says there: the

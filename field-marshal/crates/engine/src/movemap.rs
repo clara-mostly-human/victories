@@ -22,8 +22,14 @@
 
 #[path = "dangers.rs"]
 pub mod dangers;
+#[path = "chances.rs"]
+pub mod chances;
+#[path = "deep.rs"]
+pub mod deep;
 #[path = "facts.rs"]
 pub mod facts;
+#[path = "live.rs"]
+pub mod live;
 #[path = "races.rs"]
 pub mod races;
 
@@ -41,7 +47,7 @@ pub type Board = [u64; WORDS];
 const EMPTY: Board = [0; WORDS];
 
 #[inline]
-fn bit(b: &Board, t: usize) -> bool {
+pub(crate) fn bit(b: &Board, t: usize) -> bool {
     b[t >> 6] >> (t & 63) & 1 != 0
 }
 #[inline]

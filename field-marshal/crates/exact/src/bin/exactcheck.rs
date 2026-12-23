@@ -31,7 +31,7 @@ fn main() {
         let ex = kept.entry(map).or_insert_with(|| Exact::new(&r.engine));
         let want: Vec<(usize, f32)> = w[4..].iter().map(|m| { let mut p = m.split(':'); (p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap()) }).collect();
         let only: Vec<usize> = if has("--one") { vec![victris_exact::go_of(&r.ticks[at].turns[seat])] } else { Vec::new() };
-        let ask = Ask { ticks, goes: &only, attacks: has("--attacks"), worst: has("--worst"), secs: num("--secs", 1e9), threads: num("--threads", 1.0) as usize };
+        let ask = Ask { ticks, goes: &only, attacks: has("--attacks"), worst: has("--worst"), secs: num("--secs", 1e9), threads: num("--threads", 1.0) as usize, ..Default::default() };
         let t0 = Instant::now();
         let got = ex.ask(&s, seat, &ask);
         ms.push(t0.elapsed().as_secs_f64() * 1e3);

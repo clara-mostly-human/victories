@@ -4,7 +4,7 @@ For a bot that searches on the processor alone. The program is the scout's of `i
 below); with this playbook nothing of it runs on the GPU. Only columns changes: a 128x64 network, the size of the one it replaces, taught from lesson games in which each side saw only its own
 view, and the settings it was taught under. The search decides every tick there, before the first sight (`tree_pv_open`) and however long the
 opponent stays hidden (`tree_pv_fog_ticks` 1000), its guesses go on through our own dashes (`tree_pv_carry`), and hp, timers and pads of a hidden
-opponent are worked out from what is shown (`track_unseen`). Pillars and the open map play as before.
+opponent are worked out from what is shown (`track_unseen`), and what the pads it walks onto give it (`track_healing`), its guns' reload times and the tile it fired from (`tree_pv_fog_timers`, `track_shot_origin`), and a shot heard but covered by a pillar flies on in our picture (`track_heard_shot`). Pillars and the open map play as before.
 
 **Network**, in a folder of its own on the mini, `/Volumes/Projects/victris/data/scout-nets/blind-small-a/`:
 

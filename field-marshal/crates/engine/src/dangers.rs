@@ -64,6 +64,16 @@ type Waits = (i32, i32, i32);
 /// the tiles on which a fighter that ends the turn there is hit, now or whatever it does then.
 pub type Ways = Vec<Vec<Option<Vec<Board>>>>;
 
+/// What a shot that is not seen coming hits in one tick of its flight, 0 being the turn it is fired in: whoever ends that
+/// tick on this tile (its place in `MoveMap::tiles`) with one of these waits, at once or whatever it does from then on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Late {
+    pub tick: u8,
+    pub tile: u16,
+    /// one bit a wait of the map
+    pub waits: u32,
+}
+
 pub struct Dodge<'a> {
     pub e: &'a Engine,
     pub m: &'a MoveMap,
@@ -96,7 +106,7 @@ impl<'a> Dodge<'a> {
         Dodge { e, m, gun: find(|k| matches!(k, AttackKind::Projectile { .. })), frost, slow, aims: Vec::new(), across: Vec::new() }
     }
 
-    fn aims_from(&self, from: P) -> Vec<(P, Threat)> {
+    pub(crate) fn aims_from(&self, from: P) -> Vec<(P, Threat)> {
         let gcd = |mut a: i32, mut b: i32| {
             while b != 0 {
                 (a, b) = (b, a % b);
@@ -192,7 +202,7 @@ impl<'a> Dodge<'a> {
     }
 
     /// The waits after a tick with this kind of go (0 stand still, 1 step, 2 dash). None: it may not.
-    pub(super) fn waited(&self, (step, dash, held): Waits, kind: usize, slowed: bool) -> Option<Waits> {
+    pub(crate) fn waited(&self, (step, dash, held): Waits, kind: usize, slowed: bool) -> Option<Waits> {
         let r = &self.e.rules;
         let (mut step, mut dash, mut then) = (step, dash, (held - 1).max(0));
         match kind {
@@ -355,6 +365,63 @@ impl<'a> Dodge<'a> {
             (0..WORDS).for_each(|i| o[i] = (o[i] | struck[i] & !safe[i]) & m.floor[i]);
         }
         out
+    }
+
+    /// The shot fired from `from` in direction `dir` (its flight: `t`) at someone who gets out of its way only once it is in
+    /// sight: where it is too late then, tick by tick of the first `ticks`. (On a tile where the shot was in sight a tick
+    /// earlier it has been seen.) And by tick, the tiles from which it is in sight then for the first time.
+    pub fn late_by_tick(&self, from: P, dir: P, t: &Threat, sees: &[Board], ticks: usize) -> (Vec<Late>, Vec<Board>) {
+        let m = self.m;
+        let (mut p, mut tiles) = (fired(&self.e.rules, self.gun, from, dir).unwrap(), Vec::new());
+        let (mut dark, mut out, mut first) = (m.floor, Vec::new(), Vec::new());
+        // (a dash is over before the shot of its tick flies)
+        let waits_of = |f: fn(&Wait) -> bool| m.waits.iter().enumerate().filter(|w| f(w.1)).fold(0u32, |a, w| a | 1 << w.0);
+        let (free, stepped, dashed) = (waits_of(|w| w.held == 0), waits_of(|w| w.held == 0 && w.step > 0), waits_of(|w| w.held > 0));
+        for k in 0..t.hits.len().min(ticks) {
+            let on = fly_on(&self.e.map, &mut p, &mut tiles);
+            // where one that has not seen it can have come to with a step or a dash of this tick
+            let (mut by_step, mut by_dash) = (EMPTY, EMPTY);
+            if k > 0 {
+                for (place, _) in m.tiles.iter().enumerate().filter(|x| bit(&dark, *x.1 as usize)) {
+                    for go in 1..GOS {
+                        if let Some(to) = m.solo[place][go] {
+                            put(if go < 9 { &mut by_step } else { &mut by_dash }, to as usize, true);
+                        }
+                    }
+                }
+            } else {
+                (by_step, by_dash) = (m.floor, m.floor);
+            }
+            let hit: Board = std::array::from_fn(|i| t.hits[k][i] & m.floor[i]);
+            let seen: Board = if !on { EMPTY } else if m.is_floor(p.pos) { sees[m.place[m.tile_at(p.pos) as usize] as usize] } else { self.seen_from(p.pos) };
+            let outs = (seen != EMPTY).then(|| self.outs(&Threat { hits: t.hits[k + 1..].to_vec(), slows: Vec::new() }));
+            for (place, tile) in m.tiles.iter().enumerate() {
+                let tile = *tile as usize;
+                // the waits with which one can be here and not have seen it before this tick
+                let new = if bit(&dark, tile) { !0 } else { 0 } | if bit(&by_step, tile) { stepped } else { 0 } | if bit(&by_dash, tile) { dashed } else { 0 };
+                let mut waits = if bit(&hit, tile) { free & new } else { 0 };
+                if let Some(outs) = outs.as_ref().filter(|_| new != 0 && bit(&seen, tile)) {
+                    waits |= new & outs.iter().enumerate().filter(|o| !bit(o.1, tile)).fold(0, |a, o| a | 1 << o.0);
+                }
+                if waits != 0 {
+                    out.push(Late { tick: k as u8, tile: place as u16, waits });
+                }
+            }
+            first.push(std::array::from_fn(|i| dark[i] & seen[i]));
+            (0..WORDS).for_each(|i| dark[i] &= !seen[i]);
+        }
+        (out, first)
+    }
+
+    /// The floor tile this shot is on after each of its first `ticks` ticks, by place. None: it is over, or not above the floor.
+    pub fn flight(&self, from: P, dir: P, ticks: usize) -> Vec<Option<usize>> {
+        let m = self.m;
+        let (mut p, mut tiles) = (fired(&self.e.rules, self.gun, from, dir).unwrap(), Vec::new());
+        let mut on = true;
+        (0..ticks).map(|_| {
+            on = on && fly_on(&self.e.map, &mut p, &mut tiles);
+            (on && m.is_floor(p.pos)).then(|| m.place(m.tile_at(p.pos)))
+        }).collect()
     }
 
     /// Every way to throw frost: for each tile of the floor, by the thrower's floor tile.

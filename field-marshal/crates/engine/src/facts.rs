@@ -19,7 +19,7 @@
 //!
 //! The sets are large but say the same in most places, so equal ones are kept once ([`Small`]).
 
-use super::dangers::Dodge;
+use super::dangers::{Dodge, Threat};
 use super::{bit, flip, flip_go, kind, parallel, position, put, turn_of, wait_of, Board, Layer, Mirror, MoveMap, Wait, EMPTY, GOS, WORDS};
 use crate::events::Event;
 use crate::geom::{DIR_VEC, chebyshev, P};
@@ -427,7 +427,7 @@ pub struct Facts {
     /// the races, and by pad: which one, and the mirror that takes the pad there
     races: Vec<Family>,
     pads: Vec<(usize, Mirror)>,
-    away: Family,
+    away: Option<Family>,
     /// by floor tile and wait of the one who is hit
     hit_from: Vec<Board>,
     /// by the shooter's floor tile and the wait of the one who is hit
@@ -457,7 +457,20 @@ impl Facts {
         let inside = |r: i32| -> Vec<usize> { (0..m.tiles.len()).filter(|t| chebyshev(m.tile(m.tiles[*t]), e.map.center) <= r).collect() };
         let walk = |r: i32| -> Vec<u8> { turns.chunks(m.tiles.len()).map(|to| inside(r).iter().map(|t| to[*t]).min().unwrap_or(u8::MAX)).collect() };
         let walks = push.iter().flat_map(|p| &p.1).map(|z| walk(z.0)).collect();
-        Facts { m, push, walks, races, pads, away: away(e, m, &hit_from), dodge, hit_from, hit_to, sees, reach, turns, steps: steps(e, m), pace: e.rules.move_cooldown }
+        Facts { m, push, walks, races, pads, away: Some(away(e, m, &hit_from)), dodge, hit_from, hit_to, sees, reach, turns, steps: steps(e, m), pace: e.rules.move_cooldown }
+    }
+
+    /// Only what `reach`, `turns_to`, `hit_from`, `dark` and `at` need, in a fraction of the time and the memory: no pads, wall
+    /// pushes and getting away.
+    pub fn of_feet(e: &Engine) -> Facts {
+        let e: &'static Engine = Box::leak(Box::new(e.clone()));
+        let m: &'static MoveMap = Box::leak(Box::new(MoveMap::new(e, |_| true)));
+        let dodge = Dodge::without_aims(e, m);
+        let sees: Vec<Board> = parallel(m.tiles.len(), |i| dodge.seen_from(m.tile(m.tiles[i])));
+        let hit_to = dodge.blind_hits(&sees);
+        let hit_from = turned(m, &hit_to);
+        let (reach, turns) = reach(m);
+        Facts { m, push: None, walks: Vec::new(), races: Vec::new(), pads: Vec::new(), away: None, dodge, hit_from, hit_to, sees, reach, turns, steps: steps(e, m), pace: e.rules.move_cooldown }
     }
 
     /// The ones for this engine's map and rules, worked out once (some seconds) and kept.
@@ -613,13 +626,13 @@ impl Facts {
     /// other does not see it and no shot fired in that turn can hit it? Lost: the other can make sure that there
     /// is no such turn.
     pub fn away(&self, s: &State, i: usize, turns: usize) -> Stand {
-        let (mut l, us, them) = self.look(&self.away, turns.min(AWAY_TURNS), s, i, self.m.mirrors[0]);
+        let (mut l, us, them) = self.look(self.away.as_ref().expect("not in `of_feet`"), turns.min(AWAY_TURNS), s, i, self.m.mirrors[0]);
         l.stand(us, them)
     }
 
     /// The same after each of our moves, one of the turns being over then.
     pub fn away_moves(&self, s: &State, i: usize, turns: usize) -> Moves {
-        let (mut l, us, them) = self.look(&self.away, turns.min(AWAY_TURNS), s, i, self.m.mirrors[0]);
+        let (mut l, us, them) = self.look(self.away.as_ref().expect("not in `of_feet`"), turns.min(AWAY_TURNS), s, i, self.m.mirrors[0]);
         l.moves(us, them)
     }
 
@@ -650,6 +663,14 @@ impl Facts {
         let blasts = s.areas().iter().filter(|a| a.owner as usize == o).map(|a| (d.blast(a, s.tick), a.damage));
         let slow = d.slowing(s, i);
         shots.chain(blasts).map(|(t, hp)| Air { hp: hp_of(e, s, o, hp), out: d.gets_out_after(s, i, &t.with(&slow)) }).collect()
+    }
+
+    /// Every shot and blast of the other's in the air with the hp it takes from `i`, and where they slow its step.
+    pub fn flying(&self, e: &Engine, s: &State, i: usize) -> (Vec<(Threat, f32)>, Threat) {
+        let (d, o) = (&self.dodge, 1 - i);
+        let shots = s.projectiles().iter().filter(|p| p.owner as usize == o).map(|p| (d.shot(p), p.damage));
+        let blasts = s.areas().iter().filter(|a| a.owner as usize == o).map(|a| (d.blast(a, s.tick), a.damage));
+        (shots.chain(blasts).map(|(t, hp)| (t, hp_of(e, s, o, hp) as f32)).collect(), d.slowing(s, i))
     }
 
     /// The tiles a fighter can be on at the end of one of the next `turns` turns (at most `REACH_TURNS`), its own
@@ -684,7 +705,7 @@ impl Facts {
     pub fn bytes(&self) -> usize {
         let boards = self.hit_from.len() + self.hit_to.len() + self.sees.len() + self.reach.iter().map(Vec::len).sum::<usize>();
         let taken = |f: &Family| if let Kind::Pad(t) = &f.kind { t.which.len() * 2 + t.boards.len() * std::mem::size_of::<[Board; 2]>() } else { 0 };
-        let families = self.races.iter().chain([&self.away]).chain(self.push.iter().flat_map(|p| p.1.iter().map(|z| &z.1)));
+        let families = self.races.iter().chain(&self.away).chain(self.push.iter().flat_map(|p| p.1.iter().map(|z| &z.1)));
         families.map(|f| f.small.bytes() + f.m.bytes() + taken(f)).sum::<usize>() + boards * std::mem::size_of::<Board>() + self.turns.len()
     }
 }

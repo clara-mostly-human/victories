@@ -112,6 +112,7 @@ void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
 // how the ways to a position share it (`FlowHow::join`), from the next planting on
 void gs_flow_join(Flow* f, unsigned join) { f->joins = join; }
 // pairs of turns worked out ahead, a position that a line waited for
+void gs_flow_pull(Flow* f, float c) { f->H.c = c; }
 void gs_flow_kids(Flow* f, unsigned kids) { f->H.kids = kids; }
 // how many lines are still to come for each that went through the root, and how many of them a position must expect for what
 // comes after it to be worked out ahead (0: all of them are)

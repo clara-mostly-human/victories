@@ -34,6 +34,8 @@ pub mod ring;
 pub mod padtables;
 #[path = "hot.rs"]
 pub mod hot;
+#[path = "afar.rs"]
+pub mod afar;
 use hot::Hot;
 use icy::Icy;
 use oneturn::Kept;
@@ -93,6 +95,10 @@ pub struct OnePass<'a> {
     pub slams: bool,
     /// a frost thrown in this very turn is looked at until it goes off: 0 not, 1 where it is thrown, 2 and every other weapon as far
     pub own: u8,
+    /// a push that slams nobody counts what the zone takes from where it throws the one it hits
+    pub shoved: bool,
+    /// the other moves without knowing which weapon we use this very turn; without it its answers are those to that weapon
+    pub blind: bool,
     /// a frost is aimed from where the move ends, by move; without it from where we stand before it
     pub moved: bool,
     /// a push of theirs that brings much is used as often as counted in games (`oneturn::taken`): 1 in this very turn, 2 in the ticks ahead too
@@ -305,7 +311,7 @@ impl<'a> OnePass<'a> {
         s.fighters[1].cd_dash = 5;
         let n = c.m.tiles.len();
         let odds = [Odds::from_sums(n, &crate::habits::sums(c.facts, e, &s, 0, &c.habits)), Odds::from_sums(n, &c.plain)];
-        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, slams: true, moved: true, own: 1, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, icy: None, later_frosts: Some(5.0), follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
+        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, slams: true, moved: true, shoved: true, blind: true, own: 1, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, icy: None, later_frosts: Some(5.0), follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
     }
 
     fn spread<T: Copy>(&self, homes: &[T], a: usize, stride: usize) -> Vec<T> {

@@ -46,6 +46,19 @@ pub struct PvConfig {
     pub lead_at: u32,
     /// how many of a fighter's shots get the copies
     pub lead_turns: usize,
+    /// With the lead shots, at a fighter out of sight: the most searched steps get shots at every tile the other can be on after its own turn,
+    /// past corners and off a wall, however far off, also where no line reaches the tile it stands on now.
+    pub lanes: bool,
+    /// With `lanes`: the share of a step's shots is split among them by each one's odds to hit, counted over the ticks it flies with the other going by the
+    /// network's shares, in place of the share of the lines that go to the tile it is aimed at this tick (`by_odds`). 1: the other never learns of the shot;
+    /// 2: once the shot comes into its sight it gets out of the way if a step or dash can. 0: off.
+    pub odds: u8,
+    /// With the lead shots: so many copies more of each, aimed at any tile of the map, so along any line a shot can fly (`lines_of_fire`):
+    /// the ones that hit for most of the moves the search expects of the other. 0: none.
+    pub rays: usize,
+    /// With the lead shots: so many of a fighter's most searched frost throws get copies thrown at the tiles around the other (`frost_beside`).
+    /// 0: none.
+    pub frosts: usize,
     /// Shots and frost bursts at a fighter out of sight are on offer too (`pvnet::turns_with`):
     /// either side may fire at where the other stands though it cannot see it, as the engine
     /// allows. Off: an attack is offered only with the target in sight at the start of the tick.
@@ -155,7 +168,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2], root_with: [[[0.0; GOS]; ATTACKS]; 2], tactics: None }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, lead_at: 0, lead_turns: 3, lanes: false, odds: 0, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, root_gos: [0; 2], root_price: [[0.0; GOS]; 2], root_with: [[[0.0; GOS]; ATTACKS]; 2], tactics: None }
     }
 }
 
@@ -563,6 +576,7 @@ pub struct Search<'a> {
     pub depth_hist: [u64; 64],
     /// lines through the root when its lead shots were last added (0: not yet for this root)
     led: u32,
+    onward: Onward,
     /// `model_opponent`: the seat whose turn shares come from a second network
     model: Model<'a>,
     /// With `PvConfig::known`: what the fighters know of each other at the root, set by the
@@ -732,9 +746,309 @@ fn lists_at(e: &Engine, net: &PvNet, model: Model, s: &State, even: f32, aim: Ai
     acts
 }
 
+/// `PvConfig::frosts`: copies of fighter `x`'s most searched frost throws at the other's tile, thrown at the eight tiles around it, so that the
+/// blast still covers the tile but shuts another way out. True when one was added.
+fn frost_beside(e: &Engine, cfg: &PvConfig, root: &State, x: usize, acts: &mut Vec<Act>) -> bool {
+    if cfg.frosts == 0 {
+        return false;
+    }
+    let Some((frost, reach)) = e.rules.attacks.iter().enumerate().find_map(|(i, a)| match a.kind { AttackKind::Area { range, .. } => Some((i, range)), _ => None }) else { return false };
+    let at = root.fighters[1 - x].pos;
+    let mut throws: Vec<usize> = (0..acts.len())
+        .filter(|&i| {
+            let a = &acts[i];
+            a.n > 0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == frost && t == at)
+        })
+        .collect();
+    throws.sort_by_key(|&i| std::cmp::Reverse(acts[i].n));
+    throws.truncate(cfg.frosts);
+    let mut added = false;
+    for i in throws {
+        let (turn, prior) = (acts[i].turn(), acts[i].prior);
+        let from = {
+            let mut pair = [RawTurn::IDLE; 2];
+            pair[x] = RawTurn { attack: AttackIn::None, ..turn };
+            let mut s = *root;
+            e.step(&mut s, &pair);
+            s.fighters[x].pos
+        };
+        for d in crate::geom::DIR_VEC {
+            let to = crate::geom::add(at, d);
+            // on the map, in reach and in line of sight as the throw asks, and still covering the tile
+            if to == from || e.map.is_wall(to) || crate::geom::chebyshev(from, to) > reach || !e.map.has_line_of_sight(from, to) || !e.map.in_blast(to, 1, at) {
+                continue;
+            }
+            let turn = RawTurn { attack: AttackIn::Named { attack: frost as u8, target: TargetIn::Tile(to) }, ..turn };
+            if acts.iter().any(|b| b.turn() == turn) {
+                continue;
+            }
+            let Some(act) = Act::new(&turn, prior / 9.0) else { continue };
+            acts.push(act);
+            added = true;
+        }
+    }
+    added
+}
+
+/// `PvConfig::rays`: the lines a shot from `from` can fly along that no aim at one of `stands` gives and that hit fighter `o` for at least as
+/// much of what it is expected to do (`expected`: the tiles it goes to this turn, with their shares) as the best of those. A line hits it on a
+/// tile it sweeps in the turn it is fired, when the other does not know of it yet, or when it sweeps in the next turn every tile the other can
+/// then be on. The aim that stands for a line is the nearest tile of the map on it. Each comes with the share of the moves it hits.
+fn lines_of_fire(e: &Engine, cfg: &PvConfig, root: &State, o: usize, from: P, expected: &[(P, f32)], stands: &[P]) -> Vec<(P, f32)> {
+    // where it can be a turn later from each of the tiles
+    let mut list = Vec::new();
+    turns_full(e, root, o, &[], 0, &mut list);
+    let go = |s: &State, t: &RawTurn| {
+        let mut pair = [RawTurn::IDLE; 2];
+        pair[o] = *t;
+        let mut n = *s;
+        e.step(&mut n, &pair);
+        n
+    };
+    let mut then: Vec<Option<Vec<P>>> = vec![None; expected.len()];
+    for t in list.iter().filter(|t| matches!(t.attack, AttackIn::None)) {
+        let s = go(root, t);
+        let Some(j) = expected.iter().position(|v| v.0 == s.fighters[o].pos) else { continue };
+        if then[j].is_some() || s.result.is_some() {
+            continue;
+        }
+        let mut next = Vec::new();
+        turns_full(e, &s, o, &[], 0, &mut next);
+        let mut at: Vec<P> = next.iter().filter(|t| matches!(t.attack, AttackIn::None)).map(|t| go(&s, t).fighters[o].pos).collect();
+        at.sort_unstable();
+        at.dedup();
+        then[j] = Some(at);
+    }
+    let speed = e.rules.attacks.iter().find_map(|a| match a.kind { AttackKind::Projectile { speed, .. } => Some(speed as i64 * crate::geom::SUB), _ => None }).unwrap_or(0);
+    let mut buf = crate::geom::ShotBuf::new();
+    // which of the expected tiles a line hits, as bits
+    let mut hits = |to: P| -> u64 {
+        let ray = crate::geom::Ray::new(from, to);
+        let mut swept: [Vec<P>; 2] = Default::default();
+        'fly: for (k, tiles) in swept.iter_mut().enumerate() {
+            crate::geom::shot_tiles(&ray, k as i64 * speed, (k as i64 + 1) * speed, &mut buf);
+            for rt in buf.as_slice() {
+                if e.map.is_wall(rt.tile) {
+                    break 'fly;
+                }
+                tiles.push(rt.tile);
+            }
+        }
+        expected.iter().zip(&then).enumerate().filter(|(_, (v, n))| swept[0].contains(&v.0) || n.as_ref().is_some_and(|n| n.iter().all(|p| swept[1].contains(p)))).fold(0, |b, (j, _)| b | 1 << (j & 63))
+    };
+    let worth = |b: u64| expected.iter().enumerate().filter(|(j, _)| b >> (j & 63) & 1 == 1).map(|v| v.1 .1).sum::<f32>();
+    let mut known: Vec<u64> = stands.iter().filter(|p| **p != from).map(|p| hits(*p)).collect();
+    let best = known.iter().map(|b| worth(*b)).fold(0.0, f32::max);
+    let mut found: Vec<(P, f32)> = Vec::new();
+    let gcd = |mut a: i32, mut b: i32| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.abs()
+    };
+    for y in 0..e.map.h {
+        for x in 0..e.map.w {
+            if gcd(x - from[0], y - from[1]) != 1 {
+                continue;
+            }
+            let b = hits([x, y]);
+            let w = worth(b);
+            if b != 0 && w >= best && !known.contains(&b) {
+                known.push(b);
+                found.push(([x, y], w));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    found.truncate(cfg.rays);
+    found
+}
+
+/// `PvConfig::odds`: what was worked out for this root, so that it is done once. Empty for a new root.
+#[derive(Default)]
+pub struct Onward {
+    /// 32 ways each fighter may go on, once they were asked for
+    ways: [Vec<Vec<RawTurn>>; 2],
+    /// the odds to hit of each fighter's shots
+    odds: [Vec<(RawTurn, f32)>; 2],
+}
+
+/// Can fighter `o` keep the shot `id` from hitting it (the other standing): by standing, or by one step or one dash as soon as it can make it? `known`: the
+/// answers so far for this shot, by tick and fighter (many ways lead to the same place).
+pub fn gets_out(e: &Engine, s: &State, o: usize, id: u32, deep: usize, known: &mut Vec<(i32, crate::state::Fighter, bool)>) -> bool {
+    let me = s.fighters[o];
+    if let Some(a) = known.iter().find(|a| a.0 == s.tick as i32 && a.1 == me) {
+        return a.2;
+    }
+    let mut events = Vec::new();
+    // does the shot miss from `v` on, the first turn being `t`, for `k` more ticks?
+    let mut misses = |mut v: State, t: RawTurn, k: usize| {
+        for n in 0..=k {
+            let mut pair = [RawTurn::IDLE; 2];
+            pair[o] = if n == 0 { t } else { RawTurn::IDLE };
+            events.clear();
+            e.step_events(&mut v, &pair, &mut events);
+            if events.iter().enumerate().any(|(n, y)| matches!(y, crate::events::Event::Hit { .. }) && matches!(events.get(n + 1), Some(crate::events::Event::ProjectileEnd { projectile, .. }) if *projectile == id)) {
+                return false;
+            }
+            if v.result.is_some() || !v.projectiles().iter().any(|p| p.id == id) {
+                break;
+            }
+        }
+        true
+    };
+    let mut out = misses(*s, RawTurn::IDLE, deep);
+    if !out {
+        // it is hit where it stands: a step, then a dash, each at the first tick it is ready (if the shot is not there by then)
+        'ways: for dash in [false, true] {
+            let mut v = *s;
+            for k in 0..=deep {
+                let f = &v.fighters[o];
+                if f.state == FState::Idle && (if dash { f.cd_dash } else { f.cd_move }) == 0 {
+                    for d in 0..8u8 {
+                        let t = if dash { RawTurn { dash: crate::turn::DirIn::Dir(d), ..RawTurn::IDLE } } else { RawTurn::step(d) };
+                        if misses(v, t, deep - k) {
+                            out = true;
+                            break 'ways;
+                        }
+                    }
+                    break;
+                }
+                e.step(&mut v, &[RawTurn::IDLE; 2]);
+                if v.result.is_some() || v.fighters[o].hp < me.hp || !v.projectiles().iter().any(|p| p.id == id) {
+                    break;
+                }
+            }
+        }
+    }
+    known.push((s.tick as i32, me, out));
+    out
+}
+
+/// `PvConfig::odds`: for each of the steps, what all its shots together have as their share is split among them by the odds that each hits (`even_root`
+/// of it evenly). The odds: 32 ways the other may go on from the root by the network's shares, knowing nothing of the shot, and the shot flown
+/// against each of them until it ends (at most 8 ticks).
+#[allow(clippy::too_many_arguments)]
+fn by_odds(e: &Engine, net: &PvNet, cfg: &PvConfig, root: &State, x: usize, shot: usize, steps: &[RawTurn], acts: &mut [Act], onward: &mut Onward) {
+    const WAYS: usize = 32;
+    const DEEP: usize = 8;
+    let o = 1 - x;
+    if onward.ways[o].is_empty() {
+        // where the other can be, tick by tick, each place read by the network once
+        let mut rng = Rng::new(root.tick as u64 * 977 + x as u64 + 1);
+        let mut at: Vec<State> = vec![*root; WAYS];
+        let mut ways: Vec<Vec<RawTurn>> = vec![Vec::new(); WAYS];
+        for k in 0..DEEP {
+            let mut read: Vec<(crate::state::Fighter, Vec<(RawTurn, f32)>, f32)> = Vec::new();
+            for (n, s) in at.iter_mut().enumerate() {
+                if s.result.is_some() {
+                    continue;
+                }
+                let i = read.iter().position(|r| r.0 == s.fighters[o]).unwrap_or_else(|| {
+                    let mut se = Search::new(e, net, PvConfig::default());
+                    se.iterate(s, 0);
+                    let mut l: Vec<(RawTurn, f32)> = Vec::new();
+                    for (t, p) in se.nodes[0].acts[o].iter().map(|a| (a.turn(), a.prior)) {
+                        let t = RawTurn { attack: AttackIn::None, ..t };
+                        match l.iter_mut().find(|a| a.0 == t) {
+                            Some(a) => a.1 += p.max(0.0),
+                            None => l.push((t, p.max(0.0))),
+                        }
+                    }
+                    let all = l.iter().map(|a| a.1).sum::<f32>().max(1e-9);
+                    l.iter_mut().for_each(|a| a.1 /= all);
+                    read.push((s.fighters[o], l, rng.unit() as f32));
+                    read.len() - 1
+                });
+                // the ways that stand at the same place are spread over its turns evenly
+                let here = &mut read[i];
+                here.2 = (here.2 + 0.618_034).fract();
+                let mut c = here.2;
+                let t = here.1.iter().find(|a| { c -= a.1; c <= 0.0 }).or(here.1.last()).map_or(RawTurn::IDLE, |a| a.0);
+                ways[n].push(t);
+                let mut pair = [t; 2];
+                pair[x] = if k == 0 { steps[0] } else { RawTurn::IDLE };
+                e.step(s, &pair);
+            }
+        }
+        onward.ways[o] = ways;
+    }
+    let ways = &onward.ways[o];
+    let found = &mut onward.odds[x];
+    let sees = cfg.odds > 1;
+    let mut events = Vec::new();
+    for step in steps {
+        let list: Vec<usize> = (0..acts.len())
+            .filter(|&i| {
+                let t = acts[i].turn();
+                t.mv == step.mv && t.dash == step.dash && matches!(t.attack, AttackIn::Named { attack, .. } if attack as usize == shot)
+            })
+            .collect();
+        if list.len() < 2 {
+            continue;
+        }
+        let odds: Vec<f32> = list.iter().map(|&i| {
+            let turn = acts[i].turn();
+            if let Some(a) = found.iter().find(|a| a.0 == turn) {
+                return a.1;
+            }
+            let mut known = Vec::new();
+            let hits = ways.iter().filter(|w| {
+                let (mut s, mut mine) = (*root, None);
+                for k in 0..DEEP {
+                    if s.result.is_some() {
+                        break;
+                    }
+                    if let (true, Some(id)) = (sees && k > 0, mine) {
+                        if s.projectiles().iter().any(|p| p.id == id && crate::observe::can_see(&e.rules, &e.map, s.fighters[o].pos, p.pos)) {
+                            return !gets_out(e, &s, o, id, DEEP - k, &mut known);
+                        }
+                    }
+                    let mut pair = [w.get(k).copied().unwrap_or(RawTurn::IDLE); 2];
+                    pair[x] = if k == 0 { turn } else { RawTurn::IDLE };
+                    events.clear();
+                    e.step_events(&mut s, &pair, &mut events);
+                    for (n, v) in events.iter().enumerate() {
+                        match v {
+                            crate::events::Event::ProjectileSpawn { projectile, owner, .. } if k == 0 && *owner as usize - 1 == x => mine = Some(*projectile),
+                            crate::events::Event::Hit { .. } => {
+                                if let Some(crate::events::Event::ProjectileEnd { projectile, .. }) = events.get(n + 1) {
+                                    if Some(*projectile) == mine {
+                                        return true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if mine.is_none() || !s.projectiles().iter().any(|p| Some(p.id) == mine) {
+                        break;
+                    }
+                }
+                false
+            }).count() as f32 / WAYS as f32;
+            found.push((turn, hits));
+            hits
+        }).collect();
+        let sum: f32 = odds.iter().sum();
+        if sum <= 0.0 {
+            continue;
+        }
+        let all: f32 = list.iter().map(|&i| acts[i].prior).sum();
+        let (wide, flat) = (cfg.even_root, 1.0 / list.len() as f32);
+        for (&i, o) in list.iter().zip(&odds) {
+            acts[i].prior = all * ((1.0 - wide) * o / sum + wide * flat);
+        }
+    }
+}
+
 /// The copies of `Search::lead`, added to a root's lists.
-pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>; 2]) {
+pub fn lead_turns(e: &Engine, net: Option<&PvNet>, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>; 2], onward: &mut Onward) {
     let Some(shot) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
+    let speed = match e.rules.attacks[shot].kind {
+        AttackKind::Projectile { speed, bounces, .. } if bounces > 0 => speed,
+        _ => 0,
+    };
     // where fighter `x` stands after the movement of `turn`, the other standing still
     let after = |x: usize, turn: &RawTurn| -> [i32; 2] {
         let mut pair = [RawTurn::IDLE; 2];
@@ -747,19 +1061,34 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
     for x in 0..2 {
         let o = 1 - x;
         let at = root.fighters[o].pos;
-        // the shots at the other fighter's tile, most searched first
+        let f = &root.fighters[x];
+        let dark = cfg.lanes && f.state == FState::Idle && f.cd_attack[shot] == 0 && !crate::observe::can_see(&e.rules, &e.map, f.pos, at);
+        // the shots at the other fighter's tile, most searched first (`lanes`, out of sight: every step, with a shot or without)
         let mut shots: Vec<usize> = (0..acts[x].len())
             .filter(|&i| {
                 let a = &acts[x][i];
                 // (not one ruled out by `hold_root`, which has lines only from an older root)
-                a.n > 0 && a.prior >= 0.0 && matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at)
+                a.n > 0 && a.prior >= 0.0 && (dark || matches!(a.turn().attack, AttackIn::Named { attack, target: TargetIn::Tile(t) } if attack as usize == shot && t == at))
             })
             .collect();
-        if shots.is_empty() {
-            continue;
-        }
+        let mut added = frost_beside(e, cfg, root, x, &mut acts[x]);
         shots.sort_by_key(|&i| std::cmp::Reverse(acts[x][i].n));
+        if dark {
+            // (many have the same number of lines: the larger share first, then the code, so that it does not hang on the order they stand in)
+            shots.sort_by(|&i, &j| acts[x][j].n.cmp(&acts[x][i].n).then(acts[x][j].prior.total_cmp(&acts[x][i].prior)).then(acts[x][i].code().cmp(&acts[x][j].code())));
+            // a step once, by its most searched turn
+            let mut steps: Vec<RawTurn> = Vec::new();
+            shots.retain(|&i| {
+                let t = RawTurn { attack: AttackIn::None, ..acts[x][i].turn() };
+                let new = !steps.contains(&t);
+                if new {
+                    steps.push(t);
+                }
+                new
+            });
+        }
         shots.truncate(cfg.lead_turns);
+        let steps: Vec<RawTurn> = if dark && cfg.odds > 0 { shots.iter().map(|&i| RawTurn { attack: AttackIn::None, ..acts[x][i].turn() }).collect() } else { Vec::new() };
         // the tiles the other fighter can be on after its move, each with the share of its lines that went there
         let mut aims: Vec<([i32; 2], f32)> = vec![(at, 0.0)];
         let theirs = &acts[o];
@@ -785,6 +1114,7 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
                 None => aims.push((to, share)),
             }
         }
+        let expected = if cfg.rays > 0 { aims.clone() } else { Vec::new() };
         let f = &root.fighters[o];
         if aims.len() == 1 && f.alive && f.state == FState::Idle {
             // it cannot move this tick but can before a shot from farther off arrives
@@ -804,17 +1134,26 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
                 t.1 = (1.0 - wide) * t.1 + wide * flat;
             }
         }
-        if aims.len() == 1 {
-            continue;
+        if aims.len() == 1 && !dark {
+            shots.clear();
         }
-        let mut added = false;
+        if dark {
+            // (nor on the order of the other's turns, where it goes to two tiles equally often)
+            aims.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
         for i in shots {
             let a = acts[x][i];
             let from = if moves(&a.turn()) { after(x, &a.turn()) } else { root.fighters[x].pos };
-            for &(to, share) in &aims[1..] {
+            for &(to, share) in &aims[!dark as usize..] {
                 if to == from {
                     continue;
                 }
+                let to = if dark {
+                    let Some(aim) = e.map.shot_aim(from, to).or_else(|| e.map.shot_aim_off_wall(from, to, speed)) else { continue };
+                    aim
+                } else {
+                    to
+                };
                 let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
                 if acts[x].iter().any(|b| b.turn() == turn) {
                     continue;
@@ -823,6 +1162,22 @@ pub fn lead_turns(e: &Engine, cfg: &PvConfig, root: &State, acts: &mut [Vec<Act>
                 acts[x].push(act);
                 added = true;
             }
+            if cfg.rays > 0 && !dark {
+                let stands: Vec<P> = aims.iter().map(|t| t.0).collect();
+                for (to, share) in lines_of_fire(e, cfg, root, o, from, &expected, &stands) {
+                    let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
+                    if acts[x].iter().any(|b| b.turn() == turn) {
+                        continue;
+                    }
+                    let Some(act) = Act::new(&turn, a.prior * share) else { continue };
+                    acts[x].push(act);
+                    added = true;
+                }
+            }
+        }
+        if let (false, Some(net)) = (steps.is_empty(), net) {
+            by_odds(e, net, cfg, root, x, shot, &steps, &mut acts[x], onward);
+            added = true;
         }
         if added {
             let total: f32 = acts[x].iter().map(|a| a.prior.max(0.0)).sum();
@@ -1104,7 +1459,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], tactics: None }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, model: None, root_known: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], tactics: None }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, onward: Default::default(), model: None, root_known: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1211,8 +1566,11 @@ impl<'a> Search<'a> {
         if self.nodes.is_empty() || self.nodes[0].rest.is_some() {
             return;
         }
+        if self.led == 0 {
+            self.onward = Default::default();
+        }
         self.led = self.nodes[0].n.max(1);
-        lead_turns(self.e, &self.cfg, root, &mut self.nodes[0].acts);
+        lead_turns(self.e, Some(self.net), &self.cfg, root, &mut self.nodes[0].acts, &mut self.onward);
         hold_root(&mut self.nodes[0].acts, &self.cfg.root_gos);
     }
 

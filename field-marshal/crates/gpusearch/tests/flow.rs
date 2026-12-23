@@ -53,6 +53,7 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
     let (e, net) = (Engine::shipped(map), if since { net_told(map) } else { net(map) });
     let mut rng = Rng::new(seed);
     let mut by: Vec<Flow<Slow>> = ways.iter().map(|how| Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], how, 256, 3), how)).collect();
+    by.iter_mut().for_each(|f| f.pulling(cfg.c));
     let mut told = vec![(0, 0.0, 0, 0); ways.len()];
     let mut s = e.new_match(rng.below(100_000) as i64);
     let from = rng.below(120) as i32;
@@ -87,7 +88,7 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
                 f.plant(0, &s, &cfg).unwrap();
             }
             let before = f.visits();
-            let ran = f.run(lines, None, 1, Some(&Lead { e: &e, cfg: &cfg, root: &s })).unwrap();
+            let ran = f.run(lines, None, 1, Some(&Lead { e: &e, cfg: &cfg, root: &s, net: Some(&net) })).unwrap();
             let (counted, nodes, waiting) = f.told();
             assert!(ran == lines && counted.bad == 0 && waiting == 0 && f.visits() == before + ran, "{map} seed {seed} tick {}: {ran} lines, {before} at the root before and {} after, {} did not fit, {waiting} left waiting", s.tick, f.visits(), counted.bad);
             let at = f.root_at();
@@ -112,6 +113,10 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
 }
 
 fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool, held: bool) {
+    as_the_search_with(map, seeds, since, held, PvConfig::default().c, false, 0)
+}
+
+fn as_the_search_with(map: &str, seeds: [u64; 2], since: bool, held: bool, c: f32, lanes: bool, odds: u8) {
     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
@@ -119,7 +124,7 @@ fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool, held: bool) {
     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
     for (g, seed) in seeds.into_iter().enumerate() {
         // the settings the live bots use, and some they do not
-        let cfg = PvConfig { lead_at: [256, 100][g], corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], ..PvConfig::default() };
+        let cfg = PvConfig { lead_at: [256, 100][g], lanes, odds, corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], c, ..PvConfig::default() };
         // some moves ruled out at the root for one fighter, or a price on some of them and on attacks for both (0.06: some 6 hp)
         let cfg = match (held, g) {
             (true, 0) => PvConfig { root_gos: [0, 0b1_0010_1001_0110_1001], ..cfg },
@@ -132,8 +137,10 @@ fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool, held: bool) {
     }
     println!("{map}, 20 ticks, told how long ago things were seen {since}: {all:?}");
     // One line at a time is the live search, but where two turns score the same: which of them it takes
-    // hangs on the order they stand in. From there on the kept trees differ a little.
-    assert!(all[..2].iter().all(|a| a.0 >= 8 && a.1 < 0.03), "{map}: one line at a time is not the live search: {all:?}");
+    // hangs on the order they stand in. From there on the kept trees differ a little. (Positions worked out ahead part from it now and then,
+    // and with the many shots into the lanes more often, by as little.)
+    let same = [8, if lanes { 2 } else { 8 }];
+    assert!(all[..2].iter().zip(same).all(|(a, same)| a.0 >= same && a.1 < 0.03), "{map}: one line at a time is not the live search: {all:?}");
     assert!(all[2..].iter().all(|a| a.1 < 0.15), "{map}: many lines at once go elsewhere: {all:?}");
     assert!(all.iter().all(|a| a.2 >= 12) && all[3].3 > 5 && all[0].3 == 0, "{map}: the tree was not kept, or the small store never full: {all:?}");
 }
@@ -160,7 +167,20 @@ fn whole_games_with_how_long_ago_things_were_seen() {
 fn whole_games_with_the_root_held_to_some_moves() {
     as_the_live_search("columns-21", [104, 105], false, true);
 }
-
+#[test]
+fn whole_games_with_a_weaker_pull_of_the_networks_shares() {
+    as_the_search_with("pillars-21", [5, 6], false, false, 1.0, false, 0);
+}
+#[test]
+fn whole_games_with_shots_into_the_lanes_of_a_fighter_out_of_sight() {
+    as_the_search_with("columns-21", [100, 101], false, false, PvConfig::default().c, true, 0);
+    as_the_search_with("pillars-21", [100, 101], false, false, PvConfig::default().c, true, 0);
+}
+#[test]
+fn whole_games_with_those_shots_shared_out_by_their_odds_to_hit() {
+    as_the_search_with("columns-21", [100, 101], false, false, PvConfig::default().c, true, 1);
+    as_the_search_with("pillars-21", [100, 101], false, false, PvConfig::default().c, true, 2);
+}
 #[test]
 fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
     let maps = ["columns-21", "pillars-21"];
@@ -456,7 +476,7 @@ fn a_slow_clearing_costs_its_own_move_and_none_after_it() {
         }
         // (one is held up, later two in a row: with those the time that it takes as a rule is still the usual one)
         f.chip.times += [0, 1, 2][(t == 5) as usize + 2 * (t == 15) as usize];
-        let lines = f.run(u32::MAX, Some(begun + think), 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+        let lines = f.run(u32::MAX, Some(begun + think), 2, Some(&Lead { e: &e, cfg: &cfg, root: s, net: Some(&net) })).unwrap();
         let took = begun.elapsed();
         println!("{t}: {lines} lines in {:.0} ms, the store moved together {} times", took.as_secs_f64() * 1e3, f.moved.0);
         // (before its last quarter; the first move of all still goes by a guess of how long it takes)
@@ -489,7 +509,7 @@ fn a_clearing_that_is_given_up_changes_nothing() {
             let mut lines = 0;
             for _ in 0..12 {
                 f.cut = 2 * i as u32;
-                lines += f.run(500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+                lines += f.run(500, None, 2, Some(&Lead { e: &e, cfg: &cfg, root: s, net: Some(&net) })).unwrap();
             }
             assert_eq!(lines, 6_000);
             f.cut = 0;
@@ -509,7 +529,7 @@ fn a_clearing_that_is_given_up_changes_nothing() {
         f.cut = if t < 5 { u32::MAX } else { 0 };
         let begun = Instant::now();
         let time = Duration::from_millis(if t == 0 { 2_000 } else { 60 });
-        let lines = f.run(u32::MAX, Some(begun + time), 2, Some(&Lead { e: &e, cfg: &cfg, root: s })).unwrap();
+        let lines = f.run(u32::MAX, Some(begun + time), 2, Some(&Lead { e: &e, cfg: &cfg, root: s, net: Some(&net) })).unwrap();
         println!("{t}: {lines} lines in {:.0} ms", begun.elapsed().as_secs_f64() * 1e3);
         // (what was late at the end still comes in)
         f.run(0, None, 2, None).unwrap();
