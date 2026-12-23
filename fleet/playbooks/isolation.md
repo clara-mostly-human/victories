@@ -15,7 +15,7 @@ the search at an opponent in sight has had since version 10.
 | `tree_pv_carry` | the guesses at a hidden opponent go on while we can't act (our own dashes); without it each dash makes the bot forget them |
 | `tree_pv_unseen_lead` | shots ahead of a moving target in the searches over guesses too |
 
-`isolation.json` is shock-trooper's version 18 (Dec 23) with generation 160 on columns in place of 140, and `track_heard_shot`, which version 18's
+`isolation.json` is shock-trooper's version 18 (Dec 23) with generation 160 on columns in place of 140, 140 on pillars in place of 90, and `track_heard_shot`, which version 18's
 program passes over. Columns and pillars have the networks that taught themselves in isolation (each side sees only its own view,
 512x256 from blank). There the search decides every tick: before the first sight (`tree_pv_open`) and however long the opponent stays hidden
 (`tree_pv_fog_ticks` 1000), as in their lessons. The open map as spy-master, with its network, plus `track_unseen`, `track_healing`,
@@ -24,14 +24,16 @@ program passes over. Columns and pillars have the networks that taught themselve
 **On the GPU:** `tree_pv_flow_out` 2 and `tree_pv_flow_waiting` 2,048, as spy-master and as in versions 17 and 18. Its store is 800,000 positions, about
 0.9 GB.
 
-**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c160-p90/`:
+**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c160-p140/`:
 
 - `columns-21.json`: `isolation/scout/columns-21-g160.json` of the shared folder, generation 160 of the self-play, sha256
   `19c2acc22d010b1d02f3d60314def2634812dbf39a66a1f5c9f67240f0a0fefd`. Both from their own view and with every mend above, at 800 lines:
   against generation 120 60.5% +-6.7 (200 games), against 130 61.6% +-7.2 (160 games); 140 (version 18's) had 61.0% +-6.5 against 100. Against
   the live columns network at 10,000 lines: 90.0% +-7.5 (50 games; 140: 81.0% +-11.1, without the mends)
-- `pillars-21.json`: generation 90 of the self-play, the file of versions 17 and 18, sha256
-  `22cb9b26d814f2b96f497e1a629bf0b9224684c7a31b2b588a301e2a01052a4c`. (130 against it at 10,000 lines: 56.0% +-12.4 over 50 games, not clear)
+- `pillars-21.json`: `isolation/scout/pillars-21-g140.json` of the shared folder, generation 140 of the self-play, sha256
+  `af0c2661a847d05339e6ee9099c3d309189d5f7bfb62b0fb887be5833ce9a4dc`. Both from their own view and with every mend above, at 10,000 lines:
+  against generation 90 (versions 17 and 18) 64.5% +-10.3 (76 games, more under way). Against the live pillars network at 800 lines: 78.0% +-9.1
+  (100 games; 130: 66.0% +-9.2)
 - `arena-21.json`: the file of versions 17 and 18, a copy out of `scout-nets/big-gpu-v11d`
 
 `track_heard_shot` needs a build of 9890ce307 or later; version 18's program passes over it.
