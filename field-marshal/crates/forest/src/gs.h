@@ -835,8 +835,9 @@ inline int encode(thread const World& c, device const GPos& s, int x, thread Out
         }
         // around the other: the 5 x 5 in the middle, and the ring around that, row by row
         int at = 0;
-        for (int k = 0; k < 49; k++) {
-            int r = k / 7, l = k % 7;
+        // (row and place in it are counted, not divided out: the M4 and M5 compile whole-number / and % by a constant like 7 wrong)
+        for (int k = 0, r = 0, l = 0; k < 49; k++, l++) {
+            if (l == 7) { l = 0; r++; }
             bool inner = r > 0 && r < 6 && l > 0 && l < 6;
             if ((around >> k) & 1) on(o, inner ? B_WALL_T_ + (r - 1) * 5 + l - 1 : B_RING_ + at);
             if (!inner) at++;

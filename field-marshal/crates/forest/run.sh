@@ -6,15 +6,17 @@
 #   ./run.sh go       goes on after a pause
 #   ./run.sh stop     ends and gives the memory back: all games that are over are packed, those under way go on at the next start
 #   ./run.sh build    builds (once, and after a new package)
-# in/   put here: a newer network as pillars-21-n0211.json (or .json.gz); a setting as pillars-21-NAME (pillars-21-habit.txt). It is taken within seconds.
-# out/  fetch from here and delete: gpu-pillars-21-TIME.txz, the games as `take.sh` on the training's side wants them. A name with .part is not finished.
+# map, worker   files: which map it plays (pillars-21 when there is none) and its number for the training (90)
+# in/   put here: a newer network as MAP-n0211.json (or .json.gz); a setting as MAP-NAME (pillars-21-habit.txt). It is taken within seconds.
+# out/  fetch from here and delete: gpu-MAP-TIME.txz, the games as `take.sh` on the training's side wants them. A name with .part is not finished.
 # run/logs/ has the program's log of every start (the newest 50). When the program ends by itself (memory, a crash) the games under way are not lost either.
 # Without a newer network it plays on with the one it has. Sizes: STORE, LIMIT (GB: it ends itself there), GAMES.
 # When macOS is short of memory it waits, ends itself if that lasts 3 seconds or gets worse, and starts again 90 seconds later.
 cd "$(dirname "$0")" || exit 1
-H=$PWD; map=${MAP:-pillars-21}; R=$H/root/$map; bin=$H/field-marshal/target/release
+# (which map this Mac plays and its number among the training's machines stand in the files `map` and `worker`, once)
+H=$PWD; map=${MAP:-$(cat map 2>/dev/null || echo pillars-21)}; worker=${WORKER:-$(cat worker 2>/dev/null || echo 90)}; R=$H/root/$map; bin=$H/field-marshal/target/release
 gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 34359738368) / 1073741824 ))
-store=${STORE:-$(( gb >= 60 ? 12 : 3 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : 7 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : 192 ))}
+store=${STORE:-$(( gb >= 60 ? 12 : gb >= 30 ? 3 : 2 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : gb >= 30 ? 7 : 5 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : gb >= 30 ? 192 : 128 ))}
 every=${EVERY:-420}   # seconds between two packages, at least
 mkdir -p in out held run/logs "$R/nets" "$R/lessons"
 now() { date -u +%H:%M:%SZ; }
@@ -63,7 +65,7 @@ pack() {
 main() {
     echo $$ > run/main; local last=0 p= code wait_=0 log
     trap 'rm -f run/main' EXIT
-    say "begins: $map, $games games at once, store $store GB, limit $limit GB"
+    say "begins: $map as machine $worker, $games games at once, store $store GB, limit $limit GB"
     while [ ! -e run/stop ]; do
         take_in
         if ! alive game && [ "$(date +%s)" -ge $wait_ ]; then
@@ -76,7 +78,7 @@ main() {
             # (a program that was killed leaves its copies of the store and the networks)
             rm -rf "$H/run/tmp" run/stopgame; mkdir -p "$H/run/tmp"
             log=$(date -u +%Y%m%dT%H%M%SZ).log; : > "run/logs/$log"; rm -f run/game.log; ln -s "logs/$log" run/game.log
-            OWNPLAY_STOP=$H/run/stopgame TMPDIR=$H/run/tmp nice -n 5 "$bin/ownplay" "$map" "$R" "${WORKER:-90}" "$games" --forest "$store,8" --memory "$limit" --say 60 $MORE > run/game.txt 2> "run/logs/$log" & p=$!
+            OWNPLAY_STOP=$H/run/stopgame TMPDIR=$H/run/tmp nice -n 5 "$bin/ownplay" "$map" "$R" "$worker" "$games" --forest "$store,8" --memory "$limit" --say 60 $MORE > run/game.txt 2> "run/logs/$log" & p=$!
             ls -t run/logs | tail -n +51 | while read -r n; do rm -f "run/logs/$n"; done
             echo $p > run/game; say "the program runs, process $p"
         fi
@@ -109,5 +111,5 @@ status)
     tail -5 run/log; grep "^forest" run/game.log 2>/dev/null | tail -1
     awk -v t="$(date +%s)" '{n += $2; if ($1 > t - 3600) h += $2} END {print n + 0, "games packed so far,", h + 0, "of them in the last hour"}' run/packed 2>/dev/null
     echo "in out/: $(ls out | grep -c 'txz$') files, $(du -sh out | cut -f1)"; ls "$R/nets" | tail -1 ;;
-*) sed -n 2,11p "$0" ;;
+*) sed -n 2,12p "$0" ;;
 esac

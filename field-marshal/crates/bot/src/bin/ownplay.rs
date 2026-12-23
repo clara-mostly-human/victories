@@ -55,6 +55,7 @@ fn book(dir: &Path, lines: u32, seat: usize, carry: bool) -> Playbook {
     b.tree_pv_unseen_odds = ODDS.load(Relaxed);
     b.tree_pv_dodge = DODGE.load(Relaxed);
     b.tree_pv_dodge_into = INTO.load(Relaxed);
+    b.tree_pv_sum_aims = SUMS.load(Relaxed);
     (b.tree_pv_habit, b.tree_pv_habits) = { let h = HABIT.load(Relaxed); ((h >> 4) as f64 / 1000.0, (h & 15) as u64) };
     b.tree_pv_frost_reach = REACH.load(Relaxed);
     b.tree_pv_whole_list = WHOLE.load(Relaxed);
@@ -83,6 +84,9 @@ static ODDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0)
 static DODGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// With it: nor does one step into the line of a shot one sees (`PvConfig::dodge_into`). A file ROOT/dodge_into, or `--both-dodge-into`; in a match `--dodge-into`: the new side only.
 static INTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A shot at an opponent out of sight whose aim covers several tiles it can go to starts with the shares of all of them (`PvConfig::sum_aims`). A file ROOT/sum_aims, or
+/// `--both-sum-aims`; in a match `--sum-aims`: the new side only.
+static SUMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Stretches of 24 ticks in which a side keeps to one habit (`tree_pv_habit`, version 50 on): the share of them in thousandths and which habits. ROOT/habit.txt or `--both-habit SHARE,WHICH`
 /// for both sides of the lesson games; in a match `--habit SHARE,WHICH`: the new side only.
 static HABIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -985,11 +989,12 @@ fn main() {
     let both_odds: Option<u32> = opt("--both-odds").map(|v| v.parse().unwrap());
     let both_dodge = a.iter().any(|x| x == "--both-dodge");
     let both_into = a.iter().any(|x| x == "--both-dodge-into");
+    let both_sums = a.iter().any(|x| x == "--both-sum-aims");
     let both_reach = a.iter().any(|x| x == "--both-reach");
     let both_whole = a.iter().any(|x| x == "--both-whole");
     let keep_dash = a.iter().any(|x| x == "--keep-dash");
     let both_habit = opt("--both-habit");
-    let set_odds = || { HABIT.store(both_habit.clone().or_else(|| std::fs::read_to_string(root.join("habit.txt")).ok()).and_then(|t| habit_of(&t)).map_or(0, |(s, w)| ((s * 1000.0) as u32) << 4 | w as u32 & 15), Relaxed); REACH.store(both_reach || root.join("reach").exists(), Relaxed); WHOLE.store(both_whole || root.join("whole").exists(), Relaxed); KEEP.store(keep_dash || root.join("keepdash").exists(), Relaxed); DODGE.store(both_dodge || root.join("dodge").exists(), Relaxed); INTO.store(both_into || root.join("dodge_into").exists(), Relaxed); ODDS.store(both_odds.or_else(|| std::fs::read_to_string(root.join("odds.txt")).ok()?.trim().parse().ok()).unwrap_or(0), Relaxed); };
+    let set_odds = || { HABIT.store(both_habit.clone().or_else(|| std::fs::read_to_string(root.join("habit.txt")).ok()).and_then(|t| habit_of(&t)).map_or(0, |(s, w)| ((s * 1000.0) as u32) << 4 | w as u32 & 15), Relaxed); REACH.store(both_reach || root.join("reach").exists(), Relaxed); WHOLE.store(both_whole || root.join("whole").exists(), Relaxed); KEEP.store(keep_dash || root.join("keepdash").exists(), Relaxed); DODGE.store(both_dodge || root.join("dodge").exists(), Relaxed); INTO.store(both_into || root.join("dodge_into").exists(), Relaxed); SUMS.store(both_sums || root.join("sum_aims").exists(), Relaxed); ODDS.store(both_odds.or_else(|| std::fs::read_to_string(root.join("odds.txt")).ok()?.trim().parse().ok()).unwrap_or(0), Relaxed); };
     set_odds();
     // a file of this machine's own that ends the run after the games under way
     let stop = std::env::var_os("OWNPLAY_STOP").map(PathBuf::from);
@@ -1043,6 +1048,7 @@ fn main() {
         let frosts: Option<u32> = opt("--frosts").map(|v| v.parse().unwrap());
         let dodge = a.iter().any(|x| x == "--dodge");
         let into = a.iter().any(|x| x == "--dodge-into");
+        let sums = a.iter().any(|x| x == "--sum-aims");
         // (`--aim X`: the new side's shots at a hidden opponent take the aim most likely to hit, and none under X; `Playbook::tree_pv_unseen_aim`)
         let aim: f32 = opt("--aim").map_or(0.0, |v| v.parse().unwrap());
         let habit = opt("--habit").and_then(|t| habit_of(&t));
@@ -1115,7 +1121,7 @@ fn main() {
                         break;
                     }
                     let (seed, seat) = (first + k / 2, (k % 2) as usize);
-                    let (a, b) = ({ let mut b = match_book(&ours, n, seat); b.tree_pv_pull = pull; b.tree_pv_untried = untried; (b.tree_pv_mix, b.tree_pv_mix_gain) = mix; if let Some(f) = follow { b = knowing(b, &model, f, sharp, read); b.tree_pv_model_mix = read_mix; } if let Some(n) = by_odds { b.tree_pv_unseen_odds = n; } if reach { b.tree_pv_frost_reach = true; } if whole { b.tree_pv_whole_list = true; } if dodge { b.tree_pv_dodge = true; } if into { b.tree_pv_dodge_into = true; } b.tree_pv_unseen_aim = aim; if let Some((s, w)) = habit { (b.tree_pv_habit, b.tree_pv_habits) = (s, w); } if let Some(n) = rays { b.tree_pv_rays = n; } if let Some(n) = frosts { b.tree_pv_frosts = n; } b }, if alike { let mut b = match_book(&dir, theirs, 1 - seat); if rays.is_some() { b.tree_pv_rays = 0; } if frosts.is_some() { b.tree_pv_frosts = 0; } if frost { b.tree_pv_unseen_frost = false; b.tree_pv_frost_theirs = known; } if lanes { b.tree_pv_unseen_lanes = false; b.tree_pv_lanes_theirs = known; } b.tree_pv_unseen_group = false; if mix_more > 0 { (b.tree_pv_mix, b.tree_pv_mix_more, b.tree_pv_mix_gain) = (0.5, mix_more, mix.1); } if plain_other { b.name = "own-plain".into(); } if plain_other || only_heard { b.track_heard_shot = false; } if plain_other || only_new { picture(b, false) } else { b } } else { picture(live_book(&dir, theirs), false) });
+                    let (a, b) = ({ let mut b = match_book(&ours, n, seat); b.tree_pv_pull = pull; b.tree_pv_untried = untried; (b.tree_pv_mix, b.tree_pv_mix_gain) = mix; if let Some(f) = follow { b = knowing(b, &model, f, sharp, read); b.tree_pv_model_mix = read_mix; } if let Some(n) = by_odds { b.tree_pv_unseen_odds = n; } if reach { b.tree_pv_frost_reach = true; } if whole { b.tree_pv_whole_list = true; } if dodge { b.tree_pv_dodge = true; } if into { b.tree_pv_dodge_into = true; } if sums { b.tree_pv_sum_aims = true; } b.tree_pv_unseen_aim = aim; if let Some((s, w)) = habit { (b.tree_pv_habit, b.tree_pv_habits) = (s, w); } if let Some(n) = rays { b.tree_pv_rays = n; } if let Some(n) = frosts { b.tree_pv_frosts = n; } b }, if alike { let mut b = match_book(&dir, theirs, 1 - seat); if rays.is_some() { b.tree_pv_rays = 0; } if frosts.is_some() { b.tree_pv_frosts = 0; } if frost { b.tree_pv_unseen_frost = false; b.tree_pv_frost_theirs = known; } if lanes { b.tree_pv_unseen_lanes = false; b.tree_pv_lanes_theirs = known; } b.tree_pv_unseen_group = false; if mix_more > 0 { (b.tree_pv_mix, b.tree_pv_mix_more, b.tree_pv_mix_gain) = (0.5, mix_more, mix.1); } if plain_other { b.name = "own-plain".into(); } if plain_other || only_heard { b.track_heard_shot = false; } if plain_other || only_new { picture(b, false) } else { b } } else { picture(live_book(&dir, theirs), false) });
                     // (`--forest-new`: only the new side's searches are there, the other's on the processor as ever)
                     let mut on = [ground_of(&ours), if a_new { None } else { ground_of(&dir) }];
                     if seat == 1 { on.swap(0, 1); }
@@ -1440,7 +1446,7 @@ fn main() {
                 if on[0].is_some() { under.lock().unwrap().insert(id, game.clone()); }
                 let mut p = play(&engine, id, begin.map_or(id as i64, |b| b.seed), [&books[0], &books[1]], steady.then_some(&calmer), solved.as_ref(), scramble, control, begin, None, &on, &game);
                 let h = HABIT.load(Relaxed);
-                p.line = format!("{} net {g} lines {n} steady {} set odds{}{}{}{}{} habit{}.{}", p.line, if steady { "both" } else { "-" }, ODDS.load(Relaxed), if REACH.load(Relaxed) { "+reach" } else { "" }, if WHOLE.load(Relaxed) { "+whole" } else { "" }, if DODGE.load(Relaxed) { "+dodge" } else { "" }, if INTO.load(Relaxed) { "+into" } else { "" }, h >> 4, h & 15);
+                p.line = format!("{} net {g} lines {n} steady {} set odds{}{}{}{}{}{} habit{}.{}", p.line, if steady { "both" } else { "-" }, ODDS.load(Relaxed), if REACH.load(Relaxed) { "+reach" } else { "" }, if WHOLE.load(Relaxed) { "+whole" } else { "" }, if DODGE.load(Relaxed) { "+dodge" } else { "" }, if INTO.load(Relaxed) { "+into" } else { "" }, if SUMS.load(Relaxed) { "+sums" } else { "" }, h >> 4, h & 15);
                 p.line += &against_line;
                 if let Some((seat, lines)) = against {
                     p.line += &format!(" rival live {seat} {lines}");

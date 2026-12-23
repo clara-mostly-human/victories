@@ -59,6 +59,9 @@ pub struct PvConfig {
     /// With `dodge`: who sees a shot that would miss it where it stands doesn't step or dash into its line either, where it could not get out again in time
     /// (`ways_past`; commit 557731dcf). Without it nearly half of the hits that `dodge` leaves in the lines of the search begin that way.
     pub dodge_into: bool,
+    /// Out of sight one aim often covers several tiles the other can go to. With it the copy for that aim starts with the shares of all of them, else with
+    /// that of the first one alone (`Search::lead`).
+    pub sum_aims: bool,
     /// With the lead shots: so many copies more of each, aimed at any tile of the map, so along any line a shot can fly (`Search::lines_of_fire`):
     /// the ones that hit for most of the moves the search expects of the other. 0: none.
     pub rays: usize,
@@ -114,7 +117,7 @@ pub type Aim = [Option<P>; 3];
 
 impl Default for PvConfig {
     fn default() -> PvConfig {
-        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, share: 0, lead_at: 0, lead_turns: 3, lanes: [false; 2], odds: [0; 2], dodge: false, dodge_into: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, reach: false, whole: false, follow: 0.0, theirs: None, sharp: 1.0 }
+        PvConfig { c: 1.5, even: 0.05, even_root: 0.05, fpu: 0.2, depth: 80, max_nodes: 400_000, share: 0, lead_at: 0, lead_turns: 3, lanes: [false; 2], odds: [0; 2], dodge: false, dodge_into: false, sum_aims: false, rays: 0, frosts: 0, blind: [false; 2], blind_tiles: [[None; 3]; 2], corner: [0; 2], known: false, reach: false, whole: false, follow: 0.0, theirs: None, sharp: 1.0 }
     }
 }
 
@@ -1438,7 +1441,7 @@ impl<'a> Search<'a> {
                 }
                 continue;
             }
-            shots.sort_by_key(|&i| std::cmp::Reverse(self.nodes[0].acts[x][i].n));
+            shots.sort_by_key(|&i| { let a = &self.nodes[0].acts[x][i]; (std::cmp::Reverse(a.n), feet(&a.turn())) });
             if dark {
                 let mut steps: Vec<RawTurn> = Vec::new();
                 shots.retain(|&i| {
@@ -1456,7 +1459,10 @@ impl<'a> Search<'a> {
             let theirs = &self.nodes[0].acts[o];
             let lines: u32 = theirs.iter().map(|a| a.n).sum();
             let mut done: Vec<(RawTurn, [i32; 2])> = Vec::new();
-            for a in theirs.iter() {
+            // (step by step in the order of `turns_full`, whatever order the list has: of the tiles that one aim covers the first gives its share)
+            let mut order: Vec<&Act> = theirs.iter().collect();
+            order.sort_by_key(|a| feet(&a.turn()));
+            for a in order {
                 let to = if moves(&a.turn()) {
                     let mv = RawTurn { attack: AttackIn::None, ..a.turn() };
                     match done.iter().find(|d| d.0 == mv) {
@@ -1503,6 +1509,8 @@ impl<'a> Search<'a> {
                 continue;
             }
             let mut added = false;
+            // (the copies made in this call begin here)
+            let had = self.nodes[0].acts[x].len();
             let steps: Vec<RawTurn> = if dark && self.cfg.odds[x] > 0 { shots.iter().map(|&i| RawTurn { attack: AttackIn::None, ..self.nodes[0].acts[x][i].turn() }).collect() } else { Vec::new() };
             for i in shots {
                 let a = self.nodes[0].acts[x][i];
@@ -1518,7 +1526,10 @@ impl<'a> Search<'a> {
                         to
                     };
                     let turn = RawTurn { attack: AttackIn::Named { attack: shot as u8, target: TargetIn::Tile(to) }, ..a.turn() };
-                    if self.nodes[0].acts[x].iter().any(|b| b.turn() == turn) {
+                    if let Some(b) = self.nodes[0].acts[x].iter().position(|b| b.turn() == turn) {
+                        if self.cfg.sum_aims && b >= had {
+                            self.nodes[0].acts[x][b].prior += a.prior * share;
+                        }
                         continue;
                     }
                     let Some(act) = Act::new(&turn, a.prior * share) else { continue };

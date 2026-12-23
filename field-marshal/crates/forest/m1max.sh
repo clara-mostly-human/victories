@@ -8,10 +8,11 @@ src=$here/field-marshal; bin=$src/target/release/ownplay
 gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 # Memory: the GPU's store is taken once and never grows. The program ends itself (exit 3, "ENDED") at `limit` GB, everything counted, and
 # when macOS says for 3 seconds that the machine is short of memory, whoever uses it.
-store=${STORE:-$(( gb >= 60 ? 12 : 3 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : 7 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : 192 ))}
+store=${STORE:-$(( gb >= 60 ? 12 : gb >= 30 ? 3 : 2 ))}; limit=${LIMIT:-$(( gb >= 60 ? 24 : gb >= 30 ? 7 : 5 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : gb >= 30 ? 192 : 128 ))}
+map=${MAP:-$(cat map 2>/dev/null || echo pillars-21)}
 root() { # MAP: a folder as the training's, with its settings of Dec 23
     r=$here/measure/$1; mkdir -p "$r"; echo "$2" > "$r/lines.txt"; echo 50 > "$r/steady.txt"; touch "$r/reach" "$r/whole"
-    if [ "$1" != arena-21 ]; then echo 2 > "$r/odds.txt"; touch "$r/dodge"; fi
+    if [ "$1" != arena-21 ]; then echo 2 > "$r/odds.txt"; touch "$r/dodge" "$r/dodge_into"; fi
 }
 root pillars-21 6400; root columns-21 6400; root arena-21 1600
 play() { # NAME SECONDS MAP GAMES STORE_GB SLICE more...
@@ -28,16 +29,16 @@ build)
 check) # the trees on the GPU against the processor's own search, and the leak check
     (cd "$src" && FOREST_NETS=$here/nets cargo test --release -p victris-forest -- --nocapture --test-threads 1) > out/check.log 2>&1
     grep -E "searches|test result|panicked|forest:" out/check.log
-    for x in a b; do "$bin" pillars-21 "$here/measure/pillars-21" 90 24 --games 24 --first 1 --lines 800 --net "$here/nets/pillars-21.json" --no-store --forest 2,8 --memory 8 $([ $x = b ] && echo --scramble) --out "$here/out/leak-$x.own" > /dev/null 2> "out/leak-$x.log"; done
+    for x in a b; do "$bin" "$map" "$here/measure/$map" 90 24 --games 24 --first 1 --lines 800 --net "$here/nets/$map.json" --no-store --forest 1,8 --memory "$limit" $([ $x = b ] && echo --scramble) --out "$here/out/leak-$x.own" > /dev/null 2> "out/leak-$x.log"; done
     cmp out/leak-a.own out/leak-b.own && echo "24 games with all that is hidden made up anew: byte for byte the same" ;;
-speed) play pillars 240 pillars-21 "$games" "$store" 8 ;;
-steps) play steps 60 pillars-21 "$games" "$store" 8 --time 20 ;;
+speed) play speed 240 "$map" "$games" "$store" 8 ;;
+steps) play steps 60 "$map" "$games" "$store" 8 --time 20 ;;
 sweep)
-    play g256 60 pillars-21 256 "$store" 8
-    play s1 60 pillars-21 "$games" "$store" 8 --streams 1
-    play s3 60 pillars-21 "$games" "$store" 8 --streams 3
-    play w2048 60 pillars-21 "$games" "$store" 8 --wave 2048
-    play w8192 60 pillars-21 "$games" "$store" 8 --wave 8192
-    play waves4 60 pillars-21 "$games" "$store" 8 --waves 4 ;;
+    play g256 60 "$map" 256 "$store" 8
+    play s1 60 "$map" "$games" "$store" 8 --streams 1
+    play s3 60 "$map" "$games" "$store" 8 --streams 3
+    play w2048 60 "$map" "$games" "$store" 8 --wave 2048
+    play w8192 60 "$map" "$games" "$store" 8 --wave 8192
+    play waves4 60 "$map" "$games" "$store" 8 --waves 4 ;;
 *) sed -n 2,3p "$0" ;;
 esac
