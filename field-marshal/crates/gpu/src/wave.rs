@@ -1107,6 +1107,126 @@ impl LastGpu {
         }
         format!("MB by buffer {} in all: {sizes:?}; nodes {} lasts {} cells {} strips {} extras {}; worked on {}, of {sides} sides {} have a plan ({} of those worked on), {} are to stay; MB for plans {} of {}; {} mixes of no numbers", self.bytes().iter().sum::<u64>() >> 20, h.nodes, h.lasts, h.cused, h.strips, h.xgiven, l[0], l[1], l[3], l[2], (h.heap as usize - from) >> 19, (h.heap_max as usize - from) >> 19, h.odd)
     }
+    /// How much of what was worked out the answers rest on: from the bounds of the positions the waves began with down, the floors (and
+    /// ceilings) that are needed, each no better than it has to be. By ticks to go: positions needed, of those by a mix of their own, by one
+    /// that is the same without shots or but for the timers, and by nothing that was found; positions there are, and worked on.
+    pub fn wave_proof(&self) -> String {
+        let h = &self.buf_of::<Head>(0, HEAD, 1)[0];
+        let n = h.nodes as usize;
+        let nodes = self.buf_of::<Node>(0, V_NODES, n);
+        let states = self.buf_of::<WvState>(0, V_STATES, n);
+        let depth = h.depth as usize;
+        let floor = |i: usize, z: usize| { let b = self.wave_bounds(i as u32); if z == 0 { b[0] } else { -b[1] } };
+        // (ticks to go: from the tick of the one that led there)
+        let mut r_of = vec![0u8; n];
+        let mut need: Vec<[f32; 2]> = vec![[f32::NEG_INFINITY; 2]; n];
+        let mut layers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); depth + 1];
+        for i in 0..h.roots as usize {
+            r_of[i] = depth as u8;
+            for z in 0..2 {
+                need[i][z] = floor(i, z);
+                layers[depth].push((i, z));
+            }
+        }
+        let mut out = vec![[0usize; 5]; depth + 1];
+        let mut both = vec![false; n];
+        let mut made = 0;
+        for r in (2..=depth).rev() {
+            let mut at = 0;
+            while at < layers[r].len() {
+                let (i, z) = layers[r][at];
+                at += 1;
+                let (q, want) = (&nodes[i], need[i][z]);
+                let first = if i < h.roots as usize { f32::NEG_INFINITY } else if z == 0 { q.first } else { -(q.first + q.wide) };
+                if !both[i] {
+                    both[i] = true;
+                    out[r][0] += 1;
+                }
+                if first >= want - 1e-3 {
+                    out[r][3] += 1;
+                    continue;
+                }
+                // its own mix
+                let few = q.few[1 - z] as usize;
+                let mut on: Vec<(f32, usize)> = Vec::new();
+                for k in 0..BEST {
+                    if q.odds[z][k] > 0 {
+                        if let Some(g) = q.on[z][..q.n[z] as usize].iter().position(|t| *t == q.best[z][k]) {
+                            on.push((q.odds[z][k] as f32 / 65535.0, self.buf_of::<[u32; 4]>(0, V_STRIPS, q.strip[z][g] as usize + 1)[q.strip[z][g] as usize][2] as usize));
+                        }
+                    }
+                }
+                let all: f32 = on.iter().map(|o| o.0).sum();
+                let cells = self.buf_of::<Cell>(0, V_CELLS, h.cused as usize);
+                let of = |c: &Cell| if c.child == u32::MAX { Some(if z == 0 { c.gain as f32 } else { -(c.gain as f32) }) } else if c.child >= 0xFFFF_FFFC { None } else { Some(floor(c.child as usize, z) + if z == 0 { c.gain as f32 } else { -(c.gain as f32) }) };
+                let sums: Vec<f32> = (0..few).map(|k| on.iter().map(|(p, s)| of(&cells[s + k]).map_or(-1e6, |v| p * v)).sum::<f32>() / all.max(1e-6)).collect();
+                if all > 0.97 && sums.iter().all(|v| *v >= want - 0.05) {
+                    out[r][1] += 1;
+                    let mut ask = |c: &Cell, slack: f32| {
+                        let j = c.child as usize;
+                        if c.child >= 0xFFFF_FFFC || j >= n {
+                            return;
+                        }
+                        let v = floor(j, z) - slack;
+                        r_of[j] = r as u8 - 1;
+                        if need[j][z] == f32::NEG_INFINITY {
+                            layers[r - 1].push((j, z));
+                        }
+                        need[j][z] = need[j][z].max(v);
+                    };
+                    for k in 0..few {
+                        on.iter().for_each(|(_, s)| ask(&cells[s + k], (sums[k] - want).max(0.0)));
+                    }
+                    for k in 0..q.nx[1 - z] as usize {
+                        if self.extra(q, 1 - z, k) >> 26 & 1 != 0 {
+                            on.iter().for_each(|(_, s)| ask(&cells[s + few + k], 0.0));
+                        }
+                    }
+                    continue;
+                }
+                // or what is known of another
+                let mut by = None;
+                if q.base != u32::MAX && floor(q.base as usize, z) >= want - 1e-3 {
+                    by = Some(q.base as usize);
+                }
+                if by.is_none() && q.kin != u32::MAX {
+                    let mut p = nodes[q.kin as usize].kin_first;
+                    while p != 0 {
+                        let o = p as usize - 1;
+                        if o != i && floor(o, z) >= want - 1e-3 && need[o][z] != f32::NEG_INFINITY {
+                            by = Some(o);
+                            break;
+                        }
+                        if o != i && floor(o, z) >= want - 1e-3 {
+                            by = Some(o);
+                        }
+                        p = nodes[o].kin_next;
+                    }
+                }
+                let Some(o) = by else {
+                    made += 1;
+                    continue;
+                };
+                out[r][2] += 1;
+                r_of[o] = r as u8;
+                if need[o][z] == f32::NEG_INFINITY {
+                    layers[r].push((o, z));
+                }
+                need[o][z] = need[o][z].max(want);
+            }
+        }
+        // (all there are, by ticks to go: from the tick they are in)
+        let begin = (0..h.roots as usize).map(|i| states[i].tick).collect::<Vec<_>>();
+        let one = begin.iter().all(|t| *t == begin[0]);
+        for (i, q) in nodes.iter().enumerate() {
+            let r = if one { (depth as i32 - (states[i].tick - begin[0]) as i32) as usize } else { 0 };
+            if r <= depth {
+                out[r][4] += 1;
+            }
+            let _ = q;
+        }
+        format!("needed, by its own mix, by another, as it was, there are: {:?}; no way found for {made}; all {n}, worked on {}", out.iter().enumerate().skip(2).rev().collect::<Vec<_>>(), nodes.iter().filter(|q| q.made != 0).count())
+    }
     /// Where what is known of a position can come from, to look at.
     pub fn wave_about(&self, i: u32) -> String {
         let q = |i: u32| &self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];

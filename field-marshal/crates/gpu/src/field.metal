@@ -428,7 +428,8 @@ kernel void wave_shots(WV_WORLD, device const WvState* states [[buffer(4)]], dev
     threadgroup ushort mates[WK];   // the shots with cells of their own, of the bodies here
     threadgroup Way ways[WK];
     threadgroup short own[32];
-    threadgroup uchar body_of[WK], col_of[32];   // whose they are; where the gun used without a shot is among the other's turns, by body (0: nowhere, else one more)
+    threadgroup uchar body_of[WK];
+    threadgroup ushort col_of[32];   // whose they are; where the gun used without a shot is among the other's turns, by body (0: nowhere, else one more)
     if (tid >= h.jobs[0] || tid >= h.jmax || jobs[tid].place == 0xFFFFFFFF) return;
     const uint at = jobs[tid].place, place = at / 2, z = at & 1;
     device const WvNode& q = nodes[act[place]];
@@ -621,7 +622,7 @@ kernel void wave_tell(WV_WORLD, device const WvState* states [[buffer(4)]], devi
                       device const WvStrip* strips [[buffer(11)]], device const WvCell* cells [[buffer(12)]], device const uint* turns [[buffer(13)]],
                       device const uint* act [[buffer(17)]], device const float* mixes [[buffer(19)]], device WvAims* aims [[buffer(27)]],
                       device Chance* fields [[buffer(28)]], device atomic_uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uchar col_of[32];
+    threadgroup ushort col_of[32];
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid;
     device WvNode& q = nodes[act[place]];

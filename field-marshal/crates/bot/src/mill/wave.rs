@@ -748,6 +748,13 @@ fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f
     went.waves = waves;
     if std::env::var("WAVE_COUNT").is_ok() {
         eprintln!("{}", gpu.wave_count());
+        eprintln!("{}", gpu.wave_proof());
+    }
+    // (WAVE_ID=N,N: what is known of those when it is over)
+    if let Ok(v) = std::env::var("WAVE_ID") {
+        for n in v.split(',').filter_map(|v| v.parse::<u32>().ok()).filter(|n| *n < gpu.wave_counts()[0]) {
+            eprintln!("position {n}: {}\n{}", gpu.wave_about(n), gpu.wave_table(n));
+        }
     }
     went.hinted = hinted as u64;
     for (r, s) in sums.iter().enumerate() {

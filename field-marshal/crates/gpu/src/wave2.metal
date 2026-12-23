@@ -802,7 +802,7 @@ kernel void wave_ask(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(
                      device uint* asked [[buffer(16)]], device const uint* act [[buffer(17)]], device float2* ests [[buffer(18)]],
                      device float* mixes [[buffer(19)]], device const uint* turns [[buffer(13)]], device const WvStrip* strips [[buffer(11)]], device WvAims* aims [[buffer(27)]], device uint* extras [[buffer(29)]], uint tid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float shared[WG + 1];
-    threadgroup uchar col_of[32];
+    threadgroup ushort col_of[32];
     if (tid >= h.l[r].each[0]) return;
     uint place = h.l[r].act_from + tid, id = act[place];
     device WvNode& q = nodes[id];
@@ -1225,7 +1225,8 @@ kernel void wave_worth(constant uint& r [[buffer(25)]], device WvHead& h [[buffe
         if (sure < (z == 0 ? out.x : -out.y) + 0.05f * wv_eps(h, r)) sure = -INFINITY;     // (not worth it)
         {
             const float old = z == 0 ? out.x : -out.y, need = z == 0 ? q.b : -q.a;
-            if (sure < need - wv_eps(h, r) && sure - old < 0.25f * (need - old)) sure = -INFINITY;
+            // (nor if there is far to go and the mix is new: the next one is better. The same mix again: there is no better one)
+            if (sure < need - wv_eps(h, r) && q.firm[z] == 0 && sure - old < 0.25f * (need - old)) sure = -INFINITY;
         }
         if (r < h.depth && sure > (z == 0 ? out.x : -out.y) && (fl_plan(fields, id, z).flags & 1) == 0) {
             device WvPlan& plan = fl_plan(fields, id, z);
