@@ -18,3 +18,7 @@ Everything runs from one work folder. `HITREAD` = `target/release/hitread` (`car
 Checks: `hold.py` (turns covered in games the setups weren't made from), `hold45.py` (is the gain still there after 4 and 5 ticks),
 `first.py` (count, share of songbird's hp), `prog.py` (reached and taken by program), `after.py`, `after2.py` (hp 5 to 20 ticks after one was
 cashed in, by what it spent), `steps.py`, `steps2.py` (what each real move gave up), `lines.py` (where both stand after it).
+
+A second map, or new games: `placeg.py` drops the winning positions a known setup catches already, `mkred.py` makes jobs of the rest,
+`mapstat.py` counts a map's games, `ownkeys.py` takes positions out of the self-play lessons. `draw.py FILE N MAP` draws lines of a finished
+file and a random position each that it matches, and solves them: none may fail.
