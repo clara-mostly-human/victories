@@ -127,6 +127,7 @@ extern "C" {
     fn gs_flow_there(f: *mut c_void, nodes: *const crate::wave::WNode, pos: *const GPos, acts: *const GAct, kids: *const crate::wave::WKid, round: u32, mask: u32);
     fn gs_flow_link(f: *const c_void, node: u32) -> u32;
     fn gs_flow_relink(f: *mut c_void, node: u32, link: u32);
+    fn gs_flow_passes(f: *const c_void, node: u32) -> bool;
     fn gs_flow_busy(f: *const c_void, out: *mut u32, most: u32) -> u32;
     fn gs_flow_abroad(f: *const c_void, node: *mut u32, pair: *mut u32, many: *mut u32, most: u32) -> u32;
     fn gs_flow_recall(f: *mut c_void, most: u32);
@@ -899,7 +900,7 @@ impl<C: Chip> Flow<C> {
     /// Position `node` and what comes after it are forgotten.
     pub(crate) fn cut(&mut self, node: u32) { unsafe { gs_flow_cut(self.f, node) }; }
     /// What the other half found after the position `from` by `pair`: lines, results, value, lists. It counts here too, on top of what is there. None: no room,
-    /// or the answer is out. `link`: its place there, if what comes after it is to follow when a line comes there.
+    /// or the answer is out, or the turns stand in another order here. `link`: its place there, if what comes after it is to follow when a line comes there.
     pub(crate) fn put(&mut self, from: u32, pair: u32, pos: &GPos, v: f32, n: u32, w: f32, lists: [&[GAct]; 2], link: Option<u32>) -> Option<u32> {
         let len = lists[0].len() as u32 | (lists[1].len() as u32) << 16;
         let id = unsafe { gs_flow_put(self.f, from, pair, pos, v, n, w, len, lists[0].as_ptr(), lists[1].as_ptr(), link.map_or(0, |w| w + 1)) };
@@ -922,6 +923,8 @@ impl<C: Chip> Flow<C> {
         v.dedup();
         v
     }
+    /// Whether a line that is under way came by position `node`, or stands there.
+    pub(crate) fn passes(&self, node: u32) -> bool { unsafe { gs_flow_passes(self.f, node) } }
     /// The lines since the last `recall` that picked a pair of turns of the other half's: the position, the pair, how many.
     pub(crate) fn abroad(&mut self) -> Vec<(u32, u32, u32)> {
         let n = unsafe { gs_flow_abroad(self.f, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) } as usize;
@@ -1096,6 +1099,8 @@ pub struct Slow<'a> {
     pub early: bool,
     late: Vec<usize>,
     many: [usize; SLOTS],
+    /// for tests: the network's numbers are off by up to this much, other ones each time, as those of another GPU or of the Neural Engine are
+    pub off: f32,
     /// for tests: while it is set no batch is ever done
     pub silent: Option<&'a std::sync::atomic::AtomicBool>,
     even: f32,
@@ -1121,7 +1126,7 @@ impl<'a> Slow<'a> {
         let (n, views) = (how.max_nodes as usize, 2 * size);
         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
         Slow {
-            maps, now: 0, aim: GAims::default(), lag, asked: 0, early: false, late: Vec::new(), many: [0; SLOTS], silent: None, even: how.even, size,
+            maps, now: 0, aim: GAims::default(), lag, asked: 0, early: false, late: Vec::new(), many: [0; SLOTS], off: 0.0, silent: None, even: how.even, size,
             nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); (how.max_acts + how.own) as usize], table: vec![Kid::default(); buckets(n)], n_acts: parts(how.max_acts), max_acts: how.max_acts,
             asks: vec![GAsk::default(); size * SLOTS], got: vec![GGot::default(); size * SLOTS],
             idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT * SLOTS], x: Inputs::default(), p: Pass::default(),
@@ -1170,6 +1175,13 @@ impl Chip for Slow<'_> {
             net.forward(&self.x, &mut self.p);
             out[v * OUT] = self.p.g;
             out[v * OUT + 1..][..CLASSES].copy_from_slice(&self.p.logits);
+            if self.off > 0.0 {
+                let mut r = 0x9e37_79b9u32.wrapping_mul(asks[v / 2].id * 2 + v as u32 % 2 + 1);
+                for o in &mut out[v * OUT..][..CLASSES + 1] {
+                    r = (r ^ r >> 15).wrapping_mul(0x2c1b_3c6d).wrapping_add(0x9e37_79b9);
+                    *o += self.off * (r as f32 / u32::MAX as f32 * 2.0 - 1.0);
+                }
+            }
         }
         if self.early {
             // (what is not there yet would lead far off)

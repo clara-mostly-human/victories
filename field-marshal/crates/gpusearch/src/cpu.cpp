@@ -169,6 +169,7 @@ void gs_flow_there(Flow* f, const WNode* nodes, const GPos* pos, const GAct* act
 unsigned gs_flow_link(const Flow* f, unsigned node) { return f->links.empty() ? 0 : f->links[node]; }
 void gs_flow_relink(Flow* f, unsigned node, unsigned link) { if (!f->links.empty()) f->links[node] = link; }
 bool gs_flow_known(Flow* f, unsigned from, unsigned pair, float v, unsigned result) { return flow_known(*f, from, pair, v, result); }
+bool gs_flow_passes(const Flow* f, unsigned node) { return flow_passes(*f, node); }
 unsigned gs_flow_busy(const Flow* f, unsigned* out, unsigned most) { return flow_busy(*f, out, most); }
 // for how many lines that were for the other half, position by position: where they ended, the pair they picked. Returns how many there are
 unsigned gs_flow_abroad(const Flow* f, unsigned* node, unsigned* pair, unsigned* many, unsigned most) {

@@ -300,3 +300,41 @@ fn what_stays_with_the_waves_is_found_again() {
     println!("moved together {moved:?} times, {pondered} lines between the moves, {own} the core's own after that");
     assert!(moved[0] > 0 && moved[1] > 0 && pondered > 0 && own > 0);
 }
+
+// On a Mac mini 11 of 24 moves ended with positions that had fewer lines than their turns together, up to 2,500 fewer. The halves' networks don't agree to the last
+// digit there, so turns with next to the same share stand in another order. The waves' lines were added to the core's turn by turn until one was another turn than
+// theirs, and the position itself got none. And of a position in another order nothing went back to the waves.
+#[test]
+fn halves_with_their_turns_in_another_order_fit_together() {
+    let (mut handed, mut lost) = (0, 0);
+    for (map, game) in [("arena-21", 3), ("pillars-21", 4)] {
+        let net = PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{map}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened();
+        let e = Engine::shipped(map);
+        let tables = || vec![(&net, Tables::new(&e, true).unwrap())];
+        let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
+        let mut s = e.new_match(9100 + game);
+        let (wide, how) = (WaveHow { width: 4096, ..WaveHow::with_room(200_000) }, FlowHow { most: 1024, kids: 0, together: 8, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(150_000) });
+        let mut chip = flow::Slow::new(tables(), &how, 512, 2);
+        chip.off = 0.05;
+        let mut q = Joint::new(Flow::new(chip, &how), Waves::new(wave::Slow::new(tables(), &wide), &wide), JointHow::default());
+        q.plant_by(0, &s, &cfg, None).unwrap();
+        for t in 0..8 {
+            let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };
+            // (slow waves beside a slow core: pairs go from one half to the other and back)
+            q.waves.toll = Some([0.446, 0.000115, 60.0, 0.0]);
+            q.join(0, &s, &cfg, None).unwrap();
+            q.as_if(30, [300.0, 600.0], 2, Some(&lead)).unwrap();
+            q.waves.toll = None;
+            println!("{map}, move {t}: {} lines, {:?}", q.visits(), q.did);
+            q.agree().unwrap();
+            (handed, lost) = (handed + q.did.handed, lost + q.did.lost);
+            let r = q.root();
+            let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
+            let old = s;
+            e.step(&mut s, &best);
+            if !q.advance_to(&e, &old, &s, &cfg) { q.plant_by(0, &s, &cfg, None).unwrap(); }
+            q.agree().unwrap();
+        }
+    }
+    assert!(handed > 1000 && lost == 0, "{handed} lines went back to the waves, {lost} did not");
+}

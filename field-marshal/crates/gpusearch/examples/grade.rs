@@ -131,11 +131,12 @@ fn main() {
         let part = |c: char, of: f32, or: f32| if both { set(w, c, (or * of).round() as u32) as f32 / of } else { or };
         let wide = WaveHow { width: if both { set(w, kind, 16384) } else { 0 }, fill: set(w, 'f', 2), share: part('s', 100.0, room.share), cap: part('c', 10.0, room.cap), grow: part('g', 10.0, room.grow), bold: part('v', 10.0, room.bold), ..room };
         let (known, together) = (set(w, 'n', 512), set(w, 't', if alone { 8 } else { 1 }));
-        let key = if both { format!("{wide:?} {known} {together}") } else { w.to_string() };
+        let waiting = if kind == 'j' { set(w, 'w', 2048) } else { 2048 };
+        let key = if both { format!("{wide:?} {known} {together} {waiting}") } else { w.to_string() };
         let side = kit.sides.iter().position(|s| s.0 == key).unwrap_or_else(|| {
             let side = if both {
-                let one = FlowHow { most: 2048, together, known: known * 1024, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(rooms[1]) };
-                let mut f = Flow::new(chip(&one, 1024), &one);
+                let one = FlowHow { most: waiting, together, known: known * 1024, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(rooms[1]) };
+                let mut f = Flow::new(chip(&one, waiting.clamp(2048, 4096) as usize / 2), &one);
                 f.chip.look_up(known > 0);
                 let sea: AnySea = wave::open(parts(), &wide, 0, "".as_ref()).unwrap_or_else(|_| Box::new(wave::Slow::new(parts(), &wide)));
                 Side::Joint(Box::new(Joint::new(f, Waves::new(sea, &wide), how)))

@@ -105,6 +105,8 @@ pub struct Did { pub core: u32, pub abroad: u32, pub times: u32, pub gave: u32, 
     /// lines of the core's that the waves went on from, and of the waves' that the core did
     pub handed: u32,
     pub brought: u32,
+    /// ... and those of the core's that the waves have no such turns for: they count, but nobody goes on from there
+    pub lost: u32,
     /// seconds the halves took to tell each other
     pub took: f64,
     /// every line had its result at the end. Else some were still under way `GRACE` after the time was up, and count with what was expected of them
@@ -586,7 +588,8 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     /// All of it goes, down to the positions with a single line: what stays behind is found anew, and then the same results count twice.
     fn hand_over(&mut self, f: u32, w: u32) {
         let (first, mut next) = (f, vec![(f, w)]);
-        let (mut tried, mut kids): ([Vec<u32>; 2], Vec<[u32; 2]>) = Default::default();
+        // (`there`: where the core's turns stand in the waves' list)
+        let (mut tried, mut there, mut kids): ([Vec<u32>; 2], [Vec<u32>; 2], Vec<[u32; 2]>) = Default::default();
         while let Some((f, w)) = next.pop() {
             let g = self.flow.chip.tree().0[f as usize];
             if g.n == 0 || g.q == N_AWAY || g.result != 0 || !self.lists_too(w, f) { continue; }
@@ -594,22 +597,42 @@ impl<C: Chip, S: Sea> Joint<C, S> {
             let had = self.flow.link(f) == Some(w);
             let (t, s) = (self.flow.chip.tree(), self.waves.sea.store());
             let d = &mut s.nodes[w as usize];
-            // (the same position has the same turns in both, unless it was a root)
-            let same = |x: usize| s.acts[d.at[x] as usize * ACT_STEP..].iter().zip(&t.2[g.acts[x] as usize..][..g.hi[x] as usize]).all(|(a, b)| a.code == b.code);
-            if d.len != g.len || !same(0) || !same(1) { continue; }
             if had && d.n > g.n { continue; }
+            // (The same position has the same turns in both, but those with next to the same share may stand in another order: the halves' networks don't agree
+            // to the last digit. So each turn that a line of the core's took is looked for there.)
+            let mut lost = d.len != g.len;
+            for x in 0..2 {
+                (tried[x].clear(), there[x].clear());
+                if lost { break; }
+                let (l, m) = (&s.acts[d.at[x] as usize * ACT_STEP..][..long(d.len, x)], &t.2[g.acts[x] as usize..][..g.hi[x] as usize]);
+                for (i, b) in m.iter().enumerate() {
+                    let at = if l[i].code == b.code { Some(i) } else if b.n == 0 { None } else { l.iter().position(|a| a.code == b.code) };
+                    lost |= at.is_none() && b.n > 0;
+                    there[x].push(at.map_or(NONE, |i| i as u32));
+                    if b.n > 0 { tried[x].push(i as u32); }
+                }
+            }
+            if lost {
+                self.did.lost += g.n;
+                continue;
+            }
             if had { (d.n, d.w) = (0, 0.0); }
             (d.n, d.w, d.spare) = (d.n + g.n, d.w + g.w, 0);
             for x in 0..2 {
-                tried[x].clear();
-                let l = &t.2[g.acts[x] as usize..][..g.hi[x] as usize];
-                for (i, (a, b)) in s.acts[d.at[x] as usize * ACT_STEP..].iter_mut().zip(l).enumerate().filter(|p| p.1.1.n > 0) {
+                let l = &mut s.acts[d.at[x] as usize * ACT_STEP..];
+                for &i in &tried[x] {
+                    let (a, b) = (&mut l[there[x][i as usize] as usize], &t.2[(g.acts[x] + i) as usize]);
                     (a.n, a.w) = if had { (b.n, b.w) } else { (a.n + b.n, a.w + b.w) };
-                    tried[x].push(i as u32);
                 }
             }
             if f == first { self.did.handed += g.n; }
             self.flow.under(f, &tried, &mut kids);
+            // (the pairs as the waves have them)
+            kids.retain_mut(|k| {
+                let pair = [there[0].get((k[0] >> 16) as usize), there[1].get((k[0] & 0xffff) as usize)].map(|i| i.map_or(NONE, |i| *i));
+                k[0] = pair[0] << 16 | pair[1];
+                pair[0] != NONE && pair[1] != NONE
+            });
             for &[pair, c] in &kids {
                 soon(&self.flow.chip.tree().0[c as usize]);
                 self.waves.soon(w, (pair >> 16) as usize, (pair & 0xffff) as usize);
@@ -633,8 +656,14 @@ impl<C: Chip, S: Sea> Joint<C, S> {
     /// it go over into the core's tree (`whole`), or only those of that position itself. Returns its place in that tree.
     /// None: the core has to find all of it anew.
     fn bring(&mut self, from: u32, pair: u32, w: u32, whole: bool) -> Option<u32> {
+        if self.waves.sea.store().nodes[w as usize].n < 1 || !self.how.hands { return None; }
+        // (What the core found there by itself goes to the waves first and comes back with theirs. So it is one tree, and in their order. Not while it has lines
+        // under way there, and a large one stays: then theirs are added to it, if the order is the same.)
+        if let Some(f) = self.flow.kid(from, pair, false) {
+            let g = self.flow.chip.tree().0[f as usize];
+            if g.n > 0 && g.n <= MOVED_AT_ONCE && g.q == N_SEEN && g.same == 0 && self.flow.link(f).is_none() && !self.flow.passes(f) { self.hand_over(f, w); }
+        }
         let all = self.waves.sea.store().nodes[w as usize].n;
-        if all < 1 || !self.how.hands { return None; }
         let follows = self.how.follows;
         let (mut first, mut next, mut kids) = (None, vec![(from, pair, w)], Vec::new());
         while let Some((from, pair, w)) = next.pop() {

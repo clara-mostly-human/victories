@@ -693,9 +693,22 @@ static uint flow_busy(const Flow& f, uint* out, uint most) {
     }
     return n;
 }
+// Whether a line that is under way came by position `node`, or stands there.
+static bool flow_passes(const Flow& f, uint node) {
+    std::vector<bool> idle(f.lines.size(), false);
+    for (uint slot : f.room) idle[slot] = true;
+    for (size_t slot = 0; slot < f.lines.size(); slot++) {
+        if (idle[slot]) continue;
+        const FlowLine& l = f.lines[slot];
+        if (l.node == node) return true;
+        for (uint k = 0; k < l.len; k++)
+            if (l.step[k].at == node) return true;
+    }
+    return false;
+}
 // What the other half found at the position that `pair` leads to from `from` counts here too, on top of what is there: `n` lines with results `w`, its lists
 // `a` and `b` of `len` turns with theirs. `link`: its place there + 1, if what comes after it is to follow when it is wanted, else 0. Returns its place, NONE:
-// there is no room, or its answer is out.
+// there is no room, or its answer is out, or it has its turns in another order here; then nothing has changed.
 static uint flow_put(Flow& f, uint from, uint pair, const GPos& pos, float v, uint n, float w, uint len, const GAct* a, const GAct* b, uint link) {
     const GAct* l[2] = {a, b};
     FlowKid* k = flow_kid(f, from, pair, false);
@@ -715,11 +728,14 @@ static uint flow_put(Flow& f, uint from, uint pair, const GPos& pos, float v, ui
             d.w = w;
             return id;
         }
+        // (the two halves' networks don't agree to the last digit, so turns with next to the same share may stand in another order there)
         if (d.q != N_SEEN || d.result != 0 || d.len != len) return NONE;
+        for (uint x = 0; x < 2; x++)
+            for (uint i = 0; i < (len >> (16 * x) & 0xffff); i++)
+                if (f.acts[d.acts[x] + i].code != l[x][i].code) return NONE;
         for (uint x = 0; x < 2; x++)
             for (uint i = 0; i < (len >> (16 * x) & 0xffff); i++) {
                 GAct& t = f.acts[d.acts[x] + i];
-                if (t.code != l[x][i].code) return NONE;
                 t.n += l[x][i].n;
                 t.w += l[x][i].w;
                 if (t.n > 0) d.hi[x] = std::max(d.hi[x], i + 1);
