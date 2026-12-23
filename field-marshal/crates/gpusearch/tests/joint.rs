@@ -10,6 +10,7 @@ use victris_engine::pvsearch::{pick, PvConfig, Rng, Search};
 use victris_engine::state::Since;
 use victris_engine::Engine;
 use victris_gpusearch::clock;
+use victris_gpusearch::cores::{Cores, Nets};
 use victris_gpusearch::flow::{self, Chip, Flow, FlowHow, GAsk, GGot, Kid, Lost, SLOTS};
 use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::share::{Part, Share};
@@ -192,7 +193,11 @@ fn late_answers(early: bool) {
 // The next position is most often the one after the pair of turns that most lines went to, and that pair is the core's or shared. What the core had there
 // used to be forgotten at every move: a third of the lines of a move, and in some positions next to all of them.
 #[test]
-fn the_core_goes_on_with_its_tree() {
+fn the_core_goes_on_with_its_tree() { goes_on(0) }
+// The same where the core's batches come from threads on other cores, their network from somewhere else, and the GPU does the waves alone (`cores`).
+#[test]
+fn it_does_with_threads_that_make_its_batches() { goes_on(3) }
+fn goes_on(threads: usize) {
     clock::by_count(LOOK);
     let (mut kept, mut most) = (0, 0.0f64);
     for (map, seed) in [("columns-21", 5), ("pillars-21", 6)] {
@@ -204,7 +209,8 @@ fn the_core_goes_on_with_its_tree() {
         let gpu = Arc::new(Mutex::new(Gpu { from: clock::now(), free: 0.0 }));
         // (little room: the core's store is moved together on the way)
         let how = FlowHow { most: 256, together: 8, kids: 0, own: victris_gpusearch::joint::OWN, ..FlowHow::with_room(40_000) };
-        let mut q = Joint::new(Flow::new(flow::Slow::new(tables(), &how, 128, 1), &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.008), &wide), JointHow { think: 0.1, ..JointHow::default() });
+        let chip: Box<dyn Chip + Send> = if threads > 0 { Box::new(Cores::new(tables(), &how, 128, Box::new(Nets::new([&net], 128)), threads, 0).unwrap()) } else { Box::new(flow::Slow::new(tables(), &how, 128, 1)) };
+        let mut q = Joint::new(Flow::new(chip, &how), Waves::new(Timed(wave::Slow::new(tables(), &wide), Way::new(&gpu), |_| 0.008), &wide), JointHow { think: 0.1, ..JointHow::default() });
         q.plant_by(0, &s, &cfg, None).unwrap();
         for t in 0..14 {
             let lead = flow::Lead { e: &e, cfg: &cfg, root: &s };

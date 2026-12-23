@@ -47,6 +47,8 @@ pub const CAPIN: usize = 192;
 const AGES: i32 = 40;
 /// numbers of a view: its score, 68 kinds of turn, 3 spare
 pub const OUT: usize = 72;
+/// Numbers of a board's inputs where all of them are written, the zeros too: 663, and room for whole vectors (`cores.cpp`).
+pub const BOARD: usize = 672;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -377,6 +379,8 @@ pub mod cpu {
         fn gs_step(t: *const RawTables, s: *const GPos, codes: *const u32, out: *mut GPos, n: i32);
         fn gs_encode(t: *const RawTables, s: *const GPos, idx: *mut u16, val: *mut f32, cnt: *mut u16, n: i32);
         fn gs_lists(t: *const RawTables, s: *const GPos, aim: *const GAims, out: *const f32, even: f32, codes: *mut u32, priors: *mut f32, cnt: *mut u16, n: i32);
+        fn gs_cores_board(t: *const RawTables, s: *const GPos, out: *mut u16, n: i32) -> u32;
+        fn gs_cores_list(t: *const RawTables, s: *const GPos, aim: *const GAims, said: *const u16, even: f32, acts: *mut tree::GAct, cnt: *mut u16, n: i32);
     }
     pub fn sizes_agree() -> bool {
         let z = [std::mem::size_of::<GPos>(), std::mem::size_of::<GF>(), std::mem::size_of::<GShot>(), std::mem::size_of::<GArea>(), std::mem::size_of::<GRules>(), std::mem::size_of::<GAims>()];
@@ -418,5 +422,20 @@ pub mod cpu {
         let (mut i, mut x, mut c) = (vec![0u32; v * LISTS], vec![0f32; v * LISTS], vec![0u16; v]);
         unsafe { gs_lists(&t.raw(), s.as_ptr(), aim, out.as_ptr(), even, i.as_mut_ptr(), x.as_mut_ptr(), c.as_mut_ptr(), s.len() as i32) };
         (i, x, c)
+    }
+    /// The inputs as the threads of `cores` write them: `BOARD` half floats a view, the zeros too.
+    pub fn boards(t: &Tables, s: &[GPos]) -> Vec<u16> {
+        let mut x = vec![0u16; 2 * s.len() * BOARD];
+        let row = unsafe { gs_cores_board(&t.raw(), s.as_ptr(), x.as_mut_ptr(), s.len() as i32) };
+        assert_eq!(row as usize, BOARD);
+        x
+    }
+    /// `lists` as the threads of `cores` write them, from half floats.
+    pub fn lists_by_kind(t: &Tables, s: &[GPos], aim: &GAims, said: &[u16], even: f32) -> (Vec<tree::GAct>, Vec<u16>) {
+        let v = 2 * s.len();
+        assert!(said.len() == v * OUT);
+        let (mut a, mut c) = (vec![tree::GAct::default(); v * LISTS], vec![0u16; v]);
+        unsafe { gs_cores_list(&t.raw(), s.as_ptr(), aim, said.as_ptr(), even, a.as_mut_ptr(), c.as_mut_ptr(), s.len() as i32) };
+        (a, c)
     }
 }

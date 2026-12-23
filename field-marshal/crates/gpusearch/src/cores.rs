@@ -146,7 +146,7 @@ pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, models: &std::path::Path
     }
 }
 
-/// Positions a piece (`CORES_PIECE` in `cpu.cpp`).
+/// Positions a piece (`CORES_PIECE` in `cores.cpp`).
 const PIECE: usize = 32;
 /// How full a run of the network is meant to be, as in `gpu`.
 const FULL: f64 = 0.92;
@@ -156,14 +156,14 @@ const COLD: f64 = 0.25;
 /// Looks a thread takes for something to do before it goes to sleep: some 20 microseconds, about what waking it would take.
 const LOOKS: u32 = 1500;
 
-/// `CoresKept` in `cpu.cpp`.
+/// `CoresKept` in `cores.cpp`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Kept {
     head: [u32; 4],
     out: [u16; OUT],
 }
-/// `CoresJob` in `cpu.cpp`.
+/// `CoresJob` in `cores.cpp`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Job {
