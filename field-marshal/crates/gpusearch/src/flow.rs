@@ -347,7 +347,10 @@ pub fn open_beside(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, mode
             return open(maps, how, size, false, silent);
         }
         let mut m = gpu::Metal::open(maps, &FlowHow { armed: 0, ..*how }, size, true)?;
-        if let Err(why) = m.engine(&paths) { eprintln!("gpu search: {why}: the GPU runs the network"); }
+        match m.engine(&paths) {
+            Ok(()) => eprintln!("gpu search: the Neural Engine runs the network"),
+            Err(why) => eprintln!("gpu search: {why}: the GPU runs the network"),
+        }
         Ok(Box::new(m.silent_while(silent)))
     }
     #[cfg(not(gpusearch))]
