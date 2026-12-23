@@ -35,6 +35,15 @@ const V_EXTRAS: i32 = 84;
 const V_JOBS: i32 = 89;
 const V_FOUND: i32 = 38;
 const JOBS: usize = 4;
+/// `lists.metal`: the table of lists of turns, positions that wait for one, and what a solve with a tick less came to (with two ticks
+/// to go and more, last ticks, and the table of both)
+const V_LISTS: i32 = 172;
+const V_LACK: i32 = 173;
+const V_HINTS: i32 = 174;
+const V_HINT_LASTS: i32 = 175;
+const V_HINT_TABLE: i32 = 176;
+const LIST_SLOTS: usize = 1 << 19;
+const LACKS: usize = 1 << 18;
 /// A side's chances for one tick, 2 bytes each (field.metal).
 const TILES: usize = 228;
 const HEAD: i32 = 26;
@@ -189,6 +198,55 @@ impl WvState {
         }
         Some(w)
     }
+    /// The position again. `base`: any with the same map and rules.
+    pub fn state(&self, e: &Engine, base: &State) -> State {
+        let mut s = *base;
+        s.tick = self.tick as i32;
+        s.zone_radius = self.zone as i32;
+        (s.n_projectiles, s.n_areas) = (self.n_proj, self.n_areas);
+        for (o, f) in self.f.iter().zip(&mut s.fighters) {
+            f.hp = o.hp as i32;
+            f.state_end = o.state_end as i32;
+            f.ticks_outside = o.outside as i32;
+            f.power_until = if o.power == i16::MIN { NO_BUFF } else { o.power as i32 };
+            f.pos = o.pos.map(|v| v as i32);
+            f.state = fstate_of(o.state as i32);
+            f.alive = o.alive != 0;
+            f.invulnerable = false;
+            f.cd_move = o.step as i32;
+            f.cd_dash = o.dash as i32;
+            for (to, v) in f.cd_attack.iter_mut().zip(o.cd) {
+                *to = v as i32;
+            }
+        }
+        for (k, o) in self.p[..self.n_proj as usize].iter().enumerate() {
+            let AttackKind::Projectile { speed, .. } = e.rules.attacks[o.attack as usize].kind else { unreachable!() };
+            let (origin, d) = (o.o.map(|v| v as i32), o.d.map(|v| v as i32));
+            s.projectiles[k] = victris_engine::state::Projectile {
+                id: k as u32,
+                owner: o.owner,
+                attack: o.attack,
+                origin,
+                target: [origin[0] + d[0], origin[1] + d[1]],
+                traveled: o.k as i32 * speed * SUB as i32,
+                max_travel: UNLIMITED_TRAVEL as i32,
+                pos: o.p.map(|v| v as i32),
+                exact_pos: o.p.map(|v| v as i32 * SUB as i32),
+                speed,
+                damage: e.rules.attacks[o.attack as usize].damage,
+                bounces_left: o.bounces as i32,
+            };
+        }
+        for (k, o) in self.a[..self.n_areas as usize].iter().enumerate() {
+            let AttackKind::Area { radius, slow, .. } = e.rules.attacks[o.attack as usize].kind else { unreachable!() };
+            s.areas[k] = victris_engine::state::Area { id: k as u32, owner: o.owner, attack: o.attack, pos: o.p.map(|v| v as i32), origin: o.o.map(|v| v as i32), launched_tick: o.launched as i32, explodes_tick: o.explodes as i32, radius, damage: e.rules.attacks[o.attack as usize].damage, slow };
+        }
+        for k in 0..MAX_PADS {
+            s.pads[k].available = self.pads >> k & 1 == 1;
+            s.pads[k].respawn_tick = self.respawn[k] as i32;
+        }
+        s
+    }
     /// Is it the same position? (`other` made by the GPU: what stands where nothing is does not matter,
     /// and of a shot that is on the line between two tiles either can be the one it is on: only used to leave out those
     /// far away.)
@@ -267,6 +325,34 @@ struct Head {
     lazy: u32,
     stamp: [u32; 17],
     veils: u32,
+    n_lack: u32,
+    lack_max: u32,
+    lists_mask: u32,
+    hints_mask: u32,
+    hints_n: u32,
+    hinted: u32,
+    played: u32,
+    waves: u32,
+    sum: [[u32; 3]; 17],
+}
+/// A list of turns the GPU can look up: by `Lack::key`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct ListAt {
+    key: u64,
+    at: u32,
+    nt: u16,
+    few: u16,
+}
+/// A position that waits for a list of turns (`side`: bit 0 ours, 1 theirs) with `r` ticks to go.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Lack {
+    pub node: u32,
+    pub r: u32,
+    pub side: u32,
+    none: u32,
+    pub key: [u64; 2],
 }
 const _: () = assert!(std::mem::size_of::<Layer>() == 112);
 #[repr(C)]
@@ -531,6 +617,8 @@ impl LastGpu {
             lazy: std::env::var("WAVE_LAZY").map_or(2, |v| v.parse().unwrap()),
             cols: std::env::var("WAVE_COLS").map_or(1000, |v| v.parse().unwrap()),
             tell: std::env::var("WAVE_TELL").map_or(8, |v| v.parse().unwrap()),
+            lack_max: LACKS as u32,
+            lists_mask: LIST_SLOTS as u32 - 1,
             ..Default::default()
         };
     }
@@ -740,6 +828,176 @@ impl LastGpu {
         q.hope = [1000.0, -1000.0];
         q.firm = [0; 4];
         q.now = 0;
+    }
+
+    // ---- whole waves without the CPU in between (`lists.metal`)
+
+    /// Before `wave_open`: the lists of turns stay from solve to solve as long as there is room. `keep`: false when the CPU puts lists there itself.
+    pub fn wave_lists_ready(&mut self, room: usize, keep: bool) {
+        self.buf_of::<ListAt>(0, V_LISTS, LIST_SLOTS);
+        self.buf_of::<Lack>(0, V_LACK, LACKS);
+        if !keep || (self.bytes()[V_TURNS as usize] as usize) < 4 * room || self.held_turns > room / 4 * 3 || self.held_lists > LIST_SLOTS / 2 {
+            self.buf_of::<ListAt>(0, V_LISTS, LIST_SLOTS).fill(ListAt::default());
+            (self.held_turns, self.held_lists) = (0, 0);
+        }
+    }
+    /// After `wave_open`: what solve number `of` has left is what this one begins with (0: nothing).
+    pub fn wave_begin_from(&mut self, of: u64) {
+        let there = of != 0 && of == self.hints_of;
+        let slots = self.bytes()[V_HINT_TABLE as usize] as usize / 4;
+        self.buf_of::<Head>(0, HEAD, 1)[0].hints_mask = if there { slots as u32 - 1 } else { 0 };
+    }
+    /// Which lists the first positions have.
+    pub fn wave_first(&self) -> Vec<u32> {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        let mut l = self.wave_places(h.depth);
+        l.extend([at_place(10), V_LISTS as u32, at_place(11), V_LACK as u32, kernel("wave_first%"), h.roots]);
+        l
+    }
+    /// The positions that wait for lists; none does after.
+    pub fn wave_lacks(&self) -> Vec<Lack> {
+        let h = &mut self.buf_of::<Head>(0, HEAD, 1)[0];
+        let n = (h.n_lack as usize).min(LACKS);
+        h.n_lack = 0;
+        self.buf_of::<Lack>(0, V_LACK, LACKS)[..n].to_vec()
+    }
+    fn wave_list_of(&self, key: u64) -> Result<ListAt, usize> {
+        let t = self.buf_of::<ListAt>(0, V_LISTS, LIST_SLOTS);
+        let mut at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize;
+        loop {
+            let e = t[at & (LIST_SLOTS - 1)];
+            if e.nt == 0 {
+                return Err(at & (LIST_SLOTS - 1));
+            }
+            if e.key == key {
+                return Ok(e);
+            }
+            at += 1;
+        }
+    }
+    /// Is that list there?
+    pub fn wave_has(&self, key: u64) -> bool {
+        self.wave_list_of(key).is_ok()
+    }
+    /// A new one: turns, the first `few` of them those that aim no shot. False: there is no room.
+    pub fn wave_new_list(&mut self, key: u64, l: &[u32], few: usize, room: usize) -> bool {
+        if self.held_turns + l.len() > room || l.is_empty() || l.len() > 65535 || self.held_lists > LIST_SLOTS / 8 * 7 {
+            return false;
+        }
+        let Err(slot) = self.wave_list_of(key) else { return true };
+        self.wave_turns(self.held_turns as u32, l);
+        self.buf_of::<ListAt>(0, V_LISTS, LIST_SLOTS)[slot] = ListAt { key, at: self.held_turns as u32, nt: l.len() as u16, few: few as u16 };
+        self.held_turns += l.len();
+        self.held_lists += 1;
+        true
+    }
+    pub fn wave_held(&self) -> (usize, usize) {
+        (self.held_lists, self.held_turns)
+    }
+    /// Positions whose lists are there now: they get them, and at the start of the next commit what is known of them (`first`: all of the first
+    /// positions too). How many: for `wave_whole`.
+    pub fn wave_arrived(&self, l: &[Lack], first: bool) -> u32 {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        for k in l {
+            for z in (0..2).filter(|z| k.side >> z & 1 == 1) {
+                let e = self.wave_list_of(k.key[z]).expect("a list");
+                let q = &mut self.buf_of::<Node>(0, V_NODES, k.node as usize + 1)[k.node as usize];
+                (q.list[z], q.nt[z], q.few[z]) = (e.at, e.nt, e.few);
+            }
+        }
+        let roots = if first { h.roots } else { 0 };
+        let all: Vec<Lack> = (0..roots).map(|i| Lack { node: i, r: h.depth, ..Default::default() }).chain(l.iter().filter(|k| k.node >= roots).copied()).collect();
+        self.buf_of::<Lack>(0, V_LACK, LACKS.max(all.len()))[..all.len()].copy_from_slice(&all);
+        all.len() as u32
+    }
+    /// Is the list of side `z` at position `i` this one? (To check.)
+    pub fn wave_list_at(&self, i: u32, z: usize) -> (Vec<u32>, u16) {
+        let q = &self.buf_of::<Node>(0, V_NODES, i as usize + 1)[i as usize];
+        (if q.nt[z] == 0 { Vec::new() } else { self.wave_list(q.list[z], q.nt[z]) }, q.few[z])
+    }
+    fn wave_hint_places(&self, l: &mut Vec<u32>) {
+        l.extend(places(&[(10, V_HINT_TABLE), (11, V_HINTS), (12, V_HINT_LASTS)]));
+    }
+    /// `n` waves in one go, each down through all layers and back up; `rounds`: how often what is asked of a layer is gone through before the one
+    /// above goes on (with two ticks to go, with more). First what has arrived.
+    pub fn wave_whole(&self, arrived: u32, n: u32, rounds: [u32; 2]) -> Vec<u32> {
+        let depth = self.buf_of::<Head>(0, HEAD, 1)[0].depth;
+        let mut l = Vec::new();
+        if arrived > 0 {
+            l.extend(self.wave_places(depth));
+            self.wave_hint_places(&mut l);
+            l.extend([at_place(14), V_LACK as u32, kernel("wave_late%"), arrived]);
+        }
+        let mut one = self.wave_reset();
+        self.wave_layers(depth, 1, rounds, &mut one);
+        for _ in 0..n {
+            l.extend(&one);
+        }
+        l
+    }
+    fn wave_layers(&self, r: u32, times: u32, rounds: [u32; 2], l: &mut Vec<u32>) {
+        for _ in 0..times {
+            l.extend(self.wave_begin(r));
+            l.extend(self.wave_part(r));
+            if r > 2 {
+                let born = as_told(112 * r + 16 * 4 + 4);
+                l.extend([at_place(10), V_LISTS as u32, at_place(11), V_LACK as u32, kernel("wave_lists%"), born]);
+                self.wave_hint_places(l);
+                l.extend([kernel("wave_hint%"), born]);
+                l.extend(self.wave_places(r));
+            } else {
+                self.ends_part(l);
+            }
+            l.extend([kernel("wave_link%"), as_told(112 * r + 16 * 3 + 4)]);
+            l.extend([kernel("wave_hits%"), as_told(112 * r + 96), kernel("wave_ask%"), as_told(112 * r + 96), kernel("wave_sum%"), 1]);
+            if r > 2 {
+                self.wave_layers(r - 1, if r == 3 { rounds[0] } else { rounds[1] }, rounds, l);
+            }
+            l.extend(self.wave_up(r));
+        }
+    }
+    /// Waves in a row in which nothing was played, and are all the first positions solved?
+    pub fn wave_idle(&self) -> (u32, bool) {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        (h.wave - h.played, h.l[h.depth as usize].asked.n == 0)
+    }
+    /// By ticks to go: positions worked on, cells played and new positions, in all waves so far; the waves; and those that began with something known.
+    pub fn wave_sums(&self) -> ([[u32; 3]; 17], u32, u32) {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        (h.sum, h.waves, h.hinted)
+    }
+    /// What this solve came to, for the next one: `solve` is its number.
+    pub fn wave_keep(&mut self, solve: u64) -> Vec<u32> {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        let slots = (2 * (h.nodes + h.lasts) as usize).next_power_of_two().max(self.bytes()[V_HINT_TABLE as usize] as usize / 4).max(1024).next_power_of_two();
+        self.buf_of::<u32>(0, V_HINT_TABLE, slots).fill(0);
+        self.buf_of::<[u32; 54]>(0, V_HINTS, h.nodes as usize);
+        self.buf_of::<[u32; 6]>(0, V_HINT_LASTS, h.lasts as usize);
+        let head = &mut self.buf_of::<Head>(0, HEAD, 1)[0];
+        (head.hints_mask, head.hints_n) = (slots as u32 - 1, 0);
+        self.hints_of = solve;
+        let mut l = self.wave_places(h.depth);
+        self.wave_hint_places(&mut l);
+        l.extend([kernel("wave_keep%"), h.nodes, kernel("wave_keep_last%"), h.lasts]);
+        l
+    }
+    /// Before a solve in whole waves: room for its last ticks. And before each commit: are they to be forgotten?
+    pub fn wave_ends_ready(&mut self, first: bool) {
+        self.ends_ready(first);
+    }
+    pub fn wave_ends_part(&self, l: &mut Vec<u32>) {
+        self.ends_part(l);
+    }
+    /// After a commit: the last ticks the CPU has to work out, and why; and are there some nobody has looked at yet?
+    pub fn wave_ends_back(&mut self) -> (Vec<[u32; 2]>, bool) {
+        let v = self.ends_back();
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        (v, self.ends_open_yet(h.lasts))
+    }
+    /// (positions with two ticks to go and more, and last ticks; those are numbered from the end of the room on)
+    pub fn wave_counts(&self) -> [u32; 2] {
+        let h = self.buf_of::<Head>(0, HEAD, 1)[0];
+        [h.nodes, h.lasts]
     }
     fn est(&self, i: u32) -> f32 {
         let e = self.buf_of::<[f32; 2]>(0, V_ESTS, i as usize + 1)[i as usize];

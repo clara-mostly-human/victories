@@ -160,6 +160,12 @@ struct WvHead {
     uint lazy;              // (for trying out)
     uint stamp[17];         // of a layer's list of what is asked: its `turn`
     uint veils;             // (for trying out)
+    // positions that wait for a list (`lists.metal`), and the room; the tables of lists and of what a solve with a tick less came to
+    atomic_uint n_lack;
+    uint lack_max, lists_mask, hints_mask;
+    atomic_uint hints_n, hinted;
+    // the last wave in which a cell was played, waves in which something was asked, and by ticks to go: positions worked on, cells, new ones
+    uint played, waves, sum[17][3];
 };
 // (a new position that is the one a cell leads to without the shots in the air)
 constant uint BARE = 0x80000000;
@@ -470,6 +476,7 @@ kernel void wave_begin(constant uint& r [[buffer(25)]], device const WvState* st
     q.b = b;
     if (v.y - v.x <= eps || v.x >= b - eps || v.y <= a + eps) return;
     if (q.base != NONE && q.opened == 0) return;     // (`wave_veil` has asked for it without the shots)
+    if (q.nt[0] == 0 || q.nt[1] == 0) return;        // (a list of its turns is not there yet)
     if (q.made == 0) {
         for (int z = 0; z < 2; z++) {
             q.n[z] = 1;

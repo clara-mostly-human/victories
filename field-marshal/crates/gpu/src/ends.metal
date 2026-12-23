@@ -1,31 +1,54 @@
 #ifdef WAVE
 // ---------------------------------------------------------------- the last ticks of a wave, worked out by `rows.metal`
 //
-// `ends_count`: how many of a part's new positions are taken this time (of `Rows`, as numbers: 0 how many, 25 the last slot of the table
-// that keeps the stands asked for apart; 61 how many are left to the CPU; 62 and 63 from which on, and the most). `ends_load`: each as `rows.metal` wants it.
-// `ends_give`: what became of them, as bounds and chances of the position.
+// Last ticks are numbered as they are met, from the end of the room for positions on, so each pass takes the next so many of them.
+// `ends_count`: how many. `ends_load`: each as `rows.metal` wants it. `ends_give`: what became of them, as bounds and chances of the
+// position; one that could not be worked out goes on a list for the CPU, with why.
+// (words of `Rows`, as numbers: 0 how many, 25 the last slot of the table that keeps the stands asked for apart. Those after it are only for here:
+// 50 last ticks, 51 games and 52 stands so far, 53 and 54 of a list of some to be done again, whether this pass takes them and how many there
+// are, 56 to 58 groups, 59 how many are left to the CPU, 60 the next one, 61 the first one of this pass, 63 the most in a pass)
 #define ENDS_MASK 25
-#define ENDS_BACK 61
-#define ENDS_FROM 62
+#define ENDS_ALL 50
+#define ENDS_GAMES 51
+#define ENDS_STANDS 52
+#define ENDS_LIST 53
+#define ENDS_AGAIN 54
+#define ENDS_GROUPS 56
+#define ENDS_BACK 59
+#define ENDS_NEXT 60
+#define ENDS_FROM 61
 #define ENDS_MOST 63
-inline uint ends_n(device WvHead& h, device const uint* rows, uint r) {
-    const uint all = wv_n(h.l[r].born, h.mmax), from = rows[ENDS_FROM];
-    return from >= all ? 0 : min(all - from, rows[ENDS_MOST]);
-}
-kernel void ends_count(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device uint* rows [[buffer(27)]], uint gid [[thread_position_in_grid]]) {
+constant uint ENDS_CPU = 65536;     // room for those
+kernel void ends_count(device WvHead& h [[buffer(26)]], device uint* rows [[buffer(27)]], uint gid [[thread_position_in_grid]]) {
     if (gid != 0) return;
-    const uint n = ends_n(h, rows, r);
+    rows[ENDS_GAMES] += rows[5];
+    rows[ENDS_STANDS] += rows[23];
+    rows[5] = rows[23] = 0;
+    const uint all = min(atomic_load_explicit(&h.lasts, memory_order_relaxed), h.nmax - h.nmid), from = rows[ENDS_NEXT];
+    const bool again = rows[ENDS_AGAIN] != 0;
+    const uint n = min(again ? rows[ENDS_AGAIN] : all - min(from, all), rows[ENDS_MOST]);
     rows[0] = n;
-    rows[ENDS_BACK] = 0;
+    rows[ENDS_LIST] = again ? 1 : 0;
+    rows[ENDS_AGAIN] = 0;
+    rows[ENDS_FROM] = from;
+    if (!again) {
+        rows[ENDS_NEXT] = from + n;
+        rows[ENDS_ALL] += n;
+    }
     uint slots = 1024;
     while (slots < 2 * n) slots *= 2;
     rows[ENDS_MASK] = slots - 1;
+    rows[ENDS_GROUPS] = (n + 31) / 32;
+    rows[ENDS_GROUPS + 1] = rows[ENDS_GROUPS + 2] = 1;
+}
+inline uint ends_node(device const WvHead& h, device const uint* rows, device const uint* list, uint tid) {
+    return rows[ENDS_LIST] != 0 ? list[tid] : h.nmax - 1 - (rows[ENDS_FROM] + tid);
 }
 kernel void ends_load(WV_WORLD, device const WvState* states [[buffer(4)]], device GState* to [[buffer(6)]], device GWay* ways [[buffer(7)]], device uint* which [[buffer(8)]],
-                      device uint* world_x [[buffer(9)]], device float2* window [[buffer(10)]], device uint* goes [[buffer(11)]], device const WvMiss* misses [[buffer(14)]],
-                      device const uint* born [[buffer(15)]], device uint* whys [[buffer(16)]], device const uint* rows [[buffer(27)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= ends_n(h, rows, r)) return;
-    device const WvState& s = states[misses[born[rows[ENDS_FROM] + tid]].node];
+                      device uint* world_x [[buffer(9)]], device float2* window [[buffer(10)]], device uint* goes [[buffer(11)]], device const uint* list [[buffer(12)]],
+                      device const uint* rows [[buffer(27)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= rows[0]) return;
+    device const WvState& s = states[ends_node(h, rows, list, tid)];
     WV_CTX(c, W, s.world)
     wv_load(c, s);
     give(to[tid], c.s);
@@ -39,19 +62,19 @@ kernel void ends_load(WV_WORLD, device const WvState* states [[buffer(4)]], devi
     world_x[tid] = (uint)s.world | (uint)s.x << 8 | 1u << 9;
     window[tid] = float2(-INFINITY, INFINITY);
     goes[tid] = tid << 3 | s.pic;
-    whys[tid] = c.flags;
 }
-// (one with a word in `whys` is the CPU's: `LastGpu::wave_ends`)
-kernel void ends_give(constant uint& r [[buffer(25)]], device WvHead& h [[buffer(26)]], device const WvState* states [[buffer(4)]], device float2* bounds [[buffer(7)]],
-                      device const float2* worth [[buffer(5)]], device const uint* whys [[buffer(6)]], device const uint* rest [[buffer(9)]],
-                      device const WvMiss* misses [[buffer(14)]], device const uint* born [[buffer(15)]], device float2* ests [[buffer(18)]], device uint* rows [[buffer(27)]],
+kernel void ends_give(device WvHead& h [[buffer(26)]], device const WvState* states [[buffer(4)]], device float2* bounds [[buffer(7)]],
+                      device const float2* worth [[buffer(5)]], device const uint* whys [[buffer(6)]], device const uint* rest [[buffer(9)]], device uint2* back [[buffer(11)]],
+                      device const uint* list [[buffer(12)]], device float2* ests [[buffer(18)]], device uint* rows [[buffer(27)]],
                       device Chance* fields [[buffer(28)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= ends_n(h, rows, r)) return;
+    if (tid >= rows[0]) return;
+    const uint n = ends_node(h, rows, list, tid);
     if (whys[tid] != 0) {
-        atomic_fetch_add_explicit((device atomic_uint*)rows + ENDS_BACK, 1, memory_order_relaxed);
+        const uint i = atomic_fetch_add_explicit((device atomic_uint*)rows + ENDS_BACK, 1, memory_order_relaxed);
+        if (i < ENDS_CPU) back[i] = uint2(n, whys[tid]);
+        else atomic_fetch_or_explicit(&h.full, 2048, memory_order_relaxed);
         return;
     }
-    const uint n = misses[born[rows[ENDS_FROM] + tid]].node;
     device const WvState& s = states[n];
     const int now = max((int)s.f[s.x].hp, 0) - max((int)s.f[1 - s.x].hp, 0);
     const float2 v = worth[tid] - (float)now;

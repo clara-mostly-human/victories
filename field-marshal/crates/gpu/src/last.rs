@@ -10,7 +10,7 @@
 use crate::*;
 use std::collections::HashMap;
 
-const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("stand.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("stands.metal"), include_str!("mixed.metal"), include_str!("holds.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"), include_str!("wave.metal"), include_str!("field.metal"), include_str!("wave2.metal"), include_str!("ends.metal"), include_str!("rows.metal"));
+const SHADER2: &str = concat!(include_str!("step.metal"), include_str!("last.metal"), include_str!("cells.metal"), include_str!("chain.metal"), include_str!("stand.metal"), include_str!("sides.metal"), include_str!("ones.metal"), include_str!("stands.metal"), include_str!("mixed.metal"), include_str!("holds.metal"), include_str!("duo.metal"), include_str!("trio.metal"), include_str!("twos.metal"), include_str!("wave.metal"), include_str!("field.metal"), include_str!("wave2.metal"), include_str!("lists.metal"), include_str!("ends.metal"), include_str!("rows.metal"));
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -53,7 +53,7 @@ mod none {
 use none::*;
 
 /// buffers of a queue (`NBUF2` in shim.m)
-const NBUF: usize = 176;
+const NBUF: usize = 184;
 const L_STATES: i32 = 4;
 const L_SWEEPS: i32 = 5;
 const L_FLIGHTS: i32 = 6;
@@ -110,7 +110,7 @@ const SHOTS: usize = 64;
 #[rustfmt::skip]
 /// (`@`: with room for only the two shots of a tick beside those in the air, as every kernel is
 /// that plays no groups of shots; the less a play holds, the more of them the GPU does at once)
-const KERNELS: [&str; 113] = [
+const KERNELS: [&str; 120] = [
     "last_bodies", "last_shots", "last_bounds",
     "play_lines", "line_bodies", "line_shots", "line_clear", "line_same", "line_groups",
     "miss_groups", "ones_same", "ones_groups",
@@ -123,6 +123,7 @@ const KERNELS: [&str; 113] = [
     "play_lines#1", "play_lines#2", "play_lines#3", "play_lines#4", "play_lines#5", "play_lines#6",
     "wide_groups", "ones_mixed_wide",
     "wave_reset%", "wave_clear%", "wave_part%", "wave_begin%", "wave_play%", "wave_same%", "wave_born%", "wave_link%", "wave_ask%", "wave_worth%", "wave_hits%", "wave_zero%", "wave_row%", "wave_shots%", "wave_tell%", "wave_plan%", "wave_base%", "wave_kin%", "wave_kin2%", "wave_veil%", "wave_lift%",
+    "wave_lists%", "wave_first%", "wave_hint%", "wave_late%", "wave_keep%", "wave_keep_last%", "wave_sum%",
     "ends_count%", "ends_load%", "ends_give%",
     "rows_begin@", "rows_want@", "rows_round@", "rows_dress@", "rows_plain@", "rows_look@", "rows_late@", "rows_later@", "rows_groups@", "rows_sure@", "rows_tiny@", "rows_mix@", "rows_wide@", "rows_rest@",
 ];
@@ -346,6 +347,10 @@ pub struct LastGpu {
     pub(crate) ends_runs: Vec<(u32, u32, Vec<(i32, i32)>)>,
     pub(crate) ends_games: u32,
     pub ends: crate::ends::Ends,
+    /// words of the lists of turns that stay from solve to solve, and how many lists; what a solve left for the next one (its number)
+    pub(crate) held_turns: usize,
+    pub(crate) held_lists: usize,
+    pub(crate) hints_of: u64,
 }
 
 unsafe impl Send for LastGpu {}
@@ -360,7 +365,7 @@ impl LastGpu {
     pub fn open() -> Result<LastGpu, String> {
         // (WAVE_METAL=FOLDER: the kernels as they are in that folder now, to try a change without building)
         let now = std::env::var("WAVE_METAL").ok().map(|d| {
-            ["step", "last", "cells", "chain", "stand", "sides", "ones", "stands", "mixed", "holds", "duo", "trio", "twos", "wave", "field", "wave2", "ends", "rows"].iter().map(|n| std::fs::read_to_string(format!("{d}/{n}.metal")).unwrap()).collect::<String>()
+            ["step", "last", "cells", "chain", "stand", "sides", "ones", "stands", "mixed", "holds", "duo", "trio", "twos", "wave", "field", "wave2", "lists", "ends", "rows"].iter().map(|n| std::fs::read_to_string(format!("{d}/{n}.metal")).unwrap()).collect::<String>()
         });
         let src = CString::new(now.as_deref().unwrap_or(SHADER2)).unwrap();
         let entries = CString::new(KERNELS.map(|k| if ["play_lines", "line_bodies", "line_shots", "trio_birth"].contains(&k) || k.contains(['@', '#', '%']) { k.to_string() } else { format!("{k}@") }).join(",")).unwrap();
@@ -370,7 +375,7 @@ impl LastGpu {
             let end = err.iter().position(|b| *b == 0).unwrap_or(err.len());
             return Err(String::from_utf8_lossy(&err[..end]).to_string());
         }
-        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, tiles: false, kill: 0, depth: 1, twos: 0, ends_runs: Vec::new(), ends_games: 0, ends: Default::default() })
+        Ok(LastGpu { h, worlds: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), aims: Vec::new(), trips: Trips::default(), sides: HashMap::default(), n_bodies: 0, n_turns: 0, games: Vec::new(), bodies: Vec::new(), turns: Vec::new(), list: Vec::new(), held: Vec::new(), n_duos: 0, n_trios: 0, n_born: 0, tiles: false, kill: 0, depth: 1, twos: 0, ends_runs: Vec::new(), ends_games: 0, ends: Default::default(), held_turns: 0, held_lists: 0, hints_of: 0 })
     }
 
     fn buf<T>(&self, which: i32, n: usize) -> &mut [T] {

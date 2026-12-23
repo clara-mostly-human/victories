@@ -167,7 +167,7 @@ int vgpu_wait(void* p, int slot, double* gpu_ms) {
 // same buffers. The kernels are compiled once for all the queues that use them.
 
 // (31 of them can be bound at a time)
-#define NBUF2 176
+#define NBUF2 184
 #define NKERNELS 128
 // kept once for a queue, not once a slot: the maps' and rules' tables, the lists of turns, the
 // looked-up tables

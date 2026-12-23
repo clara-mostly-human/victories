@@ -49,6 +49,9 @@ pub struct Went {
     pub chances: [f64; 2],
     pub whys: std::collections::BTreeMap<u32, u64>,
     pub last: victris_gpu::ends::Ends,
+    /// lists made in this solve, and those looked at again that were not the ones the CPU has there
+    pub made: u64,
+    pub lists_checked: [u64; 2],
 }
 
 /// What the CPU still does.
@@ -107,7 +110,13 @@ impl Lists {
 
 /// What a solve with a tick less came to, by position and the store's fingerprint: what it is likely to be worth, and the
 /// turns of each side's mix.
-pub type Hints = HashMap<(usize, u128), (f32, [Vec<u32>; 2])>;
+type Known = HashMap<(usize, u128), (f32, [Vec<u32>; 2])>;
+#[derive(Default)]
+pub struct Hints {
+    known: Known,
+    /// or, after a solve in whole waves, the number of that: the GPU has kept it
+    of: u64,
+}
 
 /// A position as it stands (the store's fingerprint is the same for its pictures too, and there the turns point elsewhere).
 fn stands(e: &victris_engine::Engine, s: &State, x: usize) -> Option<u128> {
@@ -180,7 +189,7 @@ fn know(gpu: &mut LastGpu, lists: &Lists, by: &By, g: &Given, i: usize, node: u3
     gpu.wave_guess(node, &on);
 }
 
-fn hint(gpu: &mut LastGpu, lists: &Lists, by: &By, hints: &Hints, g: &Given, i: usize, node: u32, w: u32, s: &State, r: u32) -> bool {
+fn hint(gpu: &mut LastGpu, lists: &Lists, by: &By, hints: &Known, g: &Given, i: usize, node: u32, w: u32, s: &State, r: u32) -> bool {
     let known = stands(g.e, s, g.x).and_then(|k| hints.get(&(i, k)));
     let Some((est, guess)) = known.or_else(|| hints.get(&(i, g.win.key(s, g.x, r - 1).0))) else { return false };
     let on = [0, 1].map(|z| {
@@ -219,7 +228,10 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
         None => LastGpu::open()?,
     };
     gpu.kill = kill;
-    let r = solve_on(&mut gpu, t0, all, depth, eps, most, tries, room, by, hints, shelf);
+    // (WAVE_WHOLE=0, or for what only that way can do: the CPU follows every position)
+    let set = |v: &str| std::env::var(v).is_ok();
+    let step = by.check || shelf.is_some() || std::env::var("WAVE_WHOLE").is_ok_and(|v| v == "0") || ["WAVE_DUMP", "WAVE_TREE", "WAVE_PROVE"].iter().any(|v| set(v)) || std::env::var("WAVE_ENDS").is_ok_and(|v| v != "1");
+    let r = if step { solve_on(&mut gpu, t0, all, depth, eps, most, tries, room, by, hints, shelf) } else { solve_whole(&mut gpu, t0, all, depth, eps, most, tries, room, by, hints) };
     if r.is_ok() {
         OPEN.lock().unwrap().push(gpu);
     }
@@ -229,6 +241,8 @@ pub fn solve(all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: R
 fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints, mut shelf: Option<&mut Shelf>) -> Result<(Vec<[f32; 2]>, Went), String> {
     gpu.depth = depth;
     gpu.ends = Default::default();
+    gpu.wave_lists_ready(room.turns, false);
+    gpu.wave_ends_ready(true);
     let mut wins = Windows::default();
     let mut there = Vec::new();
     for g in all {
@@ -240,7 +254,7 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
     let mut lists = Lists::default();
     for (i, g) in all.iter().enumerate() {
         lists.put(gpu, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, room.turns)?;
-        hint(gpu, &lists, by, hints, g, i, i as u32, there[i].0.world as u32, &g.s, depth);
+        hint(gpu, &lists, by, &hints.known, g, i, i as u32, there[i].0.world as u32, &g.s, depth);
         let pic = SYMS.iter().position(|y| *y == g.win.key(&g.s, g.x, depth).1).unwrap();
         if let Some(k) = shelf.as_ref().filter(|_| !std::env::var("WAVE_SHELF_ROOT").is_ok_and(|v| v == "0")).and_then(|l| from_shelf(l, g, &g.s, depth, (there[i].1, pic), [-1000.0, 1000.0])).filter(|k| k.1 != 2).map(|k| k.0) {
             know(gpu, &lists, by, g, i, i as u32, there[i].0.world as u32, &g.s, depth, &k);
@@ -288,35 +302,38 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
                 let mut l = gpu.wave_part(r);
                 let there_too = r == 2 && ends_on > 0 && dump.is_none() && tree.is_none();
                 if there_too {
-                    gpu.ends_part(0, &mut l);
+                    gpu.wave_ends_ready(false);
+                    gpu.wave_ends_part(&mut l);
                 }
                 went.run(gpu, &l)?;
                 let mut born = Vec::new();
                 if there_too {
                     // (some may wait for ways to stand, and there is only so much room at once; what the GPU can not work out is for here)
-                    let births = gpu.wave_births(r);
                     let mut back = Vec::new();
                     loop {
-                        let (next, b) = gpu.ends_done(births);
+                        let (b, more) = gpu.wave_ends_back();
                         back.extend(b);
-                        let Some(from) = next else { break };
+                        if !more {
+                            break;
+                        }
+                        gpu.wave_ends_ready(false);
                         let mut l = gpu.wave_places(r);
-                        gpu.ends_part(from, &mut l);
+                        gpu.wave_ends_part(&mut l);
                         went.run(gpu, &l)?;
                     }
+                    left_over = back.iter().map(|b| b[0]).collect();
+                    born = gpu.wave_born(r);
                     if ends_on == 2 || by.check {
-                        born = gpu.wave_born(r);
                         for b in &back {
-                            *went.whys.entry(b.1).or_insert(0) += 1;
+                            *went.whys.entry(b[1]).or_insert(0) += 1;
                         }
-                        left_over = back.iter().map(|b| b.0).collect();
                     } else {
-                        born = gpu.wave_these(back.iter().map(|b| b.0));
+                        born.retain(|b| left_over.contains(&b.node));
                     }
                 } else {
                     born.extend(gpu.wave_born(r));
                 }
-                for (nth, b) in born.into_iter().enumerate() {
+                for b in born {
                     let (i, from) = &seen[&b.from];
                     let (g, i) = (&all[*i], *i);
                     let mut st = *from;
@@ -359,7 +376,7 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
                         let on_here = &on;
                         went.ms[3] += t.elapsed().as_secs_f64() * 1e3;
                         let v = v as f32;
-                        if there_too && (ends_on == 2 || by.check) && !left_over.contains(&(nth as u32)) {
+                        if there_too && (ends_on == 2 || by.check) && !left_over.contains(&b.node) {
                             // (what the GPU has made of it stays, and is only looked at)
                             let u = gpu.wave_bounds(b.node);
                             let on = gpu.wave_chances(b.node);
@@ -377,12 +394,7 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
                             }
                             continue;
                         }
-                        // (a pad it can come to, by its own step or pushed there)
-                        let power = [1 - g.x, g.x].map(|o| {
-                            let f = &st.fighters[o];
-                            f.power_until != victris_engine::state::NO_BUFF || (0..g.e.map.pads.len()).any(|k| g.e.map.pads[k].kind == victris_engine::map::PadKind::Power && (st.pads[k].available || st.pads[k].respawn_tick <= st.tick + 1) && (g.e.map.pads[k].pos[0] - f.pos[0]).abs().max((g.e.map.pads[k].pos[1] - f.pos[1]).abs()) <= 4)
-                        });
-                        gpu.wave_on(b.node, on, power);
+                        gpu.wave_on(b.node, on, may_power(g, &st));
                         if dump.is_some() {
                             worth.push(v + lead(&st, g.x) as f32);
                         }
@@ -415,7 +427,7 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
                             seen.insert(b.node, (i, st));
                             continue;
                         }
-                        went.hinted += hint(gpu, &lists, by, hints, g, i, b.node, there[i].0.world as u32, &st, r - 1) as u64;
+                        went.hinted += hint(gpu, &lists, by, &hints.known, g, i, b.node, there[i].0.world as u32, &st, r - 1) as u64;
                         seen.insert(b.node, (i, st));
                     }
                 }
@@ -482,19 +494,20 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
             eprintln!("wave {}: {:?} {:?} {:?} {:?}", went.waves, v, gpu.wave_look(0), gpu.wave_bites(), (1..=depth).rev().map(|r| gpu.wave_layer(r)).collect::<Vec<_>>());
         }
     }
-    hints.clear();
+    hints.known.clear();
+    hints.of = 0;
     for (w, k, v) in gpu.wave_lasts() {
         for i in (0..all.len()).filter(|i| there[*i].0.world == w) {
-            hints.insert((i, k), (v, [Vec::new(), Vec::new()]));
+            hints.known.insert((i, k), (v, [Vec::new(), Vec::new()]));
         }
     }
     for (n, (i, s)) in &seen {
         if let Some(p) = gpu.wave_plan(*n) {
             let r = depth - (s.tick - all[*i].s.tick) as u32;
             if let Some(k) = stands(all[*i].e, s, all[*i].x) {
-                hints.insert((*i, k), p.clone());
+                hints.known.insert((*i, k), p.clone());
             }
-            hints.insert((*i, all[*i].win.key(s, all[*i].x, r).0), p);
+            hints.known.insert((*i, all[*i].win.key(s, all[*i].x, r).0), p);
         }
     }
     if let Some(shelf) = &mut shelf {
@@ -545,4 +558,163 @@ fn solve_on(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32,
     went.told = gpu.wave_told();
     went.secs = t0.elapsed().as_secs_f64();
     Ok(((0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect(), went))
+}
+
+/// The turns of a side as the GPU has them, those that aim no shot first (and for each body that can shoot what all its shots have in
+/// common), and how many those are.
+fn list_of(by: &By, g: &Given, i: usize, s: &State, seat: usize, r: u32) -> Option<(Vec<u32>, usize)> {
+    let l: Option<Vec<u32>> = (by.turns)(i, s, seat, r).iter().map(|t| code(g.e, t)).collect();
+    let (shots, mut plain): (Vec<u32>, Vec<u32>) = l?.into_iter().partition(|t| is_shot(*t));
+    let mut bodies: Vec<u32> = shots.iter().map(|t| unaimed(*t)).collect();
+    bodies.sort_unstable();
+    bodies.dedup();
+    plain.extend(bodies);
+    let few = plain.len();
+    Some((plain.into_iter().chain(shots).collect(), few))
+}
+
+/// The same with whole waves on the GPU (`lists.metal`): the CPU makes the lists of turns that are not there yet, and works out the few last
+/// ticks the GPU can not.
+#[allow(clippy::too_many_arguments)]
+fn solve_whole(gpu: &mut LastGpu, t0: Instant, all: &[Given], depth: u32, eps: f32, most: u32, tries: u32, room: Room, by: &By, hints: &mut Hints) -> Result<(Vec<[f32; 2]>, Went), String> {
+    static SOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    gpu.depth = depth;
+    gpu.wave_lists_ready(room.turns, true);
+    gpu.wave_ends_ready(true);
+    let mut wins = Windows::default();
+    let mut there = Vec::new();
+    for g in all {
+        let w = world(gpu, &mut wins, g.e, g.win).ok_or("a world the GPU does not hold")?;
+        let s = WvState::of(g.e, &g.s, w, g.x).ok_or("a position the GPU does not hold")?;
+        there.push((s, g.win.key(&g.s, g.x, depth).0));
+    }
+    gpu.wave_open(room, &there, depth, eps, tries);
+    gpu.wave_begin_from(hints.of);
+    // (any position of that map and those rules, seen from the same seat)
+    let of_world: HashMap<(u8, u8), usize> = there.iter().enumerate().map(|(i, t)| ((t.0.world, t.0.x), i)).collect();
+    let rounds: Vec<u32> = std::env::var("WAVE_ROUNDS").unwrap_or("2,1".into()).split(',').map(|v| v.parse().unwrap()).collect();
+    let rounds = [rounds[0], rounds[1]];
+    // (WAVE_AT_ONCE: waves in a commit, at the most)
+    let at_once: u32 = std::env::var("WAVE_AT_ONCE").map_or(8, |v| v.parse().unwrap());
+    let mut went = Went::default();
+    went.ms[0] = t0.elapsed().as_secs_f64() * 1e3;
+    let l = gpu.wave_first();
+    went.run(gpu, &l)?;
+    let (mut first, mut n) = (true, 1);
+    loop {
+        // Lists that are missing.
+        let t = Instant::now();
+        let lacks = gpu.wave_lacks();
+        for k in &lacks {
+            let s = gpu.wave_state(k.node);
+            let i = of_world[&(s.world, s.x)];
+            let g = &all[i];
+            let mut st = None;
+            for z in (0..2).filter(|z| k.side >> z & 1 == 1) {
+                if gpu.wave_has(k.key[z]) {
+                    continue;
+                }
+                let st = st.get_or_insert_with(|| s.state(g.e, &g.s));
+                let seat = if z == 0 { s.x as usize } else { 1 - s.x as usize };
+                let (l, few) = list_of(by, g, i, st, seat, k.r).ok_or("a turn without a number")?;
+                if !gpu.wave_new_list(k.key[z], &l, few, room.turns) {
+                    return Err(format!("no room for the lists: {:?}", gpu.wave_held()));
+                }
+                went.made += 1;
+            }
+        }
+        let arrived = gpu.wave_arrived(&lacks, first);
+        went.ms[4] += t.elapsed().as_secs_f64() * 1e3;
+        // Last ticks that are left to the CPU.
+        let t = Instant::now();
+        let (back, more) = gpu.wave_ends_back();
+        for b in &back {
+            let s = gpu.wave_state(b[0]);
+            let i = of_world[&(s.world, s.x)];
+            let g = &all[i];
+            let st = s.state(g.e, &g.s);
+            let (v, on) = (by.last)(i, &st);
+            gpu.wave_on(b[0], on, may_power(g, &st));
+            gpu.wave_set(b[0], [v as f32; 2]);
+            *went.whys.entry(b[1]).or_insert(0) += 1;
+        }
+        went.ms[3] += t.elapsed().as_secs_f64() * 1e3;
+        went.told = gpu.wave_told();
+        went.last = gpu.ends;
+        if went.told.full != 0 {
+            (went.lists, went.turns) = (gpu.wave_held().0, gpu.wave_held().1 as u32);
+            return Err(format!("no room: {went:?}"));
+        }
+        if !first {
+            let (idle, done) = gpu.wave_idle();
+            if done || went.told.waves >= most || idle >= 5 && lacks.is_empty() && back.is_empty() && !more {
+                break;
+            }
+        }
+        first = false;
+        n = if lacks.len() > 32 { 1 } else { (2 * n).min(at_once) };
+        gpu.wave_ends_ready(false);
+        let l = gpu.wave_whole(arrived, n.min(most - went.told.waves), rounds);
+        let ms = went.gpu_ms;
+        went.run(gpu, &l)?;
+        // (a commit is to stay far below what Metal lets run)
+        if went.gpu_ms - ms > 400.0 {
+            n = 1;
+        }
+        if std::env::var("WAVE_SHOW").is_ok() {
+            eprintln!("waves {}: {:?} {:.1} ms, {} waited for lists, {} last ticks for the CPU, {:?}", gpu.wave_told().waves, gpu.wave_bounds(0), went.gpu_ms - ms, lacks.len(), back.len(), gpu.wave_sums().0.iter().rev().filter(|s| s[0] > 0).collect::<Vec<_>>());
+        }
+    }
+    let (sums, waves, hinted) = gpu.wave_sums();
+    went.waves = waves;
+    went.hinted = hinted as u64;
+    for (r, s) in sums.iter().enumerate() {
+        (went.worked[r], went.cells[r], went.nodes[r]) = (s[0] as u64, s[1] as u64, s[2] as u64);
+    }
+    (went.lists, went.turns) = (gpu.wave_held().0, gpu.wave_held().1 as u32);
+    // (WAVE_LISTS=N: every Nth position's lists are made again and compared)
+    if let Some(each) = std::env::var("WAVE_LISTS").ok().map(|v| v.parse::<usize>().unwrap()) {
+        for n in (0..gpu.wave_counts()[0]).step_by(each) {
+            let s = gpu.wave_state(n);
+            let i = of_world[&(s.world, s.x)];
+            let g = &all[i];
+            let st = s.state(g.e, &g.s);
+            // (if there are more of that world it is not known which it comes from)
+            if there.iter().filter(|t| t.0.world == s.world).count() > 1 {
+                continue;
+            }
+            let r = depth - (st.tick - g.s.tick) as u32;
+            for z in 0..2 {
+                let (l, few) = gpu.wave_list_at(n, z);
+                if l.is_empty() {
+                    continue;
+                }
+                let want = list_of(by, g, i, &st, if z == 0 { s.x as usize } else { 1 - s.x as usize }, r).unwrap();
+                went.lists_checked[0] += 1;
+                if (l, few as usize) != want {
+                    went.lists_checked[1] += 1;
+                    if went.lists_checked[1] < 4 {
+                        eprintln!("LIST of side {z} with {r} ticks to go: {} turns here, {} there ({} {} without a shot): {st:?}", want.0.len(), gpu.wave_list_at(n, z).0.len(), want.1, few);
+                    }
+                }
+            }
+        }
+    }
+    let number = SOLVES.fetch_add(1, Ordering::Relaxed);
+    let t = Instant::now();
+    let l = gpu.wave_keep(number);
+    went.run(gpu, &l)?;
+    went.ms[0] += t.elapsed().as_secs_f64() * 1e3;
+    hints.known.clear();
+    hints.of = number;
+    went.secs = t0.elapsed().as_secs_f64();
+    Ok(((0..all.len() as u32).map(|i| gpu.wave_bounds(i)).collect(), went))
+}
+
+/// May the other hit each side with power in a last tick? (By a pad it can come to, by its own step or pushed there.)
+fn may_power(g: &Given, st: &State) -> [bool; 2] {
+    [1 - g.x, g.x].map(|o| {
+        let f = &st.fighters[o];
+        f.power_until != victris_engine::state::NO_BUFF || (0..g.e.map.pads.len()).any(|k| g.e.map.pads[k].kind == victris_engine::map::PadKind::Power && (st.pads[k].available || st.pads[k].respawn_tick <= st.tick + 1) && (g.e.map.pads[k].pos[0] - f.pos[0]).abs().max((g.e.map.pads[k].pos[1] - f.pos[1]).abs()) <= 4)
+    })
 }
