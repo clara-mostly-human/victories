@@ -44,7 +44,8 @@ the processor, give the same moves as the search it is checked against (`tests/f
 
 **Shots into the lanes of an opponent out of sight**, the same network with them against without them, 800 lines a move, both from their own view:
 columns 200 55.2% +-6.7, pillars 170 59.8% +-7.2 (200 games each). The networks were never taught with them; the training games have them since
-Dec 23 12:07Z. Against an opponent that has none but whose search expects them of us: columns 55.8% +-6.3 (200 games).
+Dec 23 12:07Z. Against an opponent that has none but whose search expects them of us: columns 55.8% +-6.3, pillars 170 51.7% +-6.3,
+hp +5.0 a game (200 games each).
 The shots are added to the root's list by the same code for the processor and the chip (`pvsearch::lead_turns`), so nothing new runs on the
 chip; with its kernels run on the processor it makes the same choices as the ordinary search, line for line, in 40 of 40 positions on columns
 and 36 of 40 on pillars (39 of 40 there without them). In the engine every one of 12,609 such shots hits a fighter that stands where its turn takes it (`tests/pvnet.rs`).
