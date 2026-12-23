@@ -4,6 +4,7 @@
 //! log and playbook choices; they share this code and the engine.
 
 pub mod arena;
+pub mod endworth;
 pub mod fleet_hook;
 pub mod flight;
 pub mod onetick;
