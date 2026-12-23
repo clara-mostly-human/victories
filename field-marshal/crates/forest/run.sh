@@ -16,7 +16,7 @@ cd "$(dirname "$0")" || exit 1
 # (which map this Mac plays and its number among the training's machines stand in the files `map` and `worker`, once)
 H=$PWD; map=${MAP:-$(cat map 2>/dev/null || echo pillars-21)}; worker=${WORKER:-$(cat worker 2>/dev/null || echo 90)}; R=$H/root/$map; bin=$H/field-marshal/target/release
 gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 34359738368) / 1073741824 ))
-store=${STORE:-$([ $gb -ge 60 ] && echo 12 || { [ $gb -ge 30 ] && echo 3.5 || echo 2; })}; limit=${LIMIT:-$(( gb >= 60 ? 24 : gb >= 30 ? 7 : 5 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : gb >= 30 ? 192 : 128 ))}
+if [ $gb -ge 60 ]; then store=12; elif [ $gb -ge 30 ]; then store=3.5; else store=2; fi; store=${STORE:-$store}; limit=${LIMIT:-$(( gb >= 60 ? 24 : gb >= 30 ? 7 : 5 ))}; games=${GAMES:-$(( gb >= 60 ? 512 : gb >= 30 ? 192 : 128 ))}
 every=${EVERY:-420}   # seconds between two packages, at least
 mkdir -p in out held run/logs "$R/nets" "$R/lessons"
 now() { date -u +%H:%M:%SZ; }
