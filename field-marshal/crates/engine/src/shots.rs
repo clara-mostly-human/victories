@@ -5,7 +5,7 @@
 //! that ends in the shot only `eps` times as often. Where no move gets it out, it is hit for sure. `eps` is found from the
 //! shots of real games (`bin/shots`).
 
-use crate::crossing::{Crossing, Places};
+use crate::crossing::{Crossing, Feet, Places};
 use crate::geom::{add, chebyshev, P};
 use crate::map::MapData;
 use crate::movemap::{wait_of, GOS};
@@ -23,31 +23,24 @@ pub type Danger = Vec<Vec<u16>>;
 
 /// The other as a shot meets it: where it is and what it does.
 pub struct Target {
-    /// the ticks it cannot move at all (stunned or slowed)
-    stays: usize,
-    at: usize,
-    wait: usize,
-    /// where it can be from the end of `stays` on
+    feet: Feet,
+    /// where it can be by tick
     places: Vec<Places>,
 }
 
 impl Crossing<'_> {
     /// Fighter `o` of `s` for the next `ticks` ticks.
-    pub fn target(&self, s: &State, o: usize, ticks: usize) -> Target {
-        let (w, f) = (wait_of(s, o), &s.fighters[o]);
-        let known = self.m.waits.iter().position(|x| *x == w);
-        // (stunned or slowed: it goes on from the wait nearest to its own when that is over)
-        let stays = if known.is_some() { 0 } else { (w.held.max(w.step - 1).max(1) as usize).min(ticks) };
-        let dash = (f.cd_dash - stays as i32).clamp(0, 11);
-        let wait = known.or_else(|| self.m.waits.iter().position(|x| x.held == 0 && x.step == 0 && x.dash == dash)).unwrap_or(0);
-        let at = self.m.place(self.m.tile_at(f.pos));
-        Target { stays, at, wait, places: self.ahead(at, wait, ticks - stays) }
+    pub fn target(&self, e: &Engine, s: &State, o: usize, ticks: usize) -> Target {
+        let feet = self.feet_of(e, s, [1 - o, o]);
+        let wait = feet.waits.iter().position(|w| *w == wait_of(s, o)).unwrap();
+        let places = self.ahead(&feet, 1, self.m.place(self.m.tile_at(s.fighters[o].pos)), wait, ticks);
+        Target { feet, places }
     }
 
     /// The odds of the other's moves by its tile, with the shooter on `a` (a place) from now on.
     pub fn odds_from(&self, e: &Engine, s: &State, o: usize, a: usize, t: &Target) -> Vec<f32> {
         let one = [self.one(a), self.one(a)];
-        self.chances(e, s, o, &one, &t.places).swap_remove(a)
+        self.chances(e, s, o, &t.feet, &one, &t.places).swap_remove(a)
     }
 
     fn one(&self, tile: usize) -> Places {
@@ -56,13 +49,9 @@ impl Crossing<'_> {
 
     /// How likely it is hit. `first`: the odds of its move of this very turn, if known better than by `odds`.
     pub fn risk(&self, t: &Target, d: &Danger, odds: &[f32], first: Option<&[(usize, f32)]>, eps: f32) -> f32 {
-        if d[..t.stays].iter().any(|d| d.contains(&(t.at as u16))) {
-            return 1.0;
-        }
         let mut then: Vec<f32> = Vec::new();
-        for k in (t.stays..d.len()).rev() {
-            let (here, next) = (&t.places[k - t.stays], t.places.get(k + 1 - t.stays));
-            then = self.back_shot(here, next, &d[k], &then, odds, first.filter(|_| k == 0), if k == 0 { 1.0 } else { eps });
+        for k in (0..d.len()).rev() {
+            then = self.back_shot(&t.feet, k, &t.places[k], t.places.get(k + 1), &d[k], &then, odds, first.filter(|_| k == 0), if k == 0 { 1.0 } else { eps });
         }
         then.first().copied().unwrap_or(0.0)
     }
@@ -70,16 +59,16 @@ impl Crossing<'_> {
     /// One tick back: how likely each place of `here` is hit from there on. `then`: the same after the move, by the places of
     /// `next`; empty: past the last tick.
     #[allow(clippy::too_many_arguments)]
-    fn back_shot(&self, here: &Places, next: Option<&Places>, danger: &[u16], then: &[f32], odds: &[f32], first: Option<&[(usize, f32)]>, eps: f32) -> Vec<f32> {
-        let (n, w) = (self.m.tiles.len(), self.m.n_waits());
+    fn back_shot(&self, f: &Feet, t: usize, here: &Places, next: Option<&Places>, danger: &[u16], then: &[f32], odds: &[f32], first: Option<&[(usize, f32)]>, eps: f32) -> Vec<f32> {
+        let (n, w) = (self.m.tiles.len(), f.n());
         let one = |(b, wb): &(u16, u8)| {
             let (b, wb) = (*b as usize, *wb as usize);
-            let can = self.can[wb];
+            let can = f.can[wb];
             let (mut hit, mut all) = (0.0f32, 0.0f32);
-            for (g, wb2) in self.goes(b, wb) {
+            for (g, wb2) in self.moves(f, 1, t, b, wb) {
                 let p = match (first, can) {
                     (_, 0) => 1.0,
-                    (Some(f), _) => f.iter().find(|f| f.0 == g).map_or(0.0, |f| f.1),
+                    (Some(p), _) => p.iter().find(|p| p.0 == g).map_or(0.0, |p| p.1),
                     _ => odds[(can * GOS + g) * n + b],
                 };
                 let to = self.to[g][b];

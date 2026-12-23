@@ -489,6 +489,11 @@ impl Facts {
 
     // ---------------------------------------------------------------- pads
 
+    /// By turn from this one on: the tiles a step from which is slowed for fighter `i`, by the other's frosts on the board.
+    pub fn slows(&self, s: &State, i: usize) -> Vec<Board> {
+        self.dodge.slowing(s, i).slows
+    }
+
     /// The turns until something is on pad `pad`, in the turn of `s`: 0, it is there.
     pub fn pad_clock(s: &State, pad: usize) -> usize {
         if s.pads[pad].available { 0 } else { (s.pads[pad].respawn_tick - s.tick).max(0) as usize }

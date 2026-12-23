@@ -72,7 +72,7 @@ fn main() {
                             continue;
                         }
                         let ticks = if attack == frost { 7 } else { FLIGHT };
-                        let tg = c.target(&s, 1 - i, ticks);
+                        let tg = c.target(&e, &s, 1 - i, ticks);
                         let odds = c.odds_from(&e, &s, 1 - i, c.m.place(c.m.tile_at(from)), &tg);
                         let danger = match e.rules.attacks[attack].kind {
                             AttackKind::Area { fuse, radius, .. } => c.bursts(&e.map, target, fuse, radius),
