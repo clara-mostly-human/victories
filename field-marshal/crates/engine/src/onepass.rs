@@ -89,6 +89,12 @@ pub struct OnePass<'a> {
     pub press: f32,
     /// who is pushed is where the push throws it, and held there; without it the place is taken to be the same
     pub thrown: bool,
+    /// a push of ours that slams the other is paid like a setup of ours, as theirs is: with what comes while it is held
+    pub slams: bool,
+    /// a frost thrown in this very turn is looked at until it goes off: 0 not, 1 where it is thrown, 2 and every other weapon as far
+    pub own: u8,
+    /// a frost is aimed from where the move ends, by move; without it from where we stand before it
+    pub moved: bool,
     /// a push of theirs that brings much is used as often as counted in games (`oneturn::taken`): 1 in this very turn, 2 in the ticks ahead too
     pub taken: u8,
     /// a setup of theirs that is on now is played, whatever we do
@@ -230,7 +236,7 @@ impl Paid {
     }
 
     /// What we and they get where ours is started (`on`: what ours and theirs win for sure), `mean`: what each gets at an average place.
-    fn we_start(&self, on: [f32; 2], mean: [f32; 2], at: Started) -> [f32; 2] {
+    pub(crate) fn we_start(&self, on: [f32; 2], mean: [f32; 2], at: Started) -> [f32; 2] {
         if let Some(kinds) = self.kinds {
             let [g, l] = kinds.start(0, on[0], at, mean);
             return [g, if on[1] > 0.0 { self.they_start(on, mean, at)[1] } else { l }];
@@ -299,7 +305,7 @@ impl<'a> OnePass<'a> {
         s.fighters[1].cd_dash = 5;
         let n = c.m.tiles.len();
         let odds = [Odds::from_sums(n, &crate::habits::sums(c.facts, e, &s, 0, &c.habits)), Odds::from_sums(n, &c.plain)];
-        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, icy: None, later_frosts: Some(5.0), follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
+        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, slams: true, moved: true, own: 1, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, icy: None, later_frosts: Some(5.0), follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
     }
 
     fn spread<T: Copy>(&self, homes: &[T], a: usize, stride: usize) -> Vec<T> {

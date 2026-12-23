@@ -25,7 +25,7 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 28] = ["healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 31] = ["own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -149,6 +149,9 @@ impl Layers {
         match k {
             "caught" => o.caught = [v[0], v[1]],
             "thrown" => o.thrown = v[0] != 0.0,
+            "slams" => o.slams = v[0] != 0.0,
+            "own" => o.own = v[0] as u8,
+            "moved" => o.moved = v[0] != 0.0,
             "taken" => o.taken = v[0] as u8,
             "played" => o.played = v[0] != 0.0,
             "follow" => o.follow = [v[0] as usize, v.get(1).map_or(o.follow[1], |x| *x as usize)],

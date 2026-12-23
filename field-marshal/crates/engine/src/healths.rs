@@ -2,6 +2,7 @@
 //! sides, so one number a position does for both: what the one who misses so much gets against the other who misses so much.
 
 use super::crossing::onepass::padtables::Halves;
+use super::crossing::onepass::ring::Ring;
 use crate::crossing::Crossing;
 use crate::map::PadKind;
 use crate::movemap::facts::Facts;
@@ -25,6 +26,8 @@ pub struct Healths {
     /// the health pads of the map, and how much all hp are
     pads: [usize; 2],
     full: f32,
+    /// how much a pad heals
+    heals: f32,
 }
 
 /// Which tables count how much for a turn, for us and for them.
@@ -39,7 +42,7 @@ impl Healths {
         if all.len() != (MISS.len() * OTHER.len() - 1) * (sizes[0] + sizes[1]) {
             return Err(format!("health: {} bytes", all.len()));
         }
-        Ok(Healths { all, halves, sizes, pads: pads.try_into().map_err(|_| "health: not two pads")?, full: e.rules.max_hp as f32 })
+        Ok(Healths { all, halves, sizes, pads: pads.try_into().map_err(|_| "health: not two pads")?, full: e.rules.max_hp as f32, heals: e.rules.pickups.as_ref().and_then(|p| p.health.as_ref()).map_or(0.0, |h| h.amount as f32) })
     }
 
     /// All the tables from the Air's (`file`: by what we miss, what they miss, and "one" or "both"; what we get by position, then what they get).
@@ -87,6 +90,20 @@ impl Healths {
         Missing([[share[0], share[1]], [share[1], share[0]]].map(|[x, y]| {
             let (x, y) = (near(&MISS, x), near(&OTHER, y));
             x.iter().flat_map(|x| y.iter().map(move |y| (x.0 * OTHER.len() + y.0, x.1 * y.1))).filter(|t| t.0 > 0 && t.1 > 0.0).map(|t| (t.0 - 1, t.1)).collect()
+        }))
+    }
+
+    /// How much of what they add is left when going there costs hp in the zone: by side, by its place at the last tick gone through (`tick`: the one before it);
+    /// none while the zone reaches no pad. The tables know of no zone.
+    pub fn left(&self, e: &Engine, c: &Crossing, ring: &Ring, tick: i32, lying: &[(usize, Option<usize>)], hp: [i32; 2]) -> Option<[Vec<f32>; 2]> {
+        if lying.is_empty() || !ring.on(tick) {
+            return None;
+        }
+        let pads: Vec<usize> = lying.iter().map(|x| c.m.place(c.m.tile_at(e.map.pads[self.pads[x.0]].pos))).collect();
+        let costs: Vec<f32> = (0..c.m.tiles.len()).map(|a| pads.iter().map(|p| ring.visit(c, tick, a, *p)).fold(f32::MAX, f32::min)).collect();
+        Some(hp.map(|hp| {
+            let gains = self.heals.min(self.full - hp as f32).max(1.0);
+            costs.iter().map(|x| (1.0 - x / gains).max(0.0)).collect()
         }))
     }
 

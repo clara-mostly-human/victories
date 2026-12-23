@@ -60,7 +60,7 @@ fn main() {
                         let moves = marks(facts, &e, &s, i, s.fighters[1 - i].pos, Part::All);
                         let p = odds(&now, &moves);
                         let (ours, made) = (go_of(&turn.turns[1 - i]), go_of(&turn.turns[i]));
-                        let leads = if moves.len() > 1 { o.leads(&e, &s, 1 - i, None) } else { Vec::new() };
+                        let leads = if moves.len() > 1 { o.leads(&e, &s, 1 - i, None, 0) } else { Vec::new() };
                         if let Some((_, after)) = leads.iter().find(|l| l.0 == ours) {
                             let (mut sum, mut all, mut worst, mut real) = (0.0, 0.0, f32::MAX, None);
                             for a in after {

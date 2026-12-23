@@ -120,7 +120,8 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
     let mut list: Vec<Weighed> = ways.into_iter().map(|w| Weighed { go: w.go, attack: w.attack, aim: w.aim, start: None, ours: w.ours, theirs: w.theirs, gives: None, mixed: 0.0, saves: [0.0; 2], nudge: nudges[w.go], tactics: 0.0 }).collect();
     let theirs = c.pack.on(s, 1 - x).map_or(0.0, |on| c.pack.win(on).net);
     // (a setup doesn't stop the zone)
-    let out = c.zone_out(e, s, x, 0).get(c.m.place(c.m.tile_at(s.fighters[x].pos))).copied().unwrap_or(0.0);
+    let place = c.m.place(c.m.tile_at(s.fighters[x].pos));
+    let out = o.ring.as_ref().map_or_else(|| c.zone_out(e, s, x, 0).get(place).copied().unwrap_or(0.0), |r| r.held(s.tick, place));
     // a setup of ours that is on (of its turns the likeliest)
     let mut ours_now = None;
     if let Some(on) = c.pack.on(s, x) {

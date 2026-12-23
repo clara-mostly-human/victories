@@ -9,7 +9,9 @@
 use crate::map::PadKind;
 use crate::movemap::facts::{Facts, Stand};
 use crate::movemap::{turn_of, GOS};
+use crate::geom::chebyshev;
 use crate::state::State;
+use crate::step::zone_radius_at;
 use crate::{Engine, RawTurn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +43,9 @@ impl Mode {
                 Some(Stand::Lost) => 2,
                 _ => 1,
             };
-            all.filter(|(_, clock, turns)| *clock <= turns + SPARE && *turns < 99).min_by_key(|(k, clock, turns)| (stand(*k), *clock.max(turns), *turns)).map(|p| p.0)
+            // (none that lies outside the zone by the time we are there)
+            let in_zone = |k: usize, ahead: usize| chebyshev(e.map.pads[k].pos, e.map.center) <= zone_radius_at(&e.rules, &e.map, s.tick + ahead as i32);
+            all.filter(|(k, clock, turns)| *clock <= turns + SPARE && *turns < 99 && in_zone(*k, *clock.max(turns))).min_by_key(|(k, clock, turns)| (stand(*k), *clock.max(turns), *turns)).map(|p| p.0)
         };
         if let Some(k) = pad(PadKind::Power) {
             return Mode::Pad(k);

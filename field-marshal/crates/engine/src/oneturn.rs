@@ -7,6 +7,7 @@ use super::icy::Waiting;
 use super::padtables::Coming;
 use super::settled::Mix;
 use super::{answered, caught, first, more, First, OnePass, Started, SEEN};
+use crate::shots::Danger;
 use crate::crossing::{kind, Cell, Crossing, Feet, Places, Target, FADE, NONE};
 use crate::geom::{chebyshev, DIR_VEC, P};
 use crate::healths::Missing;
@@ -32,8 +33,10 @@ const STRIKE_NEAR: i32 = 8;
 /// How far a frost is thrown, in tiles.
 const FROST_FAR: i32 = 7;
 
-/// One of our weapons used, or none: the board after it; where the frost is thrown, and what it brings beside its own hit.
-type Run = (Option<usize>, State, Option<(P, f32)>);
+/// One of our weapons used, or none: the board after it; where the frost is thrown, and what it brings beside its own hit; the moves it is for, a bit each.
+type Run = (Option<usize>, State, Option<(P, f32)>, u32);
+/// At most so many tiles are looked at to throw a frost at.
+const TILES: usize = 4;
 
 /// One of our moves with one of our weapons, or none.
 #[derive(Clone, Debug)]
@@ -73,6 +76,8 @@ struct Blow {
     hp: f32,
     /// into a wall
     slam: bool,
+    /// the place it is thrown to
+    to: usize,
     /// what the place it is thrown to and being held there changes in what we get and what they get, by the settled tables
     thrown: [f32; 2],
 }
@@ -131,6 +136,8 @@ struct Pass {
     lying: Vec<(usize, Option<usize>)>,
     /// how much hp the two miss, for what the health pads add
     missing: Option<Missing>,
+    /// what the zone leaves of their worth, for us and for them by place
+    visits: Option<[Vec<f32>; 2]>,
     /// by tick: how the settled tables are read with the power-ups as they are, with one just taken by us, by them
     power: Vec<[Mix; 3]>,
     hits: Vec<Hit>,
@@ -306,7 +313,7 @@ impl OnePass<'_> {
         let strikes = self.strikes(e, s, x, habit);
         let kinds = weapons(e);
         let us = waits(s, x, &kinds).0;
-        let mut runs: Vec<Run> = vec![(None, *s, None)];
+        let mut runs: Vec<Run> = vec![(None, *s, None, u32::MAX)];
         // (what a frost brings on one that has no dash to leave with)
         let powered = more(e, waits(s, x, &kinds).1 > 0);
         let [a, b] = [x, 1 - x].map(|i| self.c.m.place(self.c.m.tile_at(s.fighters[i].pos)));
@@ -315,15 +322,20 @@ impl OnePass<'_> {
         for (k, attack) in kinds.into_iter().enumerate().filter(|k| us[0] == 0 && us[3 + k.0] == 0) {
             let mut n = *s;
             n.fighters[x].cd_attack[attack] = e.rules.attacks[attack].cooldown;
-            let aim = if k == 2 {
-                let Some((aim, hits)) = self.throw(e, &mut n, x, attack, replies) else { continue };
-                Some((aim, powered * (caught - hits * e.rules.attacks[attack].damage as f32).max(0.0)))
-            } else {
-                None
-            };
-            runs.push((Some(attack), n, aim));
+            if k != 2 {
+                runs.push((Some(attack), n, None, u32::MAX));
+                continue;
+            }
+            for (aim, hits, moves) in self.aimed(e, s, x, attack, replies) {
+                let mut n = n;
+                if self.put(e, &mut n, x, attack, aim) {
+                    runs.push((Some(attack), n, Some((aim, powered * (caught - hits * e.rules.attacks[attack].damage as f32).max(0.0))), moves));
+                }
+            }
         }
-        let one = |r: &Run| self.run(e, s, r, x, replies, habit, &strikes);
+        // (all as deep as the deepest)
+        let least = if self.own == 2 { runs.iter().map(|r| self.blast(&r.1, x)).max().unwrap_or(0) } else { 0 };
+        let one = |r: &Run| self.run(e, s, r, least, x, replies, habit, &strikes);
         if threads > 1 { std::thread::scope(|sc| runs.iter().map(|r| sc.spawn(move || one(r))).collect::<Vec<_>>().into_iter().flat_map(|h| h.join().unwrap()).collect()) } else { runs.iter().flat_map(one).collect() }
     }
 
@@ -333,27 +345,56 @@ impl OnePass<'_> {
         self.started(who.map(|i| self.c.m.place(self.c.m.tile_at(s.fighters[i].pos))), who.map(|i| wait_of(s, i)), who.map(|i| waits(s, i, &weapons(e)).1 > 0))
     }
 
-    /// The tiles a frost can be thrown at now, and how likely it hits there.
-    pub fn throws_at(&self, e: &Engine, s: &State, x: usize, attack: usize, replies: &[(usize, f32)]) -> Vec<(P, f32)> {
+    /// The tiles a frost can be thrown at from each place of `from`, and how likely it hits there.
+    pub fn throws_at(&self, e: &Engine, s: &State, x: usize, attack: usize, replies: &[(usize, f32)], from: &[P]) -> Vec<Vec<(P, f32)>> {
         let AttackKind::Area { fuse, .. } = e.rules.attacks[attack].kind else { return Vec::new() };
-        let (c, from) = (self.c, s.fighters[x].pos);
+        let c = self.c;
         let t = c.target(e, s, 1 - x, fuse as usize + 1);
-        let odds = c.odds_from(e, s, 1 - x, c.m.place(c.m.tile_at(from)), &t);
-        c.aims(e, attack, from, &t).iter().map(|a| (a.0, c.risk(&t, &a.1, &odds, Some(replies), ICY))).collect()
+        let odds = c.odds_from(e, s, 1 - x, c.m.place(c.m.tile_at(s.fighters[x].pos)), &t);
+        let mut known: Vec<(P, f32)> = Vec::new();
+        let mut hits = |at: P, danger: &Danger| match known.iter().find(|k| k.0 == at) {
+            Some(k) => k.1,
+            None => { known.push((at, c.risk(&t, danger, &odds, Some(replies), ICY))); known.last().unwrap().1 }
+        };
+        from.iter().map(|from| c.aims(e, attack, *from, &t).iter().map(|a| (a.0, hits(a.0, &a.1))).collect()).collect()
     }
 
-    /// Puts the frost on the board of `s` where it hits likeliest, and says how likely that is.
-    fn throw(&self, e: &Engine, s: &mut State, x: usize, attack: usize, replies: &[(usize, f32)]) -> Option<(P, f32)> {
-        let AttackKind::Area { fuse, radius, slow, .. } = e.rules.attacks[attack].kind else { return None };
-        let from = s.fighters[x].pos;
-        let (at, hits) = self.throws_at(e, s, x, attack, replies).into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    /// Where a frost is thrown, how likely it hits there, and with which moves (a bit each): for every move the tile it hits likeliest at of those in reach from
+    /// where the move ends, `TILES` in all at most.
+    fn aimed(&self, e: &Engine, s: &State, x: usize, attack: usize, replies: &[(usize, f32)]) -> Vec<(P, f32, u32)> {
+        let best = |l: &[(P, f32)]| l.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1));
+        if !self.moved {
+            return self.throws_at(e, s, x, attack, replies, &[s.fighters[x].pos]).iter().filter_map(|l| best(l)).map(|(at, hits)| (at, hits, u32::MAX)).collect();
+        }
+        let goes: Vec<usize> = (0..GOS).filter(|go| may(e, s, x, *go)).collect();
+        let from: Vec<P> = goes.iter().map(|go| self.c.landing(*go, s.fighters[x].pos)).collect();
+        let lists = self.throws_at(e, s, x, attack, replies, &from);
+        let mut out: Vec<(P, f32, u32)> = Vec::new();
+        // (the tile that is the best of the most moves first; a move takes the best of the tiles taken, or none)
+        while out.len() < TILES {
+            let left: Vec<(P, f32)> = lists.iter().filter(|l| !l.iter().any(|a| out.iter().any(|o| o.0 == a.0 && o.1 >= 0.8 * best(l).unwrap().1))).filter_map(|l| best(l)).collect();
+            let Some(next) = left.iter().max_by_key(|a| left.iter().filter(|b| b.0 == a.0).count()) else { break };
+            out.push((next.0, next.1, 0));
+        }
+        for (go, l) in goes.iter().zip(&lists) {
+            if let Some(k) = (0..out.len()).filter(|k| l.iter().any(|a| a.0 == out[*k].0)).max_by(|a, b| out[*a].1.total_cmp(&out[*b].1)) {
+                out[k].2 |= 1 << go;
+            }
+        }
+        out.retain(|o| o.2 != 0);
+        out
+    }
+
+    /// Puts a frost thrown at `at` on the board of `s`; false if there is no room for it.
+    fn put(&self, e: &Engine, s: &mut State, x: usize, attack: usize, at: P) -> bool {
+        let AttackKind::Area { fuse, radius, slow, .. } = e.rules.attacks[attack].kind else { return false };
         let n = s.n_areas as usize;
         if n == s.areas.len() {
-            return None;
+            return false;
         }
-        s.areas[n] = Area { id: s.next_projectile_id, owner: x as u8, attack: attack as u8, pos: at, origin: from, launched_tick: s.tick, explodes_tick: s.tick + fuse, radius, damage: e.rules.attacks[attack].damage, slow };
+        s.areas[n] = Area { id: s.next_projectile_id, owner: x as u8, attack: attack as u8, pos: at, origin: s.fighters[x].pos, launched_tick: s.tick, explodes_tick: s.tick + fuse, radius, damage: e.rules.attacks[attack].damage, slow };
         s.n_areas += 1;
-        Some((at, hits))
+        true
     }
 
     /// What every pair of places both can be on after `ticks` more ticks is worth to fighter `x` of `s` less what it is worth to the other, by the settled tables,
@@ -394,7 +435,7 @@ impl OnePass<'_> {
         replies.iter().zip(odds).map(|(r, q)| (r.0, q / all.max(1e-9))).collect()
     }
 
-    fn run(&self, e: &Engine, s: &State, (attack, then, aim): &Run, x: usize, replies: &[(usize, f32)], habit: &[(usize, f32)], strikes: &[Option<Strike>; 2]) -> Vec<Way> {
+    fn run(&self, e: &Engine, s: &State, (attack, then, aim, moves): &Run, least: usize, x: usize, replies: &[(usize, f32)], habit: &[(usize, f32)], strikes: &[Option<Strike>; 2]) -> Vec<Way> {
         let c = self.c;
         let mean = self.mean_now(e, s, x);
         let icy = aim.map(|_| c.facts.slows(s, 1 - x).first().copied().unwrap_or_default());
@@ -406,11 +447,11 @@ impl OnePass<'_> {
         let more = more(e, waits(s, x, &weapons(e)).1 > 0);
         let now = self.started_now(e, s, x);
         let out = self.ring.as_ref().map_or_else(|| c.zone_out(e, s, x, 0).get(a).copied().unwrap_or(0.0), |r| r.held(s.tick, a));
-        let leads = self.leads(e, then, x, icy);
+        let leads = self.leads(e, then, x, icy, least);
         let answers = self.answers(&leads, replies, habit);
         let replies = &answers[..];
-        let leads = if push && self.thrown { self.after_push(e, s, x, leads) } else { leads };
-        leads.into_iter().map(|(go, after)| {
+        let leads = if push && self.thrown { self.after_push(e, s, x, leads) } else if push && self.slams { self.after_slam(e, s, x, leads, least) } else { leads };
+        leads.into_iter().filter(|x| moves >> x.0 & 1 != 0).map(|(go, after)| {
             let odds = |h: usize| if after.len() == 1 { 1.0 } else { replies.iter().find(|r| r.0 == h).map_or(0.0, |r| r.1) };
             let plain = || after.iter().map(|x| (odds(x.go) * x.often, x.ours, x.theirs));
             let (g, l) = if strikes.iter().all(Option::is_none) {
@@ -419,7 +460,7 @@ impl OnePass<'_> {
                 // (one that slams us is a setup of theirs)
                 let hit = |x: &After, k: usize, by: Blow| if by.slam && !self.thrown {
                     let [g, l] = self.paid.they_start([0.0, by.hp], self.paid.rest([x.ours, x.theirs], mean), now);
-                    (g, l + out)
+                    (g, l + if self.slams { self.ring.as_ref().map_or(out, |r| r.held(s.tick, by.to)) } else { out })
                 } else {
                     (x.ours + by.thrown[0], x.theirs + by.hp + by.thrown[1] - x.keeps[k])
                 };
@@ -491,7 +532,7 @@ impl OnePass<'_> {
                     for (i, (go, _)) in ours.iter().enumerate().filter(|x| chebyshev(x.1 .1, *from) <= reach) {
                         let (without, n) = (&bare[i * theirs.len() + j], after(*go, *h, AttackIn::Named { attack: attack as u8, target: *aim }));
                         let hp = (without.fighters[x].hp - n.fighters[x].hp) as f32;
-                        one[*go] = Blow { hp, slam: hp > 0.0 && wait_of(&n, x).held > wait_of(without, x).held, thrown: thrown(without, &n) };
+                        one[*go] = Blow { hp, slam: hp > 0.0 && wait_of(&n, x).held > wait_of(without, x).held, to: place(n.fighters[x].pos), thrown: thrown(without, &n) };
                         brings += hp * habit.iter().find(|q| q.0 == *go).map_or(0.0, |q| q.1);
                         if hp > hits[*go][*h].hp {
                             hits[*go][*h] = one[*go];
@@ -564,6 +605,42 @@ impl OnePass<'_> {
         leads
     }
 
+    /// `leads` with those our push slams the other in as a setup of ours that wins so much (what it takes at once is in them then, not in `pushed`).
+    fn after_slam(&self, e: &Engine, s: &State, x: usize, mut leads: Vec<(usize, Vec<After>)>, least: usize) -> Vec<(usize, Vec<After>)> {
+        if chebyshev(s.fighters[x].pos, s.fighters[1 - x].pos) > STRIKE_NEAR {
+            return leads;
+        }
+        let slams: Vec<(usize, usize, f32, P)> = leads.iter().flat_map(|(go, after)| after.iter().map(move |a| (*go, a.go))).filter_map(|(go, h)| self.slam(e, s, x, go, h).map(|(hp, to)| (go, h, hp, to))).collect();
+        if slams.is_empty() {
+            return leads;
+        }
+        // (what each gets after it goes by the place as it is worth without the push)
+        let without = self.leads(e, s, x, None, least);
+        let (mean, now) = (self.mean_now(e, s, x), self.started_now(e, s, x));
+        let ours = self.c.m.place(self.c.m.tile_at(s.fighters[x].pos));
+        for (go, h, hp, to) in slams {
+            let find = |l: &[(usize, Vec<After>)]| l.iter().find(|l| l.0 == go).and_then(|l| l.1.iter().position(|a| a.go == h).map(|k| l.1[k]));
+            let (Some(then), Some(after)) = (find(&without), leads.iter_mut().find(|l| l.0 == go).and_then(|l| l.1.iter_mut().find(|a| a.go == h))) else { continue };
+            let [g, l] = self.paid.we_start([hp, 0.0], self.paid.rest([then.ours, then.theirs], mean), now);
+            let zone = [self.c.m.place(self.c.m.tile_at(to)), ours].map(|a| self.ring.as_ref().map_or(0.0, |r| r.held(s.tick, a)));
+            (after.ours, after.theirs) = (g + zone[0], l + zone[1]);
+        }
+        leads
+    }
+
+    /// Whether our push with our move `go` slams the other where it moves by `h`: what it takes at once, and where the other is then.
+    fn slam(&self, e: &Engine, s: &State, x: usize, go: usize, h: usize) -> Option<(f32, P)> {
+        let push = AttackIn::Named { attack: weapons(e)[1] as u8, target: TargetIn::Missing };
+        let [without, with] = [AttackIn::None, push].map(|attack| {
+            let (mut n, mut turns) = (*s, [turn_of(h); 2]);
+            turns[x] = RawTurn { attack, ..turn_of(go) };
+            e.step(&mut n, &turns);
+            n
+        });
+        let hp = (without.fighters[1 - x].hp - with.fighters[1 - x].hp) as f32;
+        (hp > 0.0 && wait_of(&with, 1 - x).held > wait_of(&without, 1 - x).held).then_some((hp, with.fighters[1 - x].pos))
+    }
+
     /// What our push brings in this very turn, with our move `go`, where the other moves by `replies`.
     fn pushed(&self, e: &Engine, s: &State, x: usize, go: usize, replies: &[(usize, f32)]) -> f32 {
         if chebyshev(s.fighters[x].pos, s.fighters[1 - x].pos) > STRIKE_NEAR {
@@ -577,14 +654,14 @@ impl OnePass<'_> {
             (s.fighters[1 - x].hp - n.fighters[1 - x].hp) as f32
         };
         let all: f32 = replies.iter().map(|r| r.1).sum();
-        replies.iter().filter(|r| r.1 > 0.0).map(|(h, q)| q * (lost(push, *h) - lost(AttackIn::None, *h))).sum::<f32>() / all.max(1e-9)
+        replies.iter().filter(|r| r.1 > 0.0 && !(self.slams && !self.thrown && self.slam(e, s, x, go, r.0).is_some())).map(|(h, q)| q * (lost(push, *h) - lost(AttackIn::None, *h))).sum::<f32>() / all.max(1e-9)
     }
 
     /// By each move of fighter `x` and each of the other's: what the position after them is worth to both. `icy`: the tiles a step from which is
-    /// slowed for the other in this very turn, where a frost of ours on the board of `s` is not thrown yet.
-    pub fn leads(&self, e: &Engine, s: &State, x: usize, icy: Option<Board>) -> Vec<(usize, Vec<After>)> {
+    /// slowed for the other in this very turn, where a frost of ours on the board of `s` is not thrown yet. `least`: how many ticks to look ahead at least, if there is time.
+    pub fn leads(&self, e: &Engine, s: &State, x: usize, icy: Option<Board>, least: usize) -> Vec<(usize, Vec<After>)> {
         let c = self.c;
-        let p = self.lay_out(e, s, x, icy);
+        let p = self.lay_out(e, s, x, icy, least);
         let now = self.back_to_now(e, &p);
         let first = now.last().unwrap();
         let ((a, wa), (b, wb)) = (p.places[0][0].list[0], p.places[1][0].list[0]);
@@ -604,8 +681,15 @@ impl OnePass<'_> {
         }).collect())).collect()
     }
 
+    /// Up to which tick the frosts on the board make it worth looking: until one goes off that one of the two is in or a step from without a dash (0: none is).
+    fn blast(&self, s: &State, x: usize) -> usize {
+        let new = |a: &&Area| self.own > 0 || a.launched_tick < s.tick || a.owner as usize != x;
+        let near = |a: &&Area| s.fighters.iter().any(|f| f.cd_dash > 1 && chebyshev(f.pos, a.pos) <= a.radius + 1);
+        s.areas().iter().filter(new).filter(near).map(|a| ((a.explodes_tick - s.tick + 1).max(1) as usize).min(self.follow[0])).max().unwrap_or(0)
+    }
+
     /// Who can be where at each tick, with what, and what is on the board.
-    fn lay_out(&self, e: &Engine, s: &State, x: usize, icy: Option<Board>) -> Pass {
+    fn lay_out(&self, e: &Engine, s: &State, x: usize, icy: Option<Board>, least: usize) -> Pass {
         let c = self.c;
         let kinds = weapons(e);
         let with: [(Waits, i32); 2] = [x, 1 - x].map(|i| waits(s, i, &kinds));
@@ -622,13 +706,11 @@ impl OnePass<'_> {
         pads.iter_mut().for_each(|l| l.retain(|d| filled.contains(&d.tile)));
         // (as many ticks for every weapon used or not, for they are held against each other; longer where one of the two is slowed or stunned)
         let deep = [x, 1 - x].iter().map(|i| wait_of(s, *i)).fold(self.steady.unwrap_or(self.deep), |d, w| d.max(w.held.max(w.step - 1).max(0) as usize));
-        // (and up to the tick a frost goes off that one of the two is in or a step from without a dash: past the last tick it is taken to walk out with nobody in the way)
-        let deep = s.areas().iter().filter(|a| s.fighters.iter().any(|f| f.cd_dash > 1 && chebyshev(f.pos, a.pos) <= a.radius + 1)).map(|a| ((a.explodes_tick - s.tick + 1).max(1) as usize).min(self.follow[0])).fold(deep, usize::max);
         let at = |i: usize| (c.m.place(c.m.tile_at(s.fighters[i].pos)), feet.waits.iter().position(|w| *w == wait_of(s, i)).unwrap());
         let ((a, wa), (b, wb)) = (at(x), at(1 - x));
         // (and up to the tick a frost goes off that one of the two is in or a step from without a dash: past the last tick it is taken to walk out with nobody
         // in the way. Not where that would take too long.)
-        let blast = s.areas().iter().filter(|a| s.fighters.iter().any(|f| f.cd_dash > 1 && chebyshev(f.pos, a.pos) <= a.radius + 1)).map(|a| ((a.explodes_tick - s.tick + 1).max(1) as usize).min(self.follow[0])).fold(deep, usize::max);
+        let blast = self.blast(s, x).max(least).max(deep);
         let mut places = [c.ahead(&feet, 0, a, wa, blast), c.ahead(&feet, 1, b, wb, blast)];
         let ways = |who: usize, t: usize| places[who][t].list.iter().map(|(a, w)| c.moves(&feet, who, t, *a as usize, *w as usize).count()).sum::<usize>();
         let mut sum = 0;
@@ -649,13 +731,14 @@ impl OnePass<'_> {
         let coming = self.pads.as_ref().map_or(Vec::new(), |t| t.coming(s, deep).into_iter().map(|x| (x, bit(t.pad(x.0)))).collect());
         let lying = self.healths.as_ref().map_or(Vec::new(), |t| t.lying(s, deep).into_iter().map(|x| (x.0, bit(x.1))).collect());
         let missing = self.healths.as_ref().map(|t| t.missing([x, 1 - x].map(|i| s.fighters[i].hp)));
+        let visits = self.healths.as_ref().zip(self.ring.as_ref()).and_then(|(t, r)| t.left(e, c, r, s.tick + deep as i32 - 1, &lying, [x, 1 - x].map(|i| s.fighters[i].hp)));
         let frozen = [0, 1].map(|who| self.later_frosts.map_or(Vec::new(), |dash| self.frozen(e, s, x, &feet, who, deep, dash)));
         let hits = self.hits_on_board(e, s, x, deep);
         let caught = (0..deep).map(|t| [0, 1].map(|side| if with[side].0[5] as usize <= t { vec![OnceCell::new(); places[0][t].list.len() * places[1][t].list.len()] } else { Vec::new() })).collect();
         let dashed = e.rules.dash_cooldown - 1;
         let Some(r) = &self.ring else {
             let out = (0..=deep as i32).map(|t| c.zone_out(e, s, x, t)).collect();
-            return Pass { frozen, power, places, with, settled, on, armed, goes, pads, filled, coming, lying, missing, hits, zone, late: c.zone_late(e, s, deep), out, ring: None, held: Vec::new(), begins: s.tick, dashed, caught, feet };
+            return Pass { frozen, power, places, with, settled, on, armed, goes, pads, filled, coming, lying, missing, visits, hits, zone, late: c.zone_late(e, s, deep), out, ring: None, held: Vec::new(), begins: s.tick, dashed, caught, feet };
         };
         let (n, w) = (c.m.tiles.len(), feet.n());
         let last = s.tick + deep as i32 - 1;
@@ -669,7 +752,7 @@ impl OnePass<'_> {
         } else {
             (None, Vec::new())
         };
-        Pass { frozen, power, places, with, settled, on, armed, goes, pads, filled, coming, lying, missing, hits, zone: Vec::new(), late: Vec::new(), out: Vec::new(), ring, held, begins: s.tick, dashed, caught, feet }
+        Pass { frozen, power, places, with, settled, on, armed, goes, pads, filled, coming, lying, missing, visits, hits, zone: Vec::new(), late: Vec::new(), out: Vec::new(), ring, held, begins: s.tick, dashed, caught, feet }
     }
 
     /// What the frosts on the board that go off after tick `deep` take from fighter `who` (0: us) by its tile and wait at that tick, where it leaves as well as it
@@ -925,7 +1008,8 @@ impl OnePass<'_> {
                 }
                 if let (Some(healths), Some(missing), false) = (&self.healths, &p.missing, lying.is_empty()) {
                     let more = healths.at(&lying, missing, |side| if side == 0 { k } else { c.number(seats[1], seats[0]) }, seats);
-                    (g, l) = (g + more[0], l + more[1]);
+                    let left = p.visits.as_ref().map_or([1.0; 2], |x| [x[0][*a as usize], x[1][*b as usize]]);
+                    (g, l) = (g + left[0] * more[0], l + left[1] * more[1]);
                 }
                 let mut here = [g, l, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
                 if self.steady.is_none() {

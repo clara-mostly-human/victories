@@ -62,7 +62,7 @@ fn main() {
         for (g, q) in &r {
             println!("{:<9} {q:.4} {:.4}", go_name(*g), o.odds[(v[3] == 0) as usize].of(a, can, *g)[b]);
         }
-        for (go, after) in o.leads(&e, &s, 0, None) {
+        for (go, after) in o.leads(&e, &s, 0, None, 0) {
             for x in after {
                 let mut n = s;
                 e.step(&mut n, &[victris_engine::movemap::turn_of(go), victris_engine::movemap::turn_of(x.go)]);

@@ -10,6 +10,8 @@ use crate::Engine;
 
 /// The parts of an hp a number counts.
 const PER_HP: f32 = 256.0;
+/// The ticks a step takes.
+const STEP: i32 = 2;
 
 pub struct Ring {
     /// the first tick a fighter can be late at
@@ -76,6 +78,15 @@ impl Ring {
     /// What it takes on the tick itself.
     pub fn now(&self, tick: i32, place: usize) -> f32 {
         self.row(tick).map_or(0.0, |k| if self.far[place] > self.radius[k] { self.burns } else { 0.0 })
+    }
+
+    /// What going to `pad` costs one that stands at `place` after its turn on `tick`, both ways by steps, beside what it pays from where it stands anyway.
+    pub fn visit(&self, c: &Crossing, tick: i32, place: usize, pad: usize) -> f32 {
+        let apart = chebyshev(c.m.tile(c.m.tiles[place]), c.m.tile(c.m.tiles[pad]));
+        let there = tick + STEP * apart;
+        let out = self.row(there).map_or(0, |k| (self.far[pad] - self.radius[k]).max(0)).min(apart);
+        let on_the_way = self.burns * (STEP * out - 1).max(0) as f32;
+        (on_the_way + self.from(there, pad, self.ready) - self.from(tick, place, self.ready)).max(0.0)
     }
 
     fn row(&self, tick: i32) -> Option<usize> {

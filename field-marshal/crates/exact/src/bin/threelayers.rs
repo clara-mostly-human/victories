@@ -81,7 +81,7 @@ fn main() {
                 show(&l, &s, x, &p, &really);
             }
             if args.iter().any(|a| a == "--replies") {
-                for (go, after) in l.o.leads(l.e, &s, x, None) {
+                for (go, after) in l.o.leads(l.e, &s, x, None, 0) {
                     let odds = |g: usize| if after.len() == 1 { 1.0 } else { p.found.replies.iter().find(|r| r.0 == g).map_or(0.0, |r| r.1) };
                     println!("  {}: {}", go_name(go), after.iter().map(|a| format!("{} {:.0}%x{:.2} {:.0}/{:.0}", go_name(a.go), 100.0 * odds(a.go), a.often, a.ours, a.theirs)).collect::<Vec<_>>().join(", "));
                 }

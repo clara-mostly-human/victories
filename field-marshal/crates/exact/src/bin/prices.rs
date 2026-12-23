@@ -1,5 +1,5 @@
 //! prices LIST [--ticks N] [--secs S] [--at-once N] [--every K]: what every turn in sight of recorded games gives up against best play over the next N
-//! ticks, by the exact solver. LIST: a replay a line. A line a turn: game, tick, seat, name, move, attack (- for none), what the
+//! ticks, by the exact solver. LIST: a replay a line, or single turns as `threelayers` takes them (name TAB replay TAB tick TAB seat). A line a turn: game, tick, seat, name, move, attack (- for none), what the
 //! position is worth to it, what the move gives up with that attack, whether that is exact, what the move gives up
 //! with its best one, and the hp it dealt and took in the next 6, 12 and 24 ticks of the game itself.
 
@@ -19,7 +19,20 @@ fn main() {
     let (ticks, secs, every) = (number("--ticks", 5.0) as u32, number("--secs", 5.0), number("--every", 1.0) as i32);
     let e = Engine::shipped("columns-21");
     let mut asks = Vec::new();
-    for path in std::fs::read_to_string(&args[0]).unwrap().lines() {
+    let mut paths: Vec<(String, Option<Vec<(i32, usize)>>)> = Vec::new();
+    for line in std::fs::read_to_string(&args[0]).unwrap().lines() {
+        let one: Vec<&str> = line.split('\t').collect();
+        if one.len() < 4 {
+            paths.push((line.to_string(), None));
+            continue;
+        }
+        let turn = (one[2].parse().unwrap(), one[3].parse().unwrap());
+        match paths.iter_mut().find(|p| p.0 == one[1]) {
+            Some((_, turns)) => turns.get_or_insert_default().push(turn),
+            None => paths.push((one[1].to_string(), Some(vec![turn]))),
+        }
+    }
+    for (path, only) in &paths {
         let text = std::fs::read_to_string(path).unwrap();
         let head: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         let names = [0, 1].map(|i| head["bots"][i]["name"].as_str().unwrap_or("?").to_string());
@@ -33,7 +46,7 @@ fn main() {
                 break;
             }
             if s.tick % every == 0 && can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos) {
-                (0..2).for_each(|x| asks.push((path.rsplit('/').next().unwrap().to_string(), s, x, names[x].clone(), t.turns[x], [0; 6])));
+                (0..2).filter(|x| only.as_ref().is_none_or(|o| o.contains(&(s.tick, *x)))).for_each(|x| asks.push((path.rsplit('/').next().unwrap().to_string(), s, x, names[x].clone(), t.turns[x], [0; 6])));
             }
             let was = s.fighters.map(|f| f.hp);
             e.step(&mut s, &t.turns);

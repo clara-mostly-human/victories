@@ -90,7 +90,7 @@ fn main() {
             let frost = weapons(l.e)[2];
             let Some(w) = p.found.list.iter().find(|w| w.attack == Some(frost)) else { continue };
             (ways, hits) = (vec![(turn_of(w.go), None, "without")], vec![None]);
-            for (at, risk) in l.o.throws_at(l.e, &s, x, frost, &p.found.replies) {
+            for (at, risk) in l.o.throws_at(l.e, &s, x, frost, &p.found.replies, &[s.fighters[x].pos]).swap_remove(0) {
                 ways.push((RawTurn { attack: AttackIn::Named { attack: frost as u8, target: TargetIn::Tile(at) }, ..turn_of(w.go) }, None, if w.aim == Some(at) { "ours" } else { "aim" }));
                 hits.push(Some(risk));
             }
