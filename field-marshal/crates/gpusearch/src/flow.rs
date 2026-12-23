@@ -210,8 +210,8 @@ pub trait Chip {
     fn asks(&mut self, slot: usize) -> &mut [GAsk];
     fn start(&mut self, slot: usize, n: usize);
     /// Its batches are made by threads of this process, which any other program may hold up for a second: a silence is no fault of theirs. While
-    /// `on` is not set, a wait with an end says no more than that nothing is there yet.
-    fn hasty(&mut self, _on: bool) {}
+    /// this is None, a wait with an end says no more than that nothing is there yet; with a number of seconds a batch counts as lost after that long.
+    fn hasty(&mut self, _patience: Option<f64>) {}
     /// The same as a question.
     fn held_up(&self) -> bool {
         false
@@ -307,8 +307,8 @@ impl<C: Chip + ?Sized> Chip for Box<C> {
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
         (**self).answers(slot)
     }
-    fn hasty(&mut self, on: bool) {
-        (**self).hasty(on)
+    fn hasty(&mut self, patience: Option<f64>) {
+        (**self).hasty(patience)
     }
     fn held_up(&self) -> bool {
         (**self).held_up()
@@ -724,10 +724,11 @@ impl<C: Chip> Flow<C> {
     }
     /// The same, but it gives up `GRACE` after `until`. Then there is no tree until one is planted.
     pub fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
-        // (without a tree there is nothing to answer with: after a silence the processor's own search needs the rest of the time)
-        self.chip.hasty(true);
+        // Without a tree there is nothing to answer with, and after a silence the processor's own search needs time for one. But an answer
+        // that comes late is worth more than that search: it does ten times the lines in what is left. So half of the time goes to waiting.
+        self.chip.hasty(Some(until.map_or(0.0, |u| u.saturating_duration_since(clock::now()).as_secs_f64() / 2.0)));
         let r = self.plant_soon(map, s, cfg, until);
-        self.chip.hasty(false);
+        self.chip.hasty(None);
         r
     }
     fn plant_soon(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {

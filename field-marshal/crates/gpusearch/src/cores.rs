@@ -43,6 +43,8 @@ pub struct Nets {
     pub at_once: usize,
     /// for tests: while it is set every run fails
     pub fails: Option<&'static AtomicBool>,
+    /// for tests: how many milliseconds later than it could the next run answers
+    pub late: Option<&'static AtomicU32>,
 }
 unsafe impl Send for Nets {}
 unsafe impl Sync for Nets {}
@@ -50,7 +52,7 @@ impl Nets {
     /// For batches of up to `size` positions.
     pub fn new<'a>(nets: impl IntoIterator<Item = &'a PvNet>, size: usize) -> Nets {
         let views = 2 * size;
-        Nets { nets: nets.into_iter().cloned().collect(), views, x: Mem::new(views * SLOTS * IN), y: Mem::new(views * SLOTS * OUT), at_once: 0, fails: None }
+        Nets { nets: nets.into_iter().cloned().collect(), views, x: Mem::new(views * SLOTS * IN), y: Mem::new(views * SLOTS * OUT), at_once: 0, fails: None, late: None }
     }
 }
 impl Judge for Nets {
@@ -61,6 +63,7 @@ impl Judge for Nets {
         (self.y.at(place * self.views * OUT), OUT)
     }
     fn run(&self, map: usize, place: usize, n: usize) -> bool {
+        if let Some(ms) = self.late.map(|l| l.swap(0, Relaxed)).filter(|ms| *ms > 0) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
         // SAFETY: from here until it returns the place is this thread's.
         let (x, y) = unsafe { (std::slice::from_raw_parts(self.boards(place).0, n * IN), std::slice::from_raw_parts_mut(self.said(place).0 as *mut u16, n * OUT)) };
         let (mut inputs, mut p) = (Inputs::default(), Pass::default());
@@ -409,7 +412,7 @@ pub struct Cores {
     /// for tests: while it is set no batch is ever done
     silent: Option<&'static AtomicBool>,
     /// (`Chip::hasty`)
-    hasty: bool,
+    hasty: Option<f64>,
 }
 
 impl Cores {
@@ -438,7 +441,7 @@ impl Cores {
                 }
             }).map_err(|e| e.to_string())
         }).collect::<Result<Vec<_>, _>>()?;
-        let mut c = Cores { work, threads, maps: maps.into_iter().map(|m| m.1).collect(), now: 0, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], max_acts: how.max_acts, even: how.even, look_up: true, each: 1.0, spared: (0, 0), last: Instant::now(), silent: None, hasty: false };
+        let mut c = Cores { work, threads, maps: maps.into_iter().map(|m| m.1).collect(), now: 0, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], max_acts: how.max_acts, even: how.even, look_up: true, each: 1.0, spared: (0, 0), last: Instant::now(), silent: None, hasty: None };
         c.clear();
         Ok(c)
     }
@@ -467,8 +470,9 @@ impl Cores {
     /// Whether the batch in place `slot` is as far as `far`, after a wait of up to `wait` seconds, in which this thread lends a hand.
     fn wait(&mut self, slot: usize, far: u32, wait: f64) -> Result<bool, Lost> {
         // (a program that takes all cores for a second holds the threads up, and nothing is wrong with them: who has a time to end by waits until then)
-        let ends = wait < PATIENT && !self.hasty;
-        let patience = || if ends { f64::INFINITY } else if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
+        let ends = wait < PATIENT && self.hasty.is_none();
+        let least = || if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
+        let patience = || if ends { f64::INFINITY } else { self.hasty.unwrap_or(0.0).max(least()) };
         if self.is_silent() { return silence(wait, patience()); }
         let state = || self.work.place[slot].state.load(Acquire);
         let mut now = state();
@@ -555,8 +559,8 @@ impl Chip for Cores {
         p.make.open(batch, n.div_ceil(PIECE));
         w.ring();
     }
-    fn hasty(&mut self, on: bool) {
-        self.hasty = on;
+    fn hasty(&mut self, patience: Option<f64>) {
+        self.hasty = patience;
     }
     fn held_up(&self) -> bool {
         true

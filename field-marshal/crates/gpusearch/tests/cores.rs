@@ -1,7 +1,7 @@
 //! Batches that threads on the processor's cores make for a network somewhere else (`cores`): against the same work done one position
 //! after another, in whole searches, and where the network stays silent or fails. Here the network is on the threads' own cores.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
@@ -208,6 +208,47 @@ fn a_move_ends_on_time_when_no_answer_comes() {
     assert!(f.recover());
     f.plant(0, &s, &cfg).unwrap();
     assert_eq!(f.run(3_000, None, 3, None), Ok(3_000));
+}
+
+/// One answer comes 150 ms late, as on a Mac whose cores other programs want: that costs its own lines and nothing else. (On December 23 quarter-master gave up 81 times
+/// in 63 games over such answers, and played one turn in eight without the Neural Engine for it.)
+#[test]
+fn a_late_answer_costs_only_its_own_batch() {
+    static LATE: AtomicU32 = AtomicU32::new(0);
+    let how = FlowHow { most: 512, known: 1 << 12, ..FlowHow::with_room(60_000) };
+    let (net, e, cfg) = (net("columns-21"), Engine::shipped("columns-21"), PvConfig::default());
+    let mut nets = Nets::new([&net], 64);
+    nets.late = Some(&LATE);
+    let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(nets), 3, 0).unwrap(), &how);
+    let (s, ms) = (e.new_match(5), Duration::from_millis);
+    f.plant(0, &s, &cfg).unwrap();
+    assert_eq!(f.run(2_000, None, 4, None), Ok(2_000));
+    // the first answer about a new position
+    LATE.store(150, Relaxed);
+    let begun = Instant::now();
+    assert!(f.plant_by(0, &s, &cfg, Some(begun + ms(450))).is_ok() && begun.elapsed() >= ms(150), "given up after {:?}", begun.elapsed());
+    assert!(f.run(u32::MAX, Some(begun + ms(450)), 4, None).unwrap() > 0);
+    // one in the middle of a move
+    f.plant(0, &s, &cfg).unwrap();
+    LATE.store(150, Relaxed);
+    let n = f.run(4_000, Some(Instant::now() + ms(5_000)), 4, None);
+    assert_eq!((n, f.lost(), LATE.load(Relaxed)), (Ok(4_000), false, 0));
+    // the last one of a move: it ends on time, and the next goes on in the same tree
+    let begun = Instant::now();
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            std::thread::sleep(ms(90));
+            LATE.store(150, Relaxed);
+        });
+        assert!(f.run(u32::MAX, Some(begun + ms(120)), 4, None).is_ok() && begun.elapsed() < ms(120 + 60), "{:?}", begun.elapsed());
+    });
+    let (best, mut next) = (f.root().map(|l| l.iter().max_by_key(|t| t.1).unwrap().0), s);
+    e.step(&mut next, &best);
+    let begun = Instant::now();
+    f.due(Some(begun + ms(450)));
+    assert!(f.advance_to(&e, &s, &next, &cfg));
+    let had = f.visits();
+    assert!(had > 100 && f.run(u32::MAX, Some(begun + ms(450)), 4, None).unwrap() > 0 && !f.lost());
 }
 
 /// A search on the slow cores that is not done by its time goes before the others from then on; one that is, does not.
