@@ -285,9 +285,9 @@ fn all_stands(e: &Engine, m: &MoveMap, s: &State, me: usize) -> Vec<Stand> {
 }
 
 impl Ahead {
-    /// The ways on after these turns, those that are there by `until` (None: however long it takes). A turn after which we stand as it had not thought of has none.
-    fn of(self, t: &Tracker, s: &State, turns: &[RawTurn], until: Option<Instant>) -> Option<Vec<Option<Way>>> {
-        let asked: Vec<Option<usize>> = stands(&t.engine, t.dark.as_ref()?.t.m, s, t.me, turns).iter().map(|x| self.after.iter().position(|a| x.is_some() && a == x)).collect();
+    /// The ways on from where we stand after each turn asked for, those that are there by `until` (None: however long it takes). A stand it had not thought of has none.
+    fn of(self, stands: &[Stand], until: Option<Instant>) -> Vec<Option<Way>> {
+        let asked: Vec<Option<usize>> = stands.iter().map(|x| self.after.iter().position(|a| x.is_some() && a == x)).collect();
         let mut ways = vec![None; self.after.len()];
         while asked.iter().flatten().any(|i| ways[*i].is_none()) {
             let next = match until {
@@ -297,7 +297,7 @@ impl Ahead {
             let Some((i, way)) = next else { break };
             ways[i] = Some(way);
         }
-        Some(asked.into_iter().map(|i| ways[i?]).collect())
+        asked.into_iter().map(|i| ways[i?]).collect()
     }
 }
 
@@ -337,7 +337,7 @@ pub fn closed(t: &Tracker, pb: &Playbook, s: &State, turns: &[(RawTurn, f32, f32
     }
     let asked: Vec<RawTurn> = most.iter().map(|i| turns[*i].0).collect();
     let ways = match ahead {
-        Some((a, until)) => a.of(t, s, &asked, until)?,
+        Some((a, until)) => a.of(&stands(&t.engine, t.dark.as_ref()?.t.m, s, t.me, &asked), until),
         None => ways(t, pb, s, &asked, pb.unseen_goals)?,
     };
     let all: f32 = turns.iter().map(|x| x.1).sum();
@@ -476,6 +476,42 @@ mod tests {
             e.step(&mut s, &[next(1), next(2)]);
         }
         assert!(seen > 10_000);
+    }
+
+    /// The turn is sent on time however long the ways on take: a way that isn't there when the move's time is over is left out.
+    /// (They were worked out after the search once: on pillars one hidden move in fifteen took over 480 ms where it had 450.)
+    #[test]
+    fn a_slow_way_on_does_not_hold_up_the_turn() {
+        use std::time::Duration;
+        let stand = |x: i32| -> Stand { Some(([x, 1], ([0; 6], 0))) };
+        let way = |all: f32| Way { all, ..Way::default() };
+        let (send, ways) = channel();
+        let slow = std::thread::spawn(move || {
+            send.send((0, way(1.0))).unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            // (nobody listens any more: `ways_told` stops on that)
+            assert!(send.send((1, way(2.0))).is_err());
+        });
+        let ahead = Ahead { after: vec![stand(0), stand(1)], ways };
+        let begun = Instant::now();
+        let got = ahead.of(&[stand(1), stand(0), None, stand(9)], Some(begun + Duration::from_millis(50)));
+        assert!(begun.elapsed() < Duration::from_secs(1), "it waited {:?} for a turn that had 50 ms", begun.elapsed());
+        assert_eq!(got, [None, Some(way(1.0)), None, None]);
+        slow.join().unwrap();
+    }
+
+    /// Without a clock, in games by the number of lines, it waits for all of them.
+    #[test]
+    fn without_a_clock_no_way_on_is_left_out() {
+        let (send, ways) = channel();
+        let way = Way { all: 3.0, ..Way::default() };
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            send.send((0, way)).unwrap();
+        });
+        let stand: Stand = Some(([4, 4], ([0; 6], 0)));
+        assert_eq!(Ahead { after: vec![stand], ways }.of(&[stand], None), [Some(way)]);
+        slow.join().unwrap();
     }
 
     /// A bot whose setups lists aren't there says which file it is and goes on without them.
