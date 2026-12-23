@@ -1336,7 +1336,7 @@ pub fn widen(acts: &mut [Vec<Act>; 2], even: f32, wide: f32) {
 }
 
 /// The share of a turn that is ruled out at the root: no line takes it.
-const OUT: f32 = -1e9;
+pub const OUT: f32 = -1e9;
 
 /// Holds the root's lists to `gos` (`PvConfig::root_gos`): the shares of the turns ruled out go to the
 /// others in proportion. Nothing changes where no turn is left, or where it was done before.

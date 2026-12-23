@@ -487,6 +487,8 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
         let handles: Vec<_> = (0..threads.max(1))
             .map(|_| {
                 scope.spawn(|| {
+                    // (on the cores that a live bot has)
+                    victris_gpusearch::rank::fast();
                     let mut t = Tally::default();
                     loop {
                         let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
