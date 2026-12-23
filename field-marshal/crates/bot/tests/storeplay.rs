@@ -8,6 +8,9 @@ use victris_engine::state::FState;
 use victris_engine::turn::RawTurn;
 use victris_engine::{Engine, State};
 
+/// The two tests count in the same places: one after the other.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn near(e: &Engine) -> State {
     let mut s = e.new_match(7);
     let c = e.map.center;
@@ -18,6 +21,7 @@ fn near(e: &Engine) -> State {
 
 #[test]
 fn a_miss_is_solved_once_and_then_looked_up() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
     std::env::set_var("VICTRIS_STORE_SALT", "1");
     std::env::set_var("VICTRIS_STORE_BITS", "16");
     let dir = std::env::temp_dir().join(format!("storeplay-{}", std::process::id()));
@@ -27,7 +31,8 @@ fn a_miss_is_solved_once_and_then_looked_up() {
     let e = Engine::shipped("arena-21");
     let s = near(&e);
     let pb = Playbook { store_play: true, store_own: at("own.store"), store_misses: at("misses.jsonl"), store_miss: "solve".into(), store_solve_ms: 60_000, store_depth: 2, ..Playbook::default() };
-    let hits = || STATS.hit[2].load(Relaxed);
+    let before = STATS.hit[2].load(Relaxed);
+    let hits = || STATS.hit[2].load(Relaxed) - before;
 
     let first = ask(&e, &s, 0, 7, &pb, None).expect("solved");
     assert_eq!((first.note, hits()), ("solve", 0));
@@ -67,6 +72,7 @@ fn a_miss_is_solved_once_and_then_looked_up() {
 /// Mike's shot mask: a position with shots in the air is played from the answer without them, the shots laid on top.
 #[test]
 fn a_position_with_shots_is_played_from_the_one_without() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
     std::env::set_var("VICTRIS_STORE_SALT", "1");
     std::env::set_var("VICTRIS_STORE_BITS", "16");
     let dir = std::env::temp_dir().join(format!("storelaid-{}", std::process::id()));
@@ -75,12 +81,19 @@ fn a_position_with_shots_is_played_from_the_one_without() {
     let at = |n: &str| dir.join(n).to_string_lossy().to_string();
     let e = Engine::shipped("arena-21");
     // the opponent's shot is on its way, past us or at us
-    let mut s = near(&e);
-    s.fighters[1].pos[0] += 3;
-    let shot = RawTurn::IDLE.with_attack(e.rules.attack_index("ranged").unwrap(), s.fighters[0].pos);
-    e.step(&mut s, &[RawTurn::IDLE, shot]);
-    s.fighters.iter_mut().for_each(|f| f.state = FState::Idle);
-    assert!(s.n_projectiles > 0, "a shot in the air");
+    let ranged = e.rules.attack_index("ranged").unwrap();
+    let on_its_way = |far: i32, ticks: usize| {
+        let mut s = near(&e);
+        s.fighters[1].pos[0] += far;
+        let shot = RawTurn::IDLE.with_attack(ranged, s.fighters[0].pos);
+        for t in 0..=ticks {
+            e.step(&mut s, &[RawTurn::IDLE, if t == 0 { shot } else { RawTurn::IDLE }]);
+        }
+        s.fighters.iter_mut().for_each(|f| f.state = FState::Idle);
+        s
+    };
+    let hurts = |s: &State| s.n_projectiles > 0 && marshal::shotmask::costs(&e, s, 0, 2).iter().any(|c| *c > 0);
+    let s = (0..8).flat_map(|far| (0..6).map(move |ticks| (far, ticks))).map(|(far, ticks)| on_its_way(far, ticks)).find(hurts).expect("a shot in the air that costs some move");
     let bare = marshal::laidon::without(&s, false);
     let solving = Playbook { store_play: true, store_own: at("bare.store"), store_miss: "solve".into(), store_solve_ms: 60_000, store_depth: 2, ..Playbook::default() };
     ask(&e, &bare, 0, 7, &solving, None).expect("solved without the shot");

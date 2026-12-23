@@ -13,6 +13,7 @@ pub mod endworth;
 pub mod fleet_hook;
 pub mod family;
 pub mod flight;
+pub mod idlemask;
 pub mod laidon;
 pub mod netall;
 pub mod netsolve;

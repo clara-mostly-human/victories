@@ -507,6 +507,8 @@ pub struct Playbook {
     /// Live solves count at their end, beside the hp, the pads, the power-up and what still has to load (`endworth`). For the whole
     /// process, and never with a store: its answers are for hp alone.
     pub store_count: bool,
+    /// hp that doing nothing gives up, times the ticks in a row (`idlemask`); laid on the answers of `store_miss` solve with `store_ties` any. 0: none
+    pub store_idle: f64,
     /// `store_miss` "live" (`solvedplay`): the most ticks the live solve looks ahead
     pub store_live_ticks: u32,
     /// `store_miss` "live": the live solve's turn is held against the exact solver, which solves the
@@ -802,6 +804,7 @@ impl Default for Playbook {
             store_play: false,
             store_mask: true,
             store_count: false,
+            store_idle: 0.0,
             store_path: String::new(),
             store_own: String::new(),
             store_misses: String::new(),
@@ -1032,6 +1035,9 @@ impl Playbook {
         }
         if let Some(x) = v.get("store_mask").and_then(Value::as_bool) {
             p.store_mask = x;
+        }
+        if let Some(x) = v.get("store_idle").and_then(Value::as_f64) {
+            p.store_idle = x;
         }
         if let Some(x) = v.get("store_count").and_then(Value::as_bool) {
             p.store_count = x;
@@ -2323,6 +2329,9 @@ fn store_decide(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             g.insert(key, PvGuesses { tick: s.tick, ours: p.turn, guesses: vec![PvGuess { state: s, weight: 1.0, theirs: p.theirs }] });
         });
         return Decision { turn: p.turn, sims: p.reads, score: p.worth, note: p.note };
+    }
+    if pb.store_idle > 0.0 {
+        crate::idlemask::note(&s, t.me, t.seed);
     }
     if view.enemy.is_none() {
         crate::storeplay::unseen(t.me, pb, truth.as_ref());

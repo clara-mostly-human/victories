@@ -22,6 +22,7 @@
 //! of the fingerprint): those ticks stay with whatever the playbook does when it sees nobody.
 
 use crate::family::FamilyBook;
+use crate::idlemask::{cost, count, nothing};
 use crate::laidon::{GivesBook, Laid};
 use crate::policy::Playbook;
 use crate::store::Store;
@@ -441,15 +442,16 @@ pub mod solver {
         }
 
         /// One of all the turns for certain worth `need` over `d` ticks, each as likely as the next, and how many were asked
-        /// about to find it; `u`: a number in 0..1 for each place in the list. None: there is none, or not settled in time.
-        pub fn any_of(&mut self, d: u32, need: f64, u: impl Fn(usize) -> f64) -> Option<(RawTurn, usize)> {
+        /// about to find it; `u`: a number in 0..1 for each place in the list, `but`: turns to leave out. None: there is none, or not
+        /// settled in time.
+        pub fn any_of(&mut self, d: u32, need: f64, u: impl Fn(usize) -> f64, but: impl Fn(&RawTurn) -> bool) -> Option<(RawTurn, usize)> {
             let mut ours = Vec::with_capacity(256);
             turns(self.c.e, &self.s, self.c.x, d, &mut ours);
             if !ours.contains(&RawTurn::IDLE) {
                 ours.push(RawTurn::IDLE);
             }
             // (the first in a shuffled list that holds is any of those that hold)
-            let mut by: Vec<(f64, RawTurn)> = ours.into_iter().enumerate().map(|(n, t)| (u(n), t)).collect();
+            let mut by: Vec<(f64, RawTurn)> = ours.into_iter().enumerate().map(|(n, t)| (u(n), t)).filter(|t| !but(&t.1)).collect();
             by.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (n, (_, t)) in by.iter().enumerate() {
                 if self.holds_turn(*t, d, need)? {
@@ -940,6 +942,8 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
         let got = live.solve(pb.store_depth).filter(|g| g.depth >= pb.store_least);
         let us = (live.secs() * 1e6) as u64;
         let any = pb.store_ties == "any";
+        // what doing nothing costs now
+        let idle = if pb.store_idle > 0.0 { cost(pb.store_idle, count(me, seed, s.tick)) } else { 0.0 };
         let unit = crate::endworth::unit() as f64;
         let quiet = !any && still && got.as_ref().is_some_and(|g| g.worth.abs() < 1e-3);
         st.solve_us.fetch_add(us, Relaxed);
@@ -962,13 +966,23 @@ pub fn ask(e: &Engine, s: &State, me: usize, seed: i64, pb: &Playbook, truth: Op
             // (a mix is played as it is: no turn of it is as good by itself)
             if any && g.mix.len() == 1 {
                 live.go_on(pb.store_solve_ms as f64 / 1e3);
-                if let Some((turn, _)) = live.any_of(g.depth, g.worth - 1e-3, |n| draw(seed ^ (n as i64 + 1) << 32, s.tick, me)) {
+                let u = |n: usize| draw(seed ^ (n as i64 + 1) << 32, s.tick, me);
+                // (the least any turn that does something gives up, in four steps of what doing nothing costs)
+                let some = (idle > 0.0).then(|| (0..=4).find_map(|k| live.any_of(g.depth, g.worth - 1e-3 - idle * unit * k as f64 / 4.0, u, nothing))).flatten();
+                if let Some((turn, _)) = some.or_else(|| live.any_of(g.depth, g.worth - 1e-3, u, |_| false)) {
                     add(if turn == g.mix[0].0 { &st.same } else { &st.other });
                     return Some(Said { turn, worth: g.worth / unit, note: "solve-any", depth: g.depth, live: None, laid: false });
                 }
                 add(&st.unsure);
             }
-            if let Some(turn) = drawn(&g.mix, draw(seed, s.tick, me)) {
+            // (of a mix what does something, by its odds: it gives up nothing)
+            let mut mix = g.mix.clone();
+            if idle > 0.0 && mix.iter().any(|m| m.1 > 0.0 && !nothing(&m.0)) {
+                mix.retain(|m| !nothing(&m.0));
+                let all: f32 = mix.iter().map(|m| m.1).sum();
+                mix.iter_mut().for_each(|m| m.1 /= all);
+            }
+            if let Some(turn) = drawn(&mix, draw(seed, s.tick, me)) {
                 if g.mix.len() > 1 {
                     add(&st.mixed);
                 }
