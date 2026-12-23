@@ -187,4 +187,12 @@ What is known of it, columns, the scouts' network of generation 160 at 800 lines
   against songbird (473 games, +-0.10), 0.91 against the other bots of the ladder (464 games, +-0.12). That is not yet what the rule saves: the ladder says that.
 - on 32 real games against songbird it changes about 14 turns a game and takes 4 ms a turn out of sight, 33 at the most.
 
+**On pillars too: `isolation-open-steps-pillars.json`**, the same line in the section of pillars-21 as well. Two more files in the same folder (174 MB):
+
+- `pillars-12hp.pack`: sha256 `f05053584e8f12b58c1f9248255ecdf92dc037a175223cfe3085787d62051995`
+- `pillars-5hp-dec23b.pack`: sha256 `1c02f3e72916c30f0701c5cf22d93595ecab8b197c2a7a956ad4564bb35083f7`
+
+What is known of it on pillars, generation 140 at 800 lines: 85-100-15 in the first 200 games (above). Then only the turns it changes, played on both ways (737 stretches out
+of sight, `hidroll --changed`): 2.9 hp ahead after 10 ticks (1.8 to 3.9), 1.7 after 20 (0.4 to 3.0), 1.1 after 40 (-0.5 to 2.7). Where it gives up something at a pad it is ahead too.
+
 **Way back:** `isolation-open.json`.

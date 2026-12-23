@@ -40,7 +40,7 @@ use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
 use victris_engine::stillworth::Worth;
 use victris_engine::observe::can_see;
 use victris_engine::openings::stands;
-use victris_engine::route::{Takes, Way};
+use victris_engine::route::{Parts, Takes, Way};
 use victris_engine::setupbook::weapons;
 use victris_engine::setuppack::Pack;
 use victris_engine::unseen::{Tables, Unseen};
@@ -214,6 +214,15 @@ pub fn opened(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn]) -> Optio
         let (o, step) = (o.as_ref()?, x?.1 .0[1] as i32);
         Some(TAKES.of(true, step) * o.seen + TAKES.of(false, step) * o.hidden)
     }).collect())
+}
+
+/// What [`ways`]'s prices are made of, for the programs that look at the rule.
+pub fn parts(t: &Tracker, pb: &Playbook, s: &State, turns: &[RawTurn]) -> Option<Vec<Option<(Way, Parts)>>> {
+    let d = t.dark.as_ref().filter(|_| !pb.unseen_open.is_empty())?;
+    let packs = setups(&t.engine.map.name)?.get()?;
+    let [_, push, frost] = weapons(&t.engine);
+    let after = stands(&t.engine, d.t.m, s, t.me, turns);
+    d.priced(packs, s, t.me, &after, [push, frost].map(|w| s.fighters[1 - t.me].cd_attack[w]), TAKES, pb.unseen_goals)
 }
 
 /// The cheapest way on over the next turns after each of these turns, with what the way costs (`Unseen::ways`). None: no lists.
