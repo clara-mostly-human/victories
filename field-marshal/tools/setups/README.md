@@ -24,3 +24,4 @@ A second map, or new games: `placeg.py` drops the winning positions a known setu
 file and a random position each that it matches, and solves them: none may fail.
 `slope.py`: does exact worth, and what a move gives up, show in real hp 3 to 30 ticks later. `missed.py`, `dashpush.py`: the 12+ setups a side
 had, by the first move they ask for: what it did instead and what was left 3 to 30 ticks later.
+`cooldown_race.py`: what the loser of a 12+ setup had used, and how long before; how often a turn is one by what the other one has cooling.
