@@ -7,11 +7,13 @@
 //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
 //! `n` thousands (1,024) of boards whose numbers from the network the GPU keeps (0; `FlowHow::known`; the same or 0 for all
 //! ways), `c` what is on the lists of turns out of sight and after a dash (2; `PvConfig::corner`, and 4 more for `reach`, 8 for `whole`,
-//! 16 for `dodge`: 3 without them, 15 with the first two, 31 with all). As in 2,3k3,3x1w2048,3n512, or 2w2048n512c3,2w2048n512c15. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+//! 16 for `dodge`: 3 without them, 15 with the first two, 31 with all), `m` the hundredths of the move held back for the pairs of turns of the last
+//! choice (0; `mixturn`, `tree_pv_mix`: how many pairs there were, how many got all their lines, and how often the turn is drawn). As in 2,3k3,3x1w2048,3n512, or 2w2048n512c3,2w2048n512c15. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
 //! GPUSEARCH_SIZE=1024x512: the same networks with neurons of no weight added to that size, so what a network of that size costs.
 //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
 
 use std::time::{Duration, Instant};
+use victris_engine::mixturn::{How, Table};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::Engine;
@@ -23,15 +25,15 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
-    let ways: Vec<(String, usize, [f32; 5])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+    let ways: Vec<(String, usize, [f32; 6])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
-        let mut v = [1.0, 1024.0, 0.0, 0.0, 2.0];
+        let mut v = [1.0, 1024.0, 0.0, 0.0, 2.0, 0.0];
         let mut what = None;
         let mut out = 0;
         while let Some(p) = parts.next() {
             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
             match what { None => out = n as usize, Some(i) => v[i] = n }
-            what = p.chars().last().and_then(|c| "kwxnc".find(c));
+            what = p.chars().last().and_then(|c| "kwxncm".find(c));
         }
         (w.to_string(), out, v)
     }).collect();
@@ -81,6 +83,8 @@ fn main() {
         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
         let mut sum = [0f64; 9];
         let (mut late, mut moved) = (0f64, (0, 0f64));
+        // moves with a table, their pairs, pairs that got all their lines, lines for them, moves with a turn to draw, ms
+        let (hold, mut mix) = (think.mul_f32(set[5] / 100.0), [0f64; 6]);
         for (t, (s, pair)) in games[m].iter().enumerate() {
             let begun = Instant::now();
             let kept = t > 0 && f.advance_to(e, &games[m][t - 1].0, s, &cfg);
@@ -92,7 +96,21 @@ fn main() {
                 f.plant(m, s, &cfg).unwrap();
             }
             let had = if kept { f.visits() } else { 0 };
-            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s, net: None })).unwrap();
+            let lines = f.run(u32::MAX, Some(begun + think - hold), ahead, Some(&Lead { e, cfg: &cfg, root: s, net: None })).unwrap();
+            if !hold.is_zero() {
+                let (from, how, root) = (Instant::now(), How::default(), f.root());
+                let flow = std::cell::RefCell::new(&mut f);
+                let cell = |i: usize, j: usize| flow.borrow_mut().pair(i, j);
+                if let Some(table) = Table::of(e, s, &root, 0, &how, &cell) {
+                    let pairs = table.pairs();
+                    let filled = flow.borrow_mut().fill_pairs(&pairs, how.floor, u32::MAX, Some(begun + think), ahead).unwrap();
+                    let drawn = table.solve(&how, &cell).is_some_and(|x| x.shares.len() > 1);
+                    let full = pairs.iter().filter(|p| cell(p.0, p.1).1 >= how.floor).count();
+                    for (s, v) in mix.iter_mut().zip([1.0, pairs.len() as f64, full as f64, filled as f64, drawn as u8 as f64, from.elapsed().as_secs_f64() * 1e3]) {
+                        *s += v;
+                    }
+                }
+            }
             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
             late = late.max(over);
             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
@@ -107,6 +125,12 @@ fn main() {
             "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.0}% of their boards known to the network with n, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
             maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), 100.0 * f.chip.spared(), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
         );
+        if mix[0] > 0.0 {
+            println!(
+                "  the last choice as a game, at most {} ms: {:.0} of {ticks} moves, {:.0} pairs a move, {:.0}% of them with all their lines, {:.0} lines and {:.1} ms a move; a turn to draw in {:.0}",
+                hold.as_millis(), mix[0], mix[1] / mix[0], 100.0 * mix[2] / mix[1].max(1.0), mix[3] / mix[0], mix[5] / mix[0], mix[4]
+            );
+        }
         f.moved = (0, 0.0);
     }
 }
