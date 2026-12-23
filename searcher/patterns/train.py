@@ -15,7 +15,7 @@ for f in files:
     rows = np.memmap(f, dtype=np.float32, mode="r")
     rows = rows[: len(rows) // WIDE * WIDE].reshape(-1, WIDE)
     game, y = np.asarray(rows[:, 0]).astype(int), (np.asarray(rows[:, 2]) + np.asarray(rows[:, 3])) / 2
-    n = np.where(rows[::97, 4:].any(0))[0].max() + 1
+    n = min(81, np.where(rows[::97, 4:].any(0))[0].max() + 1)  # (behind them what came of it)
     kept = game % 10 == 0
     lesson = np.load(a.lesson) if a.lesson else y
     Xs.append(np.asarray(rows[:, 4 : 4 + n])[~kept]), ys.append(lesson[~kept])

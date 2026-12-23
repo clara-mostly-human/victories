@@ -5,7 +5,7 @@
 //! makes its likeliest move). In front: turn, 1 for the one it played, the hp of this tick, 0.
 //! patterns TABLES ways KEY OUT [--at-once 4] : the same for the positions each way of the played-out turns of KEY (json lines of `whatif`) leads to, by the other's likely moves.
 //! patterns TABLES heals LIST OUT [--at-once 4] [--part 3] [--power 1] : the race to the health pads (or the power pads) of the played games: one turn in `--part`, a row of 24 for each pad (`race`).
-//! OUT: rows of f32, `WIDE` numbers of the position with four in front (games: game, tick, hp after 12 and after 24 ticks; ways: turn, way, odds, hp of this tick).
+//! OUT: rows of f32, `WIDE` numbers of the position with four in front (games: game, tick, hp after 12 and after 24 ticks; ways: turn, way, odds, hp of this tick); of games at the end the hp of both after 12 and after 24 ticks and whether it won (1, -1, 0).
 
 use serde_json::Value;
 use std::io::Write;
@@ -48,11 +48,13 @@ fn main() {
     let game = |k: usize, path: &str| {
         let r = parse_replay(&std::fs::read_to_string(path).ok()?).ok()?;
         let mut s = r.engine.new_match(r.seed);
-        let (mut rows, mut lead) = (Vec::new(), Vec::new());
+        let (mut rows, mut lead, mut hps) = (Vec::new(), Vec::new(), Vec::new());
+        let won = r.result.as_ref().and_then(|x| x.winner).map_or(0.0, |w| 3.0 - 2.0 * w as f32);
         for t in &r.ticks {
             if s.result.is_some() { break }
             let hp = |i: usize| s.fighters[i].hp.max(0) as f32;
             lead.push(hp(0) - hp(1));
+            hps.push([hp(0), hp(1)]);
             let (a, b) = (s.fighters[0].pos, s.fighters[1].pos);
             if s.fighters.iter().all(|f| f.alive) && can_see(&r.engine.rules, &r.engine.map, a, b) {
                 (0..2).for_each(|x| rows.push((lead.len() - 1, x, look(&l.o, &r.engine, &s, x, &near))));
@@ -60,12 +62,16 @@ fn main() {
             r.engine.step(&mut s, &t.turns);
         }
         lead.push((s.fighters[0].hp.max(0) - s.fighters[1].hp.max(0)) as f32);
+        hps.push([0, 1].map(|i| s.fighters[i].hp.max(0) as f32));
         let mut all = Vec::with_capacity(rows.len() * (WIDE + PAD + 4));
         for (t, x, v) in rows {
             let after = |n: usize| (lead[(t + n).min(lead.len() - 1)] - lead[t]) * if x == 0 { 1.0 } else { -1.0 };
             all.extend([k as f32, t as f32, after(12), after(24)]);
             all.extend(v);
-            all.extend([0.0; PAD]);
+            let then = |n: usize| { let h = hps[(t + n).min(hps.len() - 1)]; [h[x], h[1 - x]] };
+            all.extend(then(12));
+            all.extend(then(24));
+            all.push(won * if x == 0 { 1.0 } else { -1.0 });
         }
         write(&all);
         Some(())
@@ -159,7 +165,7 @@ fn main() {
         Some(())
     };
     // tick, pad; then for both: turns to it on foot, turns with the dash, hp, the dash's wait, power-up left; whether they see each other, how far apart; clock of the
-    // pad; radius of the zone when it can be had; who has it next (1: the first, -1: the second, 0: nobody), in how many ticks, for how much hp
+    // pad; radius of the zone when it can be had; who has it next (1: the first, -1: the second, 0: nobody), in how many ticks, for how much hp; the last tick, who won
     let kind = if number("--power", 0) > 0 { PadKind::Power } else { PadKind::Health };
     let race = |k: usize, path: &str| {
         let r = parse_replay(&std::fs::read_to_string(path).ok()?).ok()?;
@@ -195,10 +201,11 @@ fn main() {
             }
         }
         let mut all = Vec::with_capacity(rows.len() * 24);
+        let won = r.result.as_ref().and_then(|x| x.winner).map_or(0.0, |w| 3.0 - 2.0 * w as f32);
         for (tick, p, mut row) in rows {
             let next = had.iter().find(|h| h.1 == p && h.0 >= tick).map_or([0.0, 999.0, 0.0], |h| [h.2, (h.0 - tick) as f32, h.3]);
             row.extend(next);
-            row.push(s.tick as f32);
+            row.extend([s.tick as f32, won]);
             row.resize(24, 0.0);
             all.extend(row);
         }
