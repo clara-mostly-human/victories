@@ -5,6 +5,7 @@ use super::oneturn::{near_waits, ours_of, theirs_of, wait_nr, Then};
 use super::padtables::Coming;
 use super::settled::Mix;
 use super::{more, OnePass};
+use crate::heals::Race;
 use crate::healths::Missing;
 use crate::map::PadKind;
 use crate::movemap::Wait;
@@ -40,6 +41,8 @@ struct Turn {
     /// the pads that count, and which of the map's each is
     coming: Vec<(Coming, u32)>,
     lying: Vec<(usize, u32)>,
+    /// the health pads that come back later (`OnePass::heals`), without a heal on the way and with one
+    later: [Vec<Race>; 2],
     /// what the zone leaves of the health pads
     visits: Option<[Vec<f32>; 2]>,
 }
@@ -57,12 +60,14 @@ impl<'a> Afar<'a> {
             let both = [left(ours.1), left(lasts + t as i32)];
             let lying = o.healths.as_ref().map_or(Vec::new(), |h| h.lying(s, t));
             let visits = o.healths.as_ref().zip(o.ring.as_ref()).and_then(|(h, r)| h.left(e, o.c, r, s.tick + t as i32 - 1, &lying.iter().map(|x| (x.0, None)).collect::<Vec<_>>(), hp));
+            let later = [hp[0], hp[0] + heals].map(|us| o.heals.as_ref().map_or(Vec::new(), |h| h.races(e, s, t, t, [us, hp[1]])));
             Turn {
                 settled: both.map(|l| o.settled.mix(l)),
                 pay: both.map(|l| l.map(|x| more(e, x > 0))),
                 theirs: [0, 1, 2].map(|i| (theirs.0[3 + i] as usize).saturating_sub(t)),
                 coming: o.pads.as_ref().map_or(Vec::new(), |p| p.coming(s, t).into_iter().map(|x| (x, 1 << p.pad(x.0))).collect()),
                 lying: lying.into_iter().map(|x| (x.0, 1 << x.1)).collect(),
+                later,
                 visits,
             }
         }).collect();
@@ -87,7 +92,9 @@ impl<'a> Afar<'a> {
             let seats = [(m.place(x.tile), us as usize), (m.place(x.their), wait_nr(&self.waits, x.their_wait) as usize)];
             let here = o.there(then, o.c.number(seats[0], seats[1]), seats, [[gun, push, frost], self.after[x.after.min(TURNS - 1)].theirs]);
             let zone = seats.map(|s| o.ring.as_ref().map_or(0.0, |r| r.after(self.begins + x.after as i32 - 1, s.0, s.1)));
-            ours_of(&here) - theirs_of(&here) - zone[0] + zone[1] + if x.had & self.healing != 0 { self.heals } else { 0.0 }
+            let healed = x.had & self.healing != 0;
+            let later = o.heals.as_ref().map_or(0.0, |h| h.at(self.after[x.after.min(TURNS - 1)].later[healed as usize].iter(), seats));
+            ours_of(&here) - theirs_of(&here) - zone[0] + zone[1] + later + if healed { self.heals } else { 0.0 }
         }
     }
 

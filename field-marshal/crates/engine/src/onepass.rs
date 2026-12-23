@@ -7,6 +7,7 @@
 
 use super::{kind, Crossing, FADE, PER_HP};
 use crate::cooling::Cooling;
+use crate::heals::Heals;
 use crate::healths::Healths;
 use crate::late::Late;
 use crate::geom::chebyshev;
@@ -117,6 +118,8 @@ pub struct OnePass<'a> {
     pub closing: Option<Late>,
     /// what the health pads that lie there add to the settled tables
     pub healths: Option<Healths>,
+    /// the strategy's nudge toward the health pads that come back later
+    pub heals: Option<Heals>,
     /// what a frost brings there by the place and all waits; none: by `caught`
     pub icy: Option<Icy>,
     /// the frosts that go off after the last tick gone through count as well, a dash to leave one as so many hp; none: they don't
@@ -319,7 +322,7 @@ impl<'a> OnePass<'a> {
         s.fighters[1].cd_dash = 5;
         let n = c.m.tiles.len();
         let odds = [Odds::from_sums(n, &crate::habits::sums(c.facts, e, &s, 0, &c.habits)), Odds::from_sums(n, &c.plain)];
-        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, slams: true, moved: true, shoved: true, blind: true, own: 1, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, icy: None, later_frosts: Some(5.0), flown: None, fires: None, tiles: 0, follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
+        OnePass { c, hot, odds, kept: Kept::new(e, c), mean: [0.0; 2], paid: Paid::default(), settled: Settled::default(), pads: None, struck: None, strikes_ahead: true, deep: c.real, uses: [0.0; 4], press: 0.0, thrown: false, slams: true, moved: true, shoved: true, blind: true, own: 1, taken: 2, played: true, walk: true, caught: [1.0; 2], cooling: None, ring: None, closing: None, healths: None, heals: None, icy: None, later_frosts: Some(5.0), flown: None, fires: None, tiles: 0, follow: [5, 4_000_000], guard: GUARD, plan: usize::MAX, answer: [1.0, 0.0], steady: None }
     }
 
     fn spread<T: Copy>(&self, homes: &[T], a: usize, stride: usize) -> Vec<T> {

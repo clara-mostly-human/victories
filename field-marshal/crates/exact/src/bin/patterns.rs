@@ -1,7 +1,10 @@
 //! patterns TABLES games LIST OUT [--at-once 4] [--every 1] : what a position looks like, for each turn in sight and either side of the played games of LIST, beside what came of it.
 //! patterns TABLES own LIST OUT [--at-once 4] [--part 2] : the same from lessons of the blind self-play (`ownlog`), each side by the position as it believed it;
 //! one tick in `--part` of each side.
+//! patterns TABLES turns LIST OUT [--at-once 4] [--part 20] : what the winner of a game chose: for one turn in sight in `--part` every turn it had, by the position after it (the other
+//! makes its likeliest move). In front: turn, 1 for the one it played, the hp of this tick, 0.
 //! patterns TABLES ways KEY OUT [--at-once 4] : the same for the positions each way of the played-out turns of KEY (json lines of `whatif`) leads to, by the other's likely moves.
+//! patterns TABLES heals LIST OUT [--at-once 4] [--part 3] [--power 1] : the race to the health pads (or the power pads) of the played games: one turn in `--part`, a row of 24 for each pad (`race`).
 //! OUT: rows of f32, `WIDE` numbers of the position with four in front (games: game, tick, hp after 12 and after 24 ticks; ways: turn, way, odds, hp of this tick).
 
 use serde_json::Value;
@@ -9,10 +12,18 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use victris_engine::crossing::onepass::oneturn::near_waits;
+use victris_engine::geom::chebyshev;
+use victris_engine::map::PadKind;
+use victris_engine::movemap::facts::Facts;
 use victris_engine::movemap::turn_of;
+use victris_engine::step::zone_radius_at;
 use victris_engine::observe::can_see;
 use victris_engine::ownlog::{Game, BEFORE};
-use victris_engine::patterns::{look, WIDE};
+use victris_engine::patterns::{after, look, turns, WIDE};
+use victris_engine::state::{FState, NO_BUFF};
+use victris_engine::tactics::{attack_of, by_habit};
+use victris_engine::RawTurn;
+use victris_exact::go_of;
 use victris_engine::replay::parse_replay;
 use victris_engine::searcher::go_name;
 use victris_engine::tactics::played;
@@ -85,6 +96,34 @@ fn main() {
         }
         Some(())
     };
+    let chosen = |k: usize, path: &str| {
+        let r = parse_replay(&std::fs::read_to_string(path).ok()?).ok()?;
+        let x = r.result.as_ref()?.winner? as usize - 1;
+        let mut s = r.engine.new_match(r.seed);
+        for t in &r.ticks {
+            if s.result.is_some() { break }
+            let f = &s.fighters;
+            let dice = (k * 7919 + s.tick as usize * 104_729) % 1_000_003;
+            if dice % part == 0 && f.iter().all(|f| f.alive) && f[x].cd_move * f[x].cd_dash == 0 && f[x].state == FState::Idle && can_see(&r.engine.rules, &r.engine.map, f[0].pos, f[1].pos) {
+                let h = by_habit(&l.o, &r.engine, &s, 1 - x, l.now()).into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+                let same = |a: &RawTurn, b: &RawTurn| (go_of(a), attack_of(a)) == (go_of(b), attack_of(b));
+                let played = t.turns[x];
+                let mut list = turns(&l.o, &r.engine, &s, x, h);
+                list.retain(|a| !same(a, &played));
+                list.insert(0, played);
+                let mut all = Vec::with_capacity(list.len() * (WIDE + PAD + 4));
+                for (n, turn) in list.iter().enumerate() {
+                    let (hp, to) = after(&r.engine, &s, x, *turn, h);
+                    all.extend([(k * 600 + s.tick as usize) as f32, (n == 0) as i32 as f32, hp, 0.0]);
+                    all.extend(to.map_or([0.0; WIDE], |to| look(&l.o, &r.engine, &to, x, &near)));
+                    all.extend([0.0; PAD]);
+                }
+                write(&all);
+            }
+            r.engine.step(&mut s, &t.turns);
+        }
+        Some(())
+    };
     let ways = |k: usize, line: &str| {
         let j: Value = serde_json::from_str(line).unwrap();
         let (tick, x) = (j["tick"].as_i64().unwrap() as i32, j["seat"].as_u64().unwrap() as usize);
@@ -119,12 +158,61 @@ fn main() {
         write(&all);
         Some(())
     };
+    // tick, pad; then for both: turns to it on foot, turns with the dash, hp, the dash's wait, power-up left; whether they see each other, how far apart; clock of the
+    // pad; radius of the zone when it can be had; who has it next (1: the first, -1: the second, 0: nobody), in how many ticks, for how much hp
+    let kind = if number("--power", 0) > 0 { PadKind::Power } else { PadKind::Health };
+    let race = |k: usize, path: &str| {
+        let r = parse_replay(&std::fs::read_to_string(path).ok()?).ok()?;
+        let (e, facts) = (&r.engine, l.o.c.facts);
+        let mut s = e.new_match(r.seed);
+        let pads: Vec<usize> = (0..e.map.pads.len()).filter(|p| e.map.pads[*p].kind == kind).collect();
+        let (mut rows, mut had): (Vec<(i32, usize, Vec<f32>)>, Vec<(i32, usize, f32, f32)>) = (Vec::new(), Vec::new());
+        for t in &r.ticks {
+            if s.result.is_some() { break }
+            if (s.tick as usize + k) % part == 0 && s.fighters.iter().all(|f| f.alive) {
+                let ready = facts.m.waits.iter().position(|w| (w.step, w.dash, w.held) == (0, 0, 0)).unwrap();
+                for p in &pads {
+                    let (to, clock) = (e.map.pads[*p].pos, Facts::pad_clock(&s, *p));
+                    let mut row = vec![k as f32, s.tick as f32, *p as f32];
+                    for i in 0..2 {
+                        let f = &s.fighters[i];
+                        let held = if facts.at(&s, i).is_none() { (f.state_end - s.tick).max(f.cd_move).max(0) as usize } else { 0 };
+                        let at = facts.at(&s, i).unwrap_or((facts.m.tile_at(f.pos), ready));
+                        let power = if f.power_until == NO_BUFF { 0 } else { (f.power_until - s.tick + 1).max(0) };
+                        row.extend([(facts.steps_to(at, to) + held) as f32, (facts.turns_to(at, to) + held) as f32, f.hp as f32, f.cd_dash as f32, power as f32]);
+                    }
+                    let (a, b) = (s.fighters[0].pos, s.fighters[1].pos);
+                    row.extend([can_see(&e.rules, &e.map, a, b) as i32 as f32, chebyshev(a, b) as f32, clock as f32, zone_radius_at(&e.rules, &e.map, s.tick + clock as i32) as f32]);
+                    rows.push((s.tick, *p, row));
+                }
+            }
+            let was = s;
+            e.step(&mut s, &t.turns);
+            for p in pads.iter().filter(|p| was.pads[**p].available && !s.pads[**p].available) {
+                if let Some(i) = (0..2).find(|i| s.fighters[*i].pos == e.map.pads[*p].pos) {
+                    had.push((was.tick, *p, 1.0 - 2.0 * i as f32, (e.rules.max_hp - was.fighters[i].hp).min(32) as f32));
+                }
+            }
+        }
+        let mut all = Vec::with_capacity(rows.len() * 24);
+        for (tick, p, mut row) in rows {
+            let next = had.iter().find(|h| h.1 == p && h.0 >= tick).map_or([0.0, 999.0, 0.0], |h| [h.2, (h.0 - tick) as f32, h.3]);
+            row.extend(next);
+            row.push(s.tick as f32);
+            row.resize(24, 0.0);
+            all.extend(row);
+        }
+        write(&all);
+        Some(())
+    };
     let one = || loop {
         let k = next.fetch_add(1, Ordering::Relaxed);
         let Some(line) = lines.get(k) else { break };
         let done = match &args[1][..] {
             "games" => game(k, line),
             "own" => own(k, line),
+            "turns" => chosen(k, line),
+            "heals" => race(k, line),
             _ => ways(k, line),
         };
         if done.is_none() { eprintln!("left out: {}", &line[..line.len().min(100)]) }

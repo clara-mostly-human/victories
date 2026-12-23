@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::time::Instant;
 use victris_engine::cooling::Cooling;
+use victris_engine::heals::Heals;
 use victris_engine::healths::Healths;
 use victris_engine::late::Late;
 use victris_engine::crossing::{onepass::{afar::Afar, hot::Hot, icy::Icy, padtables::{self, PadTables}, ring::Ring, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
@@ -26,7 +27,7 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 38] = ["next", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 39] = ["heals", "next", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -92,6 +93,9 @@ impl Layers {
         }
         if let Ok(b) = mapped::file(&path(".health")) {
             l.o.healths = Some(Healths::read(e, l.o.c, b.into())?);
+        }
+        if let Ok(b) = read(".heals") {
+            l.o.heals = Some(Heals::read(e, l.o.c, b)?);
         }
         if let Ok(b) = mapped::file(&path(".cooling")) {
             l.o.cooling = Some(Cooling::read(b.into(), l.o.c.places())?);
@@ -171,6 +175,8 @@ impl Layers {
             "ring" => o.ring = (v[0] != 0.0).then(|| Ring::of(self.e, o.c)),
             "healths" if v[0] != 0.0 => assert!(o.healths.is_some(), "no tables of the health pads, or they were put out before"),
             "healths" => o.healths = None,
+            "heals" if v[0] != 0.0 => assert!(o.heals.is_some(), "no table of the heals, or it was put out before"),
+            "heals" => o.heals = None,
             "closing" if v[0] != 0.0 => assert!(o.closing.is_some(), "no table of closing, or it was put out before"),
             "closing" => o.closing = None,
             "cooling" if v[0] != 0.0 => assert!(o.cooling.is_some(), "no table of cooling, or it was put out before"),

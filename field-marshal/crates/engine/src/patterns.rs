@@ -142,7 +142,7 @@ fn likely(replies: &[(usize, f32)], share: f32, most: usize) -> Vec<(usize, f32)
 }
 
 /// The hp a turn of `x` and a move of the other's bring at once, and the position after it, if both live.
-fn after(e: &Engine, s: &State, x: usize, ours: RawTurn, h: usize) -> (f32, Option<State>) {
+pub fn after(e: &Engine, s: &State, x: usize, ours: RawTurn, h: usize) -> (f32, Option<State>) {
     let mut turns = [turn_of(h); 2];
     turns[x] = ours;
     let mut n = *s;
@@ -153,7 +153,7 @@ fn after(e: &Engine, s: &State, x: usize, ours: RawTurn, h: usize) -> (f32, Opti
 }
 
 /// The turns `x` has: every move it can make, alone and with each weapon that is ready, the gun and the frost where the other stands, the gun also where its likeliest move `h` takes it.
-fn turns(o: &OnePass, e: &Engine, s: &State, x: usize, h: usize) -> Vec<RawTurn> {
+pub fn turns(o: &OnePass, e: &Engine, s: &State, x: usize, h: usize) -> Vec<RawTurn> {
     let (f, them) = (&s.fighters[x], s.fighters[1 - x].pos);
     let [gun, push, frost] = weapons(e);
     let to = o.c.landing(h, them);

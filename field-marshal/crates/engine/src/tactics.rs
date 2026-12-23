@@ -7,7 +7,8 @@ use crate::crossing::onepass::{first, First, OnePass};
 use crate::habits::{self, Part};
 use crate::geom::P;
 use crate::modes::Mode;
-use crate::movemap::turn_of;
+use crate::movemap::facts::Facts;
+use crate::movemap::{turn_of, GOS};
 use crate::setupbook::weapons;
 use crate::state::State;
 use crate::stayout::go_of;
@@ -118,6 +119,13 @@ pub fn turn(o: &OnePass, e: &Engine, s: &State, x: usize, all: &[f32], threads: 
     let mut nudges = mode.nudges(c.facts, e, s, x, o.walk);
     if mode == Mode::Press && s.fighters[x].cd_dash > 0 {
         nudges.iter_mut().for_each(|n| *n *= o.press);
+    }
+    if let Some(heals) = &o.heals {
+        // (what the played games say of a pad that comes back later, in place of the plain nudge toward it)
+        if matches!(mode, Mode::Heal(k) if Facts::pad_clock(s, k) > o.deep) {
+            nudges = [0.0; GOS];
+        }
+        nudges.iter_mut().zip(heals.nudges(c.facts, e, s, x, o.deep)).for_each(|(n, h)| *n += h);
     }
     let habit = by_habit(o, e, s, x, all);
     let ways = o.ways(e, s, x, &replies, &habit, threads);
