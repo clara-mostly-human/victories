@@ -619,6 +619,8 @@ pub struct Playbook {
     pub store_worked: String,
     /// from how many ticks to go on (0: as the solver has it, 3)
     pub store_worked_least: u32,
+    /// The size of the solver's tables, 64 bytes times two to the power of it: 21 (0 too) or 22. One size for the whole process.
+    pub store_bits: u32,
     /// "store": the answer is played as it is; "net": the learned search's own turn instead where
     /// it is for certain exactly as good over the answer's ticks
     pub store_ties: String,
@@ -904,6 +906,7 @@ impl Default for Playbook {
             store_searched: String::new(),
             store_worked: String::new(),
             store_worked_least: 0,
+            store_bits: 0,
             store_ties: "store".to_string(),
             book: std::collections::HashMap::new(),
             tree_quiet_buff: 0,
@@ -1125,7 +1128,7 @@ impl Playbook {
         if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
             p.store_check_ticks = x.min(7) as u32;
         }
-        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least)] {
+        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits)] {
             if let Some(x) = v.get(name).and_then(Value::as_u64) {
                 *to = x as u32;
             }
@@ -2449,6 +2452,9 @@ pub fn decide(t: &Tracker, view: &View, pb: &Playbook) -> Decision {
 /// Starts opening what the playbook's searches need of the GPU, if that has not begun, and returns at
 /// once. The bot does so when it starts, a few seconds before it can have a match.
 pub fn warm(pb: &Playbook) {
+    if pb.store_play && pb.store_bits > 0 {
+        crate::storeplay::solver::BITS.store(pb.store_bits, std::sync::atomic::Ordering::Relaxed);
+    }
     if !pb.tree_pv_gpu_dir.is_empty() {
         crate::gpu::warm(&pb.tree_pv_gpu_dir);
         if flow_on(pb) {

@@ -64,11 +64,15 @@ pub mod solver {
         kit(e).e
     }
 
+    /// The size of the solver's tables by the playbook (`store_bits`; 0: 21); heard only before the first solve.
+    pub static BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     fn tables() -> &'static Tables {
         static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
-        // 32 bytes an entry; VICTRIS_STORE_BITS=22: 1 << 22 one-tick games, half as many of the others
+        // 32 bytes an entry; VICTRIS_STORE_BITS=22 (or `store_bits`): 1 << 22 one-tick games, half as many of the others
         T.get_or_init(|| {
-            let bits = std::env::var("VICTRIS_STORE_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(21u32).clamp(10, 26);
+            let set = Some(BITS.load(std::sync::atomic::Ordering::Relaxed)).filter(|b| *b > 0).unwrap_or(21);
+            let bits = std::env::var("VICTRIS_STORE_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(set).clamp(10, 26);
             // (a bot lives beside others: with these a game takes 0.5 GB, not 1.9, and the solver gets as deep)
             WHYS_KEPT.store(60_000, std::sync::atomic::Ordering::Relaxed);
             LESS.store(3, std::sync::atomic::Ordering::Relaxed);
