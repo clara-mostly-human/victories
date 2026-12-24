@@ -485,14 +485,7 @@ impl Session {
                 playbook.tree_pv_wander_seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), &id);
             }
             let tracker = match Tracker::new(msg) {
-                Ok(mut t) => {
-                    t.shot_origin |= playbook.track_shot_origin;
-                    t.heard_shot |= playbook.track_heard_shot;
-                    t.unseen_deeds |= playbook.track_unseen;
-                    t.healing |= playbook.track_healing;
-                    t.dark = crate::dark::begin(&playbook, &t.engine);
-                    Some(t)
-                }
+                Ok(t) => Some(t.with(&playbook)),
                 Err(e) => {
                     // Rules or a map this build cannot load: play safe (idle) and say so loudly.
                     self.note("safe_mode", json!({ "match": id, "why": e }));

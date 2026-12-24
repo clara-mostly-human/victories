@@ -113,21 +113,13 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
         deep.and_then(|(_, lines)| books[i].map(|b| Playbook { tree_iters: lines, ..b.clone() }))
     });
     let mut s = engine.new_match(seed);
-    let mut trackers = [Tracker::for_engine(engine.clone(), 0, seed), Tracker::for_engine(engine.clone(), 1, seed)];
-    for i in 0..2 {
-        if books[i].map(|b| b.engine_023).unwrap_or(false) {
-            trackers[i].engine.rules.legacy_pickups = true;
-        }
-        if books[i].map(|b| b.track_shot_origin).unwrap_or(false) {
-            trackers[i].shot_origin = true;
-        }
-        if books[i].map(|b| b.track_heard_shot).unwrap_or(false) {
-            trackers[i].heard_shot = true;
-        }
-        trackers[i].unseen_deeds = books[i].map(|b| b.track_unseen).unwrap_or(false);
-        trackers[i].healing = books[i].map(|b| b.track_healing).unwrap_or(false);
-        trackers[i].dark = books[i].and_then(|b| crate::dark::begin(b, &engine));
-    }
+    let mut trackers = [0, 1].map(|i| {
+        let t = Tracker::for_engine(engine.clone(), i, seed);
+        let Some(b) = books[i] else { return t };
+        let mut t = t.with(b);
+        t.engine.rules.legacy_pickups |= b.engine_023;
+        t
+    });
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();
     let mut out = GameResult::default();

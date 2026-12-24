@@ -21,6 +21,8 @@ use victris_engine::step::UNLIMITED_TRAVEL;
 use victris_engine::turn::RawTurn;
 use victris_engine::{shipped, Engine, MapData, Rules};
 
+use crate::policy::Playbook;
+
 /// How one observation fitted the tracker's prediction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sync {
@@ -281,6 +283,16 @@ impl Tracker {
             wire_worst_ms: std::cell::Cell::new(0),
             net_cap_ms: std::cell::Cell::new(0),
         })
+    }
+
+    /// The tracker a match with this playbook has (its settings for the map: `Playbook::on_map`).
+    pub fn with(mut self, pb: &Playbook) -> Tracker {
+        self.shot_origin |= pb.track_shot_origin;
+        self.heard_shot = pb.track_heard_shot;
+        self.unseen_deeds = pb.track_unseen;
+        self.healing = pb.track_healing;
+        self.dark = crate::dark::begin(pb, &self.engine);
+        self
     }
 
     /// A tracker for a match run in-process (the arena), where the engine is already built.
