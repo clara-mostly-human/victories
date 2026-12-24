@@ -33,7 +33,7 @@ jobs:
           - part: bot and fleet
             packages: -p marshal -p victris-fleet
           - part: search on a chip
-            packages: -p victris-gpusearch -p victris-gpunet
+            packages: -p victris-gpusearch -p victris-gpunet -p victris-forest
     defaults:
       run:
         shell: bash

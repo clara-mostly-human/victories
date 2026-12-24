@@ -786,6 +786,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "victris-forest"
+version = "0.1.0"
+dependencies = [
+ "victris-engine",
+ "victris-gpusearch",
+]
+
+[[package]]
 name = "victris-gpunet"
 version = "0.1.0"
 dependencies = [

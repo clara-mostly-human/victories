@@ -40,3 +40,5 @@ jobs:
       # (it has its own code for Apple's processors, which the Linux job never runs)
       - name: The search's new loop against the one it replaces
         run: cargo test --locked -p victris-gpusearch --test lines -- --nocapture
+      - name: The training games' trees against the search's loop
+        run: cargo test --locked -p victris-forest -- --nocapture 2>&1 | tee forest.txt && ! grep "did not compile" forest.txt

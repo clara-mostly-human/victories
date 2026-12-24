@@ -18,18 +18,11 @@
 //! how many moves a shot or blast of theirs in the air hits, and how many of theirs there are (seen by us or not);
 //! the moves hit as far as our side knows, and the hp the move made loses to them as far as it knows and in truth.
 //!
-//! With --opens nothing is played on either: for such turns the move of the first book without its `unseen_open` and with it, both beside songbird's own turn.
-//! A line for each: game, tick, turns since last seen; for the one and then the other: the move, what it leaves open as said and as it was, the hp of danger
-//! and what it takes on the tick; and the search's hp of the other less that of the one. Then for every move the search of the first looked at: the move, its
-//! share of the lines, the search's hp, what it leaves open as said and as it was, the hp of danger and what surely hits it in the air.
-//!
 //! --blind: for the turns out of sight the hp that shots from out of sight take by the picture where we really stood in each of the next five turns, and what shots fired
 //! out of our sight really took by going too late out of their way in it: game and side, turn, turns since last seen, how far apart they really are, for how long it stays so, and five times both.
 //! A line R for each side: the hp of such shots that it could still have got out of the way of. With --aims also a line M for each shot fired out of our sight: game and side, turn, turns since last seen, the hp it took, after how many turns, how far apart, the
 //! number of its aim among all from there, and for each of these how much it meets where they think we are, where they would if they knew, how likely `unseen` has it
 //! and a star if it hits us where we really stood.
-//! With --claims nothing is searched: for the turns really made out of sight (--who NAME: as in --price) what `unseen_open` says their way on costs, what it brings at the pads and
-//! what the turn itself costs, the same three for the turn it likes best, then hp lost to hits and to the zone in the next 3, 5 and 8 turns of the real game.
 
 use marshal::policy::{decide, pv_forget, watch, Playbook, LAST_ROOT};
 use marshal::tracker::Tracker;
@@ -175,77 +168,6 @@ fn price(r: &Replay, boards: &[State], i: usize, k: usize, n: &mut Now, pb: &Pla
     Some(format!("{made}\t{first}\t{:.3}\t{:.3}\t{:.3}\t{best:.3}\t{:.4}\t{}\t{}\t{came}\t{}\t{stand}\t{}\t{}\t{}\t{}\t{}\t{}\n", hp(made), sum.iter().sum::<f64>() / all, hp(first), lines[made] / all, three(&risk), three(&gives[0]), (plan.0 == Plan::Track) as u8, three(&gives[1]), air.iter().filter(|x| **x > 0).count(), theirs, known.iter().filter(|x| **x > 0).count(), known[made], air[made]))
 }
 
-/// The line of `--opens` for the turn made from board `k`.
-fn opens(r: &Replay, i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<String> {
-    let view = n.told(i);
-    let bare = Playbook { unseen_open: String::new(), ..pb.clone() };
-    let mut out = Vec::new();
-    let mut results = Vec::new();
-    let mut all = String::new();
-    for pb in [&bare, pb] {
-        pv_forget();
-        LAST_ROOT.with(|l| l.borrow_mut().take());
-        watch(&n.t, &view, pb);
-        let turn = decide(&n.t, &view, pb).turn;
-        let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
-        let g = go_of(&turn);
-        let dark = n.t.dark.as_ref()?;
-        let on = Playbook { unseen_open: "on".into(), ..bare.clone() };
-        let said = marshal::dark::opened(&n.t, &on, &root.root, &[turn])?[0]?;
-        let after = |turn: RawTurn| {
-            let (mut s, mut both) = (n.s, r.ticks[k].turns);
-            both[i] = turn;
-            r.engine.step(&mut s, &both);
-            s
-        };
-        let s = after(turn);
-        let real = marshal::dark::open_on(&r.engine, &s, i)?;
-        if all.is_empty() {
-            let (risk, air) = (dark.risk_hp()?, marshal::dark::in_the_air(&n.t, &root.root));
-            let lines: f64 = root.acts[i].iter().map(|a| a.1 as f64).sum();
-            for g in 0..GOS {
-                let of = root.acts[i].iter().filter(|a| go_of(&a.0) == g);
-                let (Some(most), Some(risk)) = (of.clone().max_by_key(|a| a.1), risk[g]) else { continue };
-                let Some(said) = marshal::dark::opened(&n.t, &on, &root.root, &[most.0])?[0] else { continue };
-                let real = marshal::dark::open_on(&r.engine, &after(most.0), i)?;
-                all += &format!("\t{g},{:.4},{:.3},{said:.3},{real:.3},{risk:.3},{}", of.map(|a| a.1 as f64).sum::<f64>() / lines, most.2 * 100.0, air[g]);
-            }
-        }
-        results.push(root.acts[i].iter().filter(|a| go_of(&a.0) == g).max_by_key(|a| a.1).map_or(f64::NAN, |a| a.2 * 100.0));
-        out.push(format!("{g}\t{said:.3}\t{real:.3}\t{:.3}\t{}", dark.risk_hp()?[g]?, n.s.fighters[i].hp - s.fighters[i].hp));
-    }
-    Some(format!("{}\t{:.3}{all}\n", out.join("\t"), results[1] - results[0]))
-}
-
-/// The line of `--claims` for the turn really made from board `k`: what `unseen_open` says its way on costs, what the cheapest turn's does, what both ways bring at the
-/// pads, and what hits and the zone really cost us 3, 5 and 8 turns on, with the hits by themselves that came after a setup was open.
-fn claims(r: &Replay, boards: &[State], i: usize, k: usize, n: &mut Now, pb: &Playbook) -> Option<String> {
-    n.told(i);
-    let mut turns = vec![r.ticks[k].turns[i]];
-    turns.extend((0..GOS).map(victris_engine::movemap::turn_of));
-    let ways = marshal::dark::ways(&n.t, pb, &n.s, &turns, false)?;
-    let made = ways[0].as_ref()?;
-    let least = ways.iter().flatten().min_by(|a, b| (a.all - a.brings).total_cmp(&(b.all - b.brings)))?;
-    let (mut s, mut events, mut lost, mut came) = (boards[k], Vec::new(), [0, 0], Vec::new());
-    for on in 0..8 {
-        if let Some(t) = r.ticks.get(k + on).filter(|_| s.result.is_none()) {
-            r.engine.step_events(&mut s, &t.turns, &mut events);
-            for x in &events {
-                match x {
-                    Event::Hit { target, damage, .. } | Event::WallSlam { target, damage, .. } if *target as usize == i + 1 => lost[0] += *damage,
-                    Event::ZoneDamage { fighter, damage } if *fighter as usize == i + 1 => lost[1] += *damage,
-                    _ => {}
-                }
-            }
-        }
-        if [2, 4, 7].contains(&on) {
-            came.push(format!("{}\t{}", lost[0], lost[1]));
-        }
-    }
-    let gone = |x: &victris_engine::route::Way| format!("{:.2}\t{:.2}\t{:.2}", x.all, x.brings, x.first);
-    Some(format!("{}\t{}\t{}\n", gone(made), gone(least), came.join("\t")))
-}
-
 /// A shot fired out of our sight: in which turn, from where and which way, the hp it took and after how many turns.
 struct Blind {
     id: u32,
@@ -275,7 +197,7 @@ fn blind(r: &Replay, boards: &[State], i: usize, open: &[usize], every: usize, i
             }
         }
     }
-    let mut t = Tracker::for_engine(r.engine.clone(), i, r.seed).with(pb);
+    let t = Tracker::for_engine(r.engine.clone(), i, r.seed).with(pb);
     let (guns, Some(d)) = (weapons(&r.engine), t.dark.as_ref()) else { return String::new() };
     let stood = |k: usize| -> Vec<(P, [u8; 3])> { boards[k + 1..].iter().take(5).map(|b| (b.fighters[i].pos, waits(b, i, &guns).0[..3].try_into().unwrap())).collect() };
     // (a hit counts in the turn from which on it could not be helped: that is what the picture gives the price of)
@@ -316,9 +238,7 @@ fn main() {
     let map = args.windows(2).find(|a| a[0] == "--map").map_or("columns-21".to_string(), |a| a[1].clone());
     books.iter().for_each(|b| marshal::policy::ready(&b.1, &[map.clone()]));
     let who = args.iter().position(|a| a == "--who").map(|i| args[i + 1].clone());
-    let opening = args.iter().any(|a| a == "--opens");
     let prices = args.iter().any(|a| a == "--price");
-    let said = args.iter().any(|a| a == "--claims");
     let [shot, aims] = ["--blind", "--aims"].map(|x| args.iter().any(|a| a == x));
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().take(games).map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
         let sides = if who.is_some() { vec![0, 1] } else { vec![f[1].parse().unwrap()] };
@@ -364,15 +284,7 @@ fn main() {
                             past.remove(0);
                         }
                         since = if open[k] > 0 { since + 1 } else { 0 };
-                        if said {
-                            if let Some(x) = Some(()).filter(|_| since > 0 && (since - 1) % every == 0).and_then(|_| claims(&r, &boards, i, k, &mut now.clone(), pb)) {
-                                out += &format!("{id}-{i}\t{k}\t{since}\t{x}");
-                            }
-                        } else if opening {
-                            if let Some(x) = Some(()).filter(|_| since > 0 && (since - 1) % every == 0).and_then(|_| opens(&r, i, k, &mut now.clone(), pb)) {
-                                out += &format!("{id}-{i}\t{k}\t{since}\t{x}");
-                            }
-                        } else if prices {
+                        if prices {
                             if let Some(x) = Some(()).filter(|_| since > 0 && (since - 1) % every == 0).and_then(|_| price(&r, &boards, i, k, &mut now.clone(), pb)) {
                                 out += &format!("{id}-{i}\t{k}\t{since}\t{x}");
                             }

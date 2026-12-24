@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use victris_engine::events::visible_events;
+use victris_engine::events::{visible_events, Event};
+use victris_engine::geom::P;
 use victris_engine::observe::View;
+use victris_engine::turn::DirIn;
 use victris_engine::{shipped, Engine, RawTurn, State};
 
 /// How a bot is started.
@@ -137,7 +139,7 @@ fn hello(map: usize, seed: i64, me: usize, id: &str) -> Value {
 pub struct Did {
     /// turns that did not come in time
     pub late: u32,
-    /// parts of turns the game refused
+    /// parts of turns the game refused (`refused`)
     pub refused: u32,
     pub mean_ms: f64,
     pub max_ms: f64,
@@ -155,6 +157,13 @@ pub struct Game {
     pub ticks: i32,
     /// NEW and OLD
     pub did: [Did; 2],
+}
+
+/// Parts of a turn that the game refused and that the bot could have known of. The other fighter can step into our way, and then our attack is judged from the
+/// tile we did not leave: an aim that was right from the next one can be wrong from there.
+fn refused(seen: &[&Event], turn: &RawTurn, stood: P, stands: P) -> u32 {
+    let stopped = matches!(turn.mv, DirIn::Dir(_)) && stands == stood;
+    seen.iter().filter(|x| matches!(x, Event::Rejected { part, .. } if !(stopped && *part == "attack"))).count() as u32
 }
 
 /// Plays one game between two running bots; `bots[0]` is NEW and sits on `seat`.
@@ -212,10 +221,11 @@ fn play(map: usize, seed: i64, seat: usize, bots: &mut [Bot; 2], id: &str) -> Re
             }
         }
         let mut events = Vec::new();
+        let stood = [s.fighters[0].pos, s.fighters[1].pos];
         e.step_events(&mut s, &turns, &mut events);
         for f in 0..2 {
             let seen = visible_events(&e, &s, f, &events);
-            did[who[f]].refused += seen.iter().filter(|x| matches!(x, victris_engine::events::Event::Rejected { .. })).count() as u32;
+            did[who[f]].refused += refused(&seen, &turns[f], stood[f], s.fighters[f].pos);
             told[f].extend(seen.iter().map(|x| x.to_json(&e)));
         }
     }
@@ -371,4 +381,28 @@ fn turn(e: &Engine, t: &RawTurn) -> Value {
         }
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both step onto the same tile, so nobody moves, and an attack on the tile we meant to leave is one on our own.
+    #[test]
+    fn an_attack_whose_step_was_stopped_is_no_fault() {
+        let e = Engine::shipped("arena-21");
+        let mut s = e.new_match(1);
+        let free = |p: P| !e.map.is_wall(p);
+        let at = (3..18).flat_map(|y| (3..18).map(move |x| [x, y])).find(|p| (0..3).all(|k| free([p[0] + k, p[1]]))).unwrap();
+        (s.fighters[0].pos, s.fighters[1].pos) = (at, [at[0] + 2, at[1]]);
+        let count = |ours: RawTurn, theirs: RawTurn| {
+            let (mut next, mut events) = (s, Vec::new());
+            e.step_events(&mut next, &[ours, theirs], &mut events);
+            refused(&visible_events(&e, &next, 0, &events), &ours, at, next.fighters[0].pos)
+        };
+        let (east, west) = (RawTurn::step(2), RawTurn::step(6));
+        assert_eq!(count(east.with_attack(0, at), RawTurn::IDLE), 0, "the step leads away, and the shot goes back");
+        assert_eq!(count(east.with_attack(0, at), west), 0, "the step was stopped");
+        assert_eq!(count(RawTurn::IDLE.with_attack(0, at), west), 1, "a shot at our own tile");
+    }
 }

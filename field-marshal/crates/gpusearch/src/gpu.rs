@@ -1,6 +1,6 @@
 //! The kernels on the GPU of a Mac: compiled from source at run time, and the buffers they work on.
 
-use crate::corenet::{half, last_layer, whole};
+use crate::corenet::{layers, whole};
 use crate::flow::{buckets, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, HOLLOW, SLOTS};
 use crate::tree::{GAct, GCfg, GNode};
 use crate::*;
@@ -228,16 +228,6 @@ impl Map {
         g.hold(26, &bias)?;
         Ok(Map { h: [net.h1 as u32, net.h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, nine, t, g })
     }
-}
-
-/// A network's weights as the kernels read them: all of them in one buffer, the biases in another; the score and the kinds of turn
-/// side by side.
-pub(crate) fn layers(net: &PvNet, t: &Tables) -> (Vec<u16>, Vec<f32>) {
-    let (l, h1, h2) = (net.layout(), net.h1, net.h2);
-    let (last, out) = last_layer(net);
-    let bias = [&net.w[l.b1..l.b1 + h1], &net.w[l.b2..l.b2 + h2], &out].concat();
-    let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
-    (halves, bias)
 }
 
 /// Whether this machine has a GPU: a test that cannot open a search is no pass then.

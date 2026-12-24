@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 cargo test --release --locked -p victris-gpusearch --lib --test metal --test memory --test pause --test shots --test undone -- --nocapture 2>&1 | tee "$log"
+cargo test --release --locked -p victris-forest -- --nocapture
 if grep -q "nothing to check on this machine" "$log"; then
     echo "NOT CHECKED: the search did not get a chip on this machine" >&2
     exit 1

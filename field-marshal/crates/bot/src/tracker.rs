@@ -329,7 +329,7 @@ impl Tracker {
         self.heard_shot = pb.track_heard_shot;
         self.unseen_deeds = pb.track_unseen;
         self.healing = pb.track_healing;
-        self.dark = crate::dark::begin(pb, &self.engine);
+        self.dark = crate::dark::begin(&self.engine);
         self
     }
 

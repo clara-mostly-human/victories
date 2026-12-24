@@ -30,10 +30,8 @@ const PAST: usize = 48;
 /// Ticks of flight looked at: what a shot meets later than that is not counted.
 pub const FLIGHT: usize = 4;
 
-/// How often songbird shoots at someone out of sight: the share of the turns with the gun ready in which it does (`bin/unseen`).
-pub const FIRES: f32 = 0.6;
-/// Songbird does in that many, our own bots in 0.075. So it is learned in the game: what is taken for likely before anything is
-/// known, and how many shots that counts for.
+/// How often someone shoots at one out of sight, as a share of the turns with the gun ready: songbird in 0.6 of them (`bin/unseen`), our own bots in 0.075. So it is
+/// learned in the game: what is taken for likely before anything is known, and how many shots that counts for.
 const FIRES_FIRST: f32 = 0.3;
 const FIRST_COUNTS: f32 = 1.0;
 /// Which aim it takes: how much each meets as a share of the best one, to this power, which grows by the second number for every `e` times the best one meets

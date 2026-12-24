@@ -233,6 +233,14 @@ impl Tables {
     /// turn makes). A shot along a direction with no number of its own takes one of the extra ones, which stay the shots'
     /// of the last position packed.
     pub fn pack(&mut self, s: &State) -> Result<GPos, String> {
+        let (g, far) = self.packed(s)?;
+        for (i, (dx, dy)) in far.into_iter().enumerate() {
+            for k in 0..4 { self.direction(DIR_EXTRA + 4 * i + k, if k & 1 != 0 { -dx } else { dx }, if k & 2 != 0 { -dy } else { dy })?; }
+        }
+        Ok(g)
+    }
+    /// The same, and the directions of the extra numbers, in their order. (None in a game where all shots are of turns that the search makes.)
+    pub fn packed(&self, s: &State) -> Result<(GPos, Vec<(i32, i32)>), String> {
         let mut g = GPos { tick: s.tick as i16, zone: s.zone_radius as u8, result: match s.result { None => 0, Some(r) => r.winner.unwrap_or(3) }, ..GPos::default() };
         for i in 0..self.rules.n_pads as usize {
             g.avail |= (s.pads[i].available as u8) << i;
@@ -244,7 +252,7 @@ impl Tables {
                 cd_atk: [0, 1, 2].map(|k| f.cd_attack[k] as u8), pad: 0 };
         }
         if s.n_projectiles as usize > SHOTS || s.n_areas as usize > AREAS { return Err("too many shots or blasts".into()); }
-        let mut extra = 0;
+        let mut far = Vec::new();
         for (i, p) in s.projectiles().iter().enumerate() {
             let per = self.speed * SUB as i32;
             if p.speed != self.speed || p.traveled % per != 0 || p.damage != self.rules.ad[p.attack as usize] || p.traveled / per >= self.rules.kmax { return Err("a shot of another kind".into()); }
@@ -255,10 +263,8 @@ impl Tables {
                 (dx, dy) = (dx / a, dy / a);
             }
             let id = if dx.abs() <= REACH && dy.abs() <= REACH { (dy + REACH) as usize * DIRW + (dx + REACH) as usize } else {
-                let at = DIR_EXTRA + extra;
-                extra += 4;
-                for k in 0..4 { self.direction(at + k, if k & 1 != 0 { -dx } else { dx }, if k & 2 != 0 { -dy } else { dy })?; }
-                at
+                far.push((dx, dy));
+                DIR_EXTRA + 4 * (far.len() - 1)
             };
             g.s[i] = GShot { meta: p.owner | (p.bounces_left as u8) << 1 | p.attack << 3, k: (p.traveled / per) as u8, px: p.pos[0] as u8, py: p.pos[1] as u8, ox: p.origin[0] as u8, oy: p.origin[1] as u8, dir: id as u16 };
         }
@@ -267,7 +273,7 @@ impl Tables {
         g.n_area = s.n_areas;
         let ago = |seen: i16| (s.tick - seen as i32).clamp(0, AGES) as u8;
         (g.who, g.other, g.seen) = if self.told && s.since.who < 2 { (s.since.who, ago(s.since.other), std::array::from_fn(|i| if i < self.rules.n_pads as usize { ago(s.since.pads[i]) } else { 0 })) } else { (2, 0, [0; PADS]) };
-        Ok(g)
+        Ok((g, far))
     }
 
     /// Whether `g` says what the engine's `s` says: every number the game goes on from. Said in words when not.
