@@ -12,7 +12,7 @@ fn main() {
         let e = Engine::shipped(map);
         let (facts, pack) = (Facts::of_feet(&e), Pack::new(&e, "").0);
         let all = vulnerable(&crossing(&e, &facts, &pack), &e);
-        let json: Vec<_> = all.iter().map(|s| serde_json::json!({ "tile": s.tile, "sees": s.sees, "hidden": s.hidden, "slam": s.slam })).collect();
+        let json: Vec<_> = all.iter().map(|s| serde_json::json!({ "tile": s.tile, "sees": s.sees, "hidden": s.hidden, "slam": s.slam, "caught": s.caught, "cornered": s.cornered })).collect();
         std::fs::write(file, serde_json::json!({ "size": [e.map.w, e.map.h], "pads": e.map.pads.iter().map(|p| (p.pos, format!("{:?}", p.kind))).collect::<Vec<_>>(), "spots": json }).to_string()).unwrap();
         return;
     }

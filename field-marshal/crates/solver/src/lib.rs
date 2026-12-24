@@ -3,6 +3,7 @@
 //!
 //! A crate of its own so that a change here does not build the engine again (`--profile quick`).
 
+use std::collections::HashMap;
 use victris_engine::crossing::{Crossing, NONE};
 use victris_engine::movemap::{parallel, turn_of, wait_of, Wait, GOS};
 use victris_engine::observe::can_see;
@@ -87,9 +88,7 @@ pub fn exposed(c: &Crossing, e: &Engine) -> Vec<f32> {
 /// The same for the gun and for the push.
 fn one_turn(c: &Crossing, e: &Engine) -> [Vec<f32>; 2] {
     let (m, n, kinds) = (c.m, c.m.tiles.len(), weapons(e));
-    let mut open = e.new_match(0);
-    open.tick = 100;
-    open.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 500));
+    let open = open(e);
     let hit = |i: usize, j: usize, attack: usize| {
         let mut s = open;
         (s.fighters[0].pos, s.fighters[1].pos) = (m.tile(m.tiles[i]), m.tile(m.tiles[j]));
@@ -114,12 +113,42 @@ pub struct Spot {
     pub hidden: Vec<[i32; 2]>,
     /// in sight or not: it gets there and pushes the fighter into a wall, in one turn
     pub slam: Vec<[i32; 2]>,
+    /// out of sight, and the fighter goes the turn after it first sees the other: hit all the same, with no turn in between
+    /// (`hidden`), or seen and every move it then has can be hit, which is `cornered`
+    pub caught: Vec<[i32; 2]>,
+    pub cornered: Vec<[i32; 2]>,
+}
+
+/// A start with everything ready and nothing on the pads.
+fn open(e: &Engine) -> State {
+    let mut s = e.new_match(0);
+    s.tick = 100;
+    s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 500));
+    s
+}
+
+/// Has fighter 1 of `s` no move that is safe this turn, whatever fighter 0 does with its feet, the gun and the push?
+fn no_way_out(e: &Engine, s: &State) -> bool {
+    let kinds = weapons(e);
+    let after = |t: RawTurn, g: usize| {
+        let mut n = *s;
+        e.step(&mut n, &[t, turn_of(g)]);
+        n.fighters[1]
+    };
+    let theirs: Vec<usize> = (0..GOS).filter(|g| habits::may(e, s, 0, *g)).collect();
+    (0..GOS).filter(|g| habits::may(e, s, 1, *g)).all(|g| {
+        theirs.iter().any(|a| {
+            let walk = after(turn_of(*a), g);
+            let with = |k: usize, target| after(RawTurn { attack: AttackIn::Named { attack: kinds[k] as u8, target }, ..turn_of(*a) }, g).hp < walk.hp;
+            with(1, TargetIn::Missing) || with(0, TargetIn::Tile(walk.pos))
+        })
+    })
 }
 
 /// Every tile of the map (`MoveMap::tiles`).
 pub fn vulnerable(c: &Crossing, e: &Engine) -> Vec<Spot> {
     let (m, n, push) = (c.m, c.m.tiles.len(), weapons(e)[1]);
-    let [gun, pushed] = one_turn(c, e);
+    let ([gun, pushed], open) = (one_turn(c, e), open(e));
     let bare = e.rules.attacks[push].damage as f32;
     let ready = m.waits.iter().position(|w| (w.held, w.step, w.dash) == (0, 0, 0)).unwrap();
     parallel(n, |i| {
@@ -129,10 +158,26 @@ pub fn vulnerable(c: &Crossing, e: &Engine) -> Vec<Spot> {
         let others = || (0..n).filter(|b| *b != i);
         let tiles = |l: Vec<usize>| l.into_iter().map(|b| m.tile(m.tiles[b])).collect();
         let shot = |b: &usize| late[m.tiles[*b] as usize >> 6] >> (m.tiles[*b] & 63) & 1 != 0;
+        let hidden: Vec<usize> = others().filter(|b| !seen(b) && (shot(b) || gun[b * n + i] > 0.0 || pushed[b * n + i] > 0.0)).collect();
+        // it comes into sight with one move, and the fighter goes the turn after
+        let mut known = HashMap::new();
+        let mut meets = |b: usize| {
+            let mut s = open;
+            (s.fighters[0].pos, s.fighters[1].pos) = (m.tile(m.tiles[b]), at);
+            (1..GOS).any(|g| {
+                let mut s = s;
+                e.step(&mut s, &[turn_of(g), RawTurn::IDLE]);
+                let to = s.fighters[0].pos;
+                can_see(&e.rules, &e.map, at, to) && *known.entry((to, g > 8)).or_insert_with(|| no_way_out(e, &s))
+            })
+        };
+        let cornered: Vec<usize> = others().filter(|b| !seen(b) && !hidden.contains(b)).filter(|b| meets(*b)).collect();
         Spot {
             tile: at,
             sees: others().filter(seen).count(),
-            hidden: tiles(others().filter(|b| !seen(b) && (shot(b) || gun[b * n + i] > 0.0 || pushed[b * n + i] > 0.0)).collect()),
+            caught: tiles(hidden.iter().chain(&cornered).copied().collect()),
+            cornered: tiles(cornered),
+            hidden: tiles(hidden),
             slam: tiles(others().filter(|b| pushed[b * n + i] > bare).collect()),
         }
     })
@@ -218,6 +263,13 @@ mod tests {
         let spot = |t: [i32; 2]| all.iter().find(|s| s.tile == t).unwrap();
         // (songbird's push of tick 109: from a step north of [8, 9])
         assert!(spot([9, 7]).slam.contains(&[8, 9]));
+        // (with everything ready there is a safe move once the other is seen; without a step or a dash there is none)
+        assert!(all.iter().all(|s| s.cornered.is_empty()));
+        let mut s = open(&e);
+        (s.fighters[0].pos, s.fighters[1].pos) = ([8, 9], [9, 7]);
+        assert!(!no_way_out(&e, &s));
+        (s.fighters[1].cd_move, s.fighters[1].cd_dash) = (s.tick + 5, s.tick + 5);
+        assert!(no_way_out(&e, &s));
         for s in &all {
             assert!(s.hidden.iter().all(|b| !can_see(&e.rules, &e.map, s.tile, *b)));
             assert!(s.slam.iter().all(|b| (0..2).all(|k| (b[k] - s.tile[k]).abs() <= e.rules.dash_distance + 1)));
