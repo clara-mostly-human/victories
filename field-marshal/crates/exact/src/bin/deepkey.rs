@@ -1,7 +1,7 @@
-//! deepkey MAP NET KEY OUT [--lines 2400] [--deep 300] [--pick 800] [--step 3] [--at-once 2]: what every way of the turns of KEY (json lines of `whatif`) is worth by a deep search of NET.
+//! deepkey MAP NET KEY OUT [--lines 2400] [--deep 300] [--pick 800] [--step 3] [--at-once 2] [--real 1]: what every way of the turns of KEY (json lines of `whatif`) is worth by a deep search of NET.
 //!
 //! KEY's line once more with `deep` for every way: the worth for the side asked (-50 lost to 50 won) against the other's likely turns, each position after them by a search of `--deep`
-//! lines. `now`: the position's worth; the way of kind `today`: what the bot with NET plays at `--pick` lines.
+//! lines; `--real 1`: against the turn the other really made in that game, which no search was told of. `now`: the position's worth; the way of kind `today`: what the bot with NET plays at `--pick` lines.
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -24,6 +24,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let number = |n: &str, or: usize| args.windows(2).find(|a| a[0] == n).map_or(or, |a| a[1].parse().unwrap());
     let (lines, deep, pick) = (number("--lines", 2400) as u32, number("--deep", 300) as u32, number("--pick", 800) as u32);
+    let real = number("--real", 0) > 0;
     let e = Engine::shipped(&args[0]);
     let net = PvNet::load(std::path::Path::new(&args[1])).expect("cannot read the network");
     let key = std::fs::read_to_string(&args[2]).unwrap();
@@ -47,7 +48,10 @@ fn main() {
         let sign = if x == 0 { 50.0 } else { -50.0 };
         let search = of(&s, lines);
         let root = search.root();
-        let mut likely: Vec<(RawTurn, f32)> = root[1 - x].iter().map(|a| (a.0, a.1 as f32 / lines as f32)).collect();
+        let mut likely: Vec<(RawTurn, f32)> = match played.next().filter(|_| real) {
+            Some(t) => vec![(t[1 - x], 1.0)],
+            None => root[1 - x].iter().map(|a| (a.0, a.1 as f32 / lines as f32)).collect(),
+        };
         likely.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut sum = 0.0;
         let upto = likely.iter().take(MOST).position(|a| { sum += a.1; sum >= SHARE }).map_or(MOST.min(likely.len()), |n| n + 1);

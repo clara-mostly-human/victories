@@ -2,6 +2,8 @@
 //! patterns TABLES own LIST OUT [--at-once 4] [--part 2] : the same from lessons of the blind self-play (`ownlog`), each side by the position as it believed it;
 //! one tick in `--part` of each side. At the end: what its own search made of the next 20 ticks on average (-1 lost to 1 won; past the end the result) and of this one, the hp of both
 //! after 24 ticks and whether it won.
+//! patterns TABLES shares LIST OUT [--at-once 4] [--part 2] : how the searches of the blind self-play shared their turns out in sight: game, tick, side, `look`, then the 17 moves (folded
+//! over as in `moves`), of each the shares without a weapon and with each attack.
 //! patterns TABLES turns LIST OUT [--at-once 4] [--part 20] : what the winner of a game chose: for one turn in sight in `--part` every turn it had, by the position after it (the other
 //! makes its likeliest move). In front: turn, 1 for the one it played, the hp of this tick, 0.
 //! patterns TABLES ways KEY OUT [--at-once 4] : the same for the positions each way of the played-out turns of KEY (json lines of `whatif`) leads to, by the other's likely moves.
@@ -26,8 +28,8 @@ use victris_engine::movemap::facts::Facts;
 use victris_engine::movemap::{turn_of, GOS};
 use victris_engine::step::zone_radius_at;
 use victris_engine::observe::can_see;
-use victris_engine::ownlog::{Game, BEFORE};
-use victris_engine::pvnet::PvNet;
+use victris_engine::ownlog::{Game, BEFORE, SEEN};
+use victris_engine::pvnet::{PvNet, CLASSES};
 use victris_engine::pvsearch::{PvConfig, Search};
 use victris_engine::patterns::{after, look, turns, WIDE};
 use victris_engine::state::{FState, State, NO_BUFF};
@@ -201,6 +203,24 @@ fn main() {
         }
         Some(())
     };
+    let shares = |k: usize, path: &str| {
+        for (n, g) in Game::read_all(&std::fs::read(path).ok()?).iter().enumerate() {
+            let mut all = Vec::new();
+            for r in g.recs.iter().filter(|r| r.kind == SEEN && (r.tick as usize + r.me as usize) % part == 0 && r.s.fighters.iter().all(|f| f.alive)) {
+                let (x, s) = (r.me as usize, &r.s);
+                let sum: f32 = r.pol.iter().map(|p| *p as f32).sum();
+                if sum == 0.0 || r.offer.iter().filter(|o| **o).count() < 2 || !can_see(&l.e.rules, &l.e.map, s.fighters[0].pos, s.fighters[1].pos) { continue }
+                all.extend([(k * 1000 + n) as f32, r.tick as f32, x as f32]);
+                all.extend(look(&l.o, l.e, s, x, &near));
+                let mut row = [0.0f32; CLASSES];
+                let weapons = CLASSES / GOS;
+                (0..CLASSES).for_each(|c| row[folded(l.e, s.fighters[x].pos, c / weapons) * weapons + c % weapons] = r.pol[c] as f32 / sum);
+                all.extend(row);
+            }
+            write(&all);
+        }
+        Some(())
+    };
     let chosen = |k: usize, path: &str| {
         let r = parse_replay(&std::fs::read_to_string(path).ok()?).ok()?;
         let x = r.result.as_ref()?.winner? as usize - 1;
@@ -344,6 +364,7 @@ fn main() {
         let done = match &args[1][..] {
             "games" => game(k, line),
             "own" => own(k, line),
+            "shares" => shares(k, line),
             "soon" => soon(k, line),
             "moves" => moves(k, line),
             "turns" => chosen(k, line),
