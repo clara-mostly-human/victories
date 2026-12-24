@@ -14,6 +14,12 @@ use victris_engine::{Engine, RawTurn, State};
 const KEEP: u32 = 125_000;
 /// How long after its time a search still waits for the answers it asked for. After that it ends without them, and the next one waits for them.
 const GRACE: Duration = Duration::from_millis(5);
+/// How long the next one waits for them before it looks whether the game went on to a position that is in the tree. (Threads that make batches may be held up by
+/// another program.)
+const SHORTLY: Duration = Duration::from_millis(45);
+/// Seconds without an answer until a chip counts as lost to a search that has no time to end by. Such a search is for games that are to come out the same on
+/// every machine, on busy ones too.
+const NO_HURRY: f64 = 5.0;
 /// Turns a root's list has room for.
 const ROOT_ROOM: usize = 255;
 
@@ -94,10 +100,16 @@ pub struct Lines<C: Chip> {
     /// the batches that are out, the oldest first: their places and how many positions
     out: VecDeque<(usize, usize)>,
     next: usize,
+    /// a chip may give a batch's values before its lists of turns (`Chip::early`): how many of those that are out have given the first and not the second yet,
+    /// and which of the two came by the last `wait` (values, lists)
+    valued: usize,
+    came: (bool, bool),
     /// a search ended with answers still out
     open: bool,
     /// an answer never came: the tree can only be read, until `recover` and `plant`
     lost: bool,
+    /// (`due`)
+    by: Option<Instant>,
     /// lines at the root when shots ahead of a moving target were last looked for, and what that found
     led: u32,
     onward: Onward,
@@ -122,14 +134,26 @@ impl<C: Chip> Lines<C> {
         assert!(positions.len() >= rules.positions as usize && turns.len() >= rules.turns as usize, "the chip has less room than the tree");
         let tree = unsafe { gs_lines(rules, positions.as_mut_ptr(), turns.as_mut_ptr()) };
         assert!(!tree.is_null(), "no memory for {} positions", rules.positions);
-        Lines { chip, tree, rules: *rules, out: VecDeque::new(), next: 0, open: false, lost: false, led: 0, onward: Onward::default(), asked: 0, stayed: 0, moved: 0, took: Duration::ZERO }
+        Lines { chip, tree, rules: *rules, out: VecDeque::new(), next: 0, valued: 0, came: (true, true), open: false, lost: false, by: None, led: 0, onward: Onward::default(), asked: 0, stayed: 0, moved: 0, took: Duration::ZERO }
     }
 
+    /// The next `plant` or `advance_to` needs its answers by then, and gives the chip up if they don't come. None: there is no hurry.
+    pub fn due(&mut self, by: Option<Instant>) { self.by = by; }
     /// A new tree from `s`, a position of map `map` as the chip counts them. Attacks at a fighter out of sight are aimed as `cfg` says.
     pub fn plant(&mut self, map: usize, s: &State, cfg: &PvConfig) -> Result<(), Not> {
+        // (a chip is given up sooner else. But without a tree there is nothing to answer with, so the first answer is worth the wait)
+        self.chip.hasty(self.by.map(|b| b.saturating_duration_since(Instant::now()).as_secs_f64()));
+        let r = self.planted(map, s, cfg);
+        self.chip.hasty(None);
+        r
+    }
+    fn planted(&mut self, map: usize, s: &State, cfg: &PvConfig) -> Result<(), Not> {
         if self.lost { return Err(Not::Lost); }
         // (a search that ended in a panic may have left some out)
-        while !self.out.is_empty() { self.wait(None)?; self.out.pop_front(); }
+        while !self.out.is_empty() {
+            if !self.wait(left(self.by))? { return Err(Not::Late); }
+            self.taken();
+        }
         self.open = false;
         self.chip.turn_to(map);
         let first = self.chip.tables().pack(s).map_err(Not::Covered)?;
@@ -139,7 +163,7 @@ impl<C: Chip> Lines<C> {
         unsafe { gs_lines_plant(self.tree) };
         (self.led, self.asked, self.stayed) = (0, 0, 0);
         self.hand_over();
-        self.drain(None)?;
+        if !self.drain(self.by)? { return Err(Not::Late); }
         self.ready_root(cfg);
         Ok(())
     }
@@ -173,12 +197,12 @@ impl<C: Chip> Lines<C> {
             }
             // (a small batch goes when no other is out, or when it is large enough, or when no line can go down any more)
             let wanted = unsafe { gs_lines_wanted(self.tree) } as usize;
-            if wanted > 0 && (self.out.is_empty() || wanted >= self.chip.good()) && self.out.len() < ahead {
+            if wanted > 0 && (self.out.is_empty() || wanted >= self.chip.good()) && self.may(ahead) {
                 self.hand_over();
                 continue;
             }
             if unsafe { gs_lines_walk(self.tree, 8) } == 0 {
-                if self.out.len() < ahead && self.hand_over() { continue; }
+                if self.may(ahead) && self.hand_over() { continue; }
                 if self.out.is_empty() { break; }
                 waited = self.wait(left(until))?;
             }
@@ -227,8 +251,17 @@ impl<C: Chip> Lines<C> {
         self.move_to(i, j, cfg)
     }
     /// The same when only the position the game came to is known: of the pairs of turns that lead to `now`, the one most lines went through.
+    /// With batches still out it waits for them a moment, and as long as it may (`due`) where the game went on to a position that is there.
     pub fn advance_to(&mut self, e: &Engine, old_root: &State, now: &State, cfg: &PvConfig) -> bool {
-        if self.closed(None).is_err() { return false; }
+        let Ok(closed) = self.closed(self.by.map(|b| b.min(Instant::now() + SHORTLY))) else { return false };
+        let Some((i, j)) = self.leads_to(e, old_root, now) else { return false };
+        if !closed && self.closed(self.by) != Ok(true) {
+            self.lost = true;
+            return false;
+        }
+        self.move_to(i, j, cfg)
+    }
+    fn leads_to(&self, e: &Engine, old_root: &State, now: &State) -> Option<(usize, usize)> {
         let l = self.root_lists();
         let tried = |x: usize| (0..l[x].len()).filter(|i| l[x][*i].n > 0).collect::<Vec<_>>();
         let (ours, theirs) = (tried(0), tried(1));
@@ -239,7 +272,7 @@ impl<C: Chip> Lines<C> {
             e.step(&mut s, &[l[0][*i].turn(), l[1][*j].turn()]);
             s == *now
         });
-        next.is_some_and(|(_, i, j)| self.move_to(i, j, cfg))
+        next.map(|(_, i, j)| (i, j))
     }
     fn move_to(&mut self, i: usize, j: usize, cfg: &PvConfig) -> bool {
         let there = unsafe { gs_lines_advance(self.tree, i as u32, j as u32) };
@@ -306,16 +339,41 @@ impl<C: Chip> Lines<C> {
         self.next = (slot + 1) % SLOTS;
         true
     }
-    /// Whether the oldest batch is back, after a wait of `most` at most (None: as long as a batch ever takes).
+    /// Whether another batch may go when up to `ahead` may be out for their values.
+    fn may(&self, ahead: usize) -> bool { self.out.len() - self.valued < ahead && self.out.len() < SLOTS }
+    /// Whether the oldest batch is back, or the values of the oldest that has not even those yet, after a wait of `most` at most (None: as long as a batch
+    /// ever takes).
     fn wait(&mut self, most: Option<Duration>) -> Result<bool, Lost> {
-        let r = self.chip.done(self.out[0].0, most.map_or(PATIENT, |m| m.as_secs_f64()));
+        let wait = most.map_or(PATIENT, |m| m.as_secs_f64());
+        if most.is_none() { self.chip.hasty(Some(NO_HURRY)); }
+        let (early, all) = (self.chip.early(), self.valued == self.out.len());
+        self.came = (!early, true);
+        let mut r = Ok(false);
+        if !early || self.valued > 0 {
+            if early && all && wait > 0.0 { self.chip.flush(); }
+            r = self.chip.done(self.out[0].0, if !early || all { wait } else { 0.0 });
+        }
+        if early && r == Ok(false) && !all {
+            self.came = (true, false);
+            r = self.chip.valued(self.out[self.valued].0, wait);
+        }
+        if most.is_none() { self.chip.hasty(None); }
         self.lost |= r.is_err();
         r
     }
+    /// The batch that the last `wait` was about: its place and how many positions.
+    fn taken(&mut self) -> Option<(usize, usize)> {
+        if self.came == (true, false) {
+            self.valued += 1;
+            return self.out.get(self.valued - 1).copied();
+        }
+        self.valued = self.valued.saturating_sub(1);
+        self.out.pop_front()
+    }
     fn settle(&mut self) {
-        let Some((slot, n)) = self.out.pop_front() else { return };
+        let Some((slot, n)) = self.taken() else { return };
         let (asks, got) = self.chip.answers(slot);
-        unsafe { gs_lines_settle(self.tree, asks.as_ptr(), got.as_ptr(), n as u32, true, true) };
+        unsafe { gs_lines_settle(self.tree, asks.as_ptr(), got.as_ptr(), n as u32, self.came.0, self.came.1) };
     }
     /// Every line gets its result, and nothing is out any more. false: not before `GRACE` after `until`. The lines still out count with their turns' averages
     /// then, and whoever goes on with the tree has to do this first.
@@ -342,6 +400,7 @@ impl<C: Chip> Lines<C> {
     pub fn recover(&mut self) -> bool {
         if self.lost && self.chip.back() {
             self.out.clear();
+            self.valued = 0;
             self.lost = false;
         }
         !self.lost

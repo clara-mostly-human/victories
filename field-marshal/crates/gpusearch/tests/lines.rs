@@ -13,7 +13,7 @@ use victris_gpusearch::{GAims, GPos, Tables};
 const MAPS: [&str; 3] = ["arena-21", "columns-21", "pillars-21"];
 
 /// The new loop keeps the network's shares as half floats. So that both have the same ones, this chip gives no others.
-struct Halves<'a>(Slow<'a>);
+struct Halves<'a>(Slow<'a>, [usize; SLOTS]);
 /// `x` with the 11 digits that a half float has.
 fn half(x: f32) -> f32 {
     let far = x * 8193.0;
@@ -30,15 +30,30 @@ impl Chip for Halves<'_> {
     fn asks(&mut self, slot: usize) -> &mut [GAsk] { self.0.asks(slot) }
     fn start(&mut self, slot: usize, n: usize) {
         self.0.start(slot, n);
+        self.1[slot] = n;
+    }
+    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
+        let r = self.0.done(slot, wait)?;
+        // (once a batch)
+        let n = if r { std::mem::take(&mut self.1[slot]) } else { 0 };
         let lists: Vec<_> = self.0.answers(slot).1[..n].iter().flat_map(|g| [0, 1].map(|x| (g.acts[x] as usize, g.len[x] as usize))).collect();
         let turns = self.0.tree().2;
         for (from, len) in lists {
             turns[from..from + len].iter_mut().for_each(|a| a.prior = half(a.prior));
         }
+        Ok(r)
     }
-    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> { self.0.done(slot, wait) }
+    fn early(&self) -> bool { self.0.early() }
+    fn valued(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> { self.0.valued(slot, wait) }
+    fn flush(&mut self) { self.0.flush() }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) { self.0.answers(slot) }
     fn back(&mut self) -> bool { self.0.back() }
+}
+
+fn halves<'a>(net: &'a PvNet, e: &Engine, how: &FlowHow, size: usize, early: bool) -> Halves<'a> {
+    let mut slow = Slow::new(vec![(net, Tables::new(e, true).unwrap())], how, size, 3);
+    slow.early = early;
+    Halves(slow, [0; SLOTS])
 }
 
 fn net(map: &str) -> PvNet {
@@ -65,11 +80,12 @@ fn round_root(old: &mut Flow<Halves>) {
     }
 }
 
-/// Both loops search the position with `waiting` lines out at once, and every position of both trees has the same counts.
-fn same_lines(e: &Engine, net: &PvNet, s: &State, lines: u32, waiting: u32) {
+/// Both loops search the position with `waiting` lines out at once, and every position of both trees has the same counts. `early`: the chip gives a batch's values
+/// before its lists of turns, as the Neural Engine does.
+fn same_lines(e: &Engine, net: &PvNet, s: &State, lines: u32, waiting: u32, early: bool) {
     let cfg = PvConfig::default();
     let how = FlowHow { most: waiting, walkers: if waiting == 1 { 1 } else { 6 }, kids: 0, together: 8, heavy: 128, ..FlowHow::with_room(4 * lines) };
-    let chip = || Halves(Slow::new(vec![(net, Tables::new(e, true).unwrap())], &how, 256, 3));
+    let chip = || halves(net, e, &how, 256, early);
     let mut old = Flow::new(chip(), &how);
     let mut new = Lines::new(chip(), &Rules::new(&cfg, waiting, how.max_nodes, how.max_acts));
     old.plant(0, s, &cfg).unwrap();
@@ -85,24 +101,26 @@ fn same_lines(e: &Engine, net: &PvNet, s: &State, lines: u32, waiting: u32) {
     }
 }
 
-fn on_every_map(lines: u32, waiting: u32, seeds: std::ops::Range<i64>) {
+fn on_every_map(lines: u32, waiting: u32, seeds: std::ops::Range<i64>, early: bool) {
     for map in MAPS {
         let (e, net) = (Engine::shipped(map), net(map));
         for seed in seeds.clone() {
             // (a few ticks of a game that both fighters played well enough)
             let game = victris_gpusearch::game::game(&e, &net, PvConfig::default(), 8);
             let (s, _) = game[(seed as usize) % game.len()];
-            same_lines(&e, &net, &s, lines, waiting);
+            same_lines(&e, &net, &s, lines, waiting, early);
         }
     }
 }
 
 #[test]
-fn it_picks_the_same_lines_in_batches() { on_every_map(12_000, 512, 0..2) }
+fn it_picks_the_same_lines_in_batches() { on_every_map(12_000, 512, 0..2, false) }
 #[test]
-fn it_picks_the_same_lines_one_by_one() { on_every_map(3_000, 1, 3..5) }
+fn it_picks_the_same_lines_one_by_one() { on_every_map(3_000, 1, 3..5, false) }
 #[test]
-fn it_picks_the_same_lines_when_many_wait() { on_every_map(30_000, 2048, 6..7) }
+fn it_picks_the_same_lines_when_many_wait() { on_every_map(30_000, 2048, 6..7, false) }
+#[test]
+fn it_picks_the_same_lines_when_the_values_come_first() { on_every_map(12_000, 512, 2..3, true) }
 
 type Root = [Vec<(RawTurn, u32, f32)>; 2];
 /// The same position with the two fighters in each other's place.
@@ -120,7 +138,7 @@ fn neither_fighter_looks_better_for_being_the_first() {
     let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
     let cfg = PvConfig::default();
     let how = FlowHow { most: 2048, kids: 0, together: 8, heavy: 128, ..FlowHow::with_room(60_000) };
-    let chip = || Halves(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 3));
+    let chip = || halves(&net, &e, &how, 256, false);
     let game = victris_gpusearch::game::game(&e, &net, PvConfig::default(), 8);
     let mut off = [(0.0, 0.0); 2];
     let places: Vec<State> = game.iter().skip(3).step_by(game.len() / 5).map(|(s, _)| State { since: Since::NOBODY, ..*s }).collect();
@@ -165,7 +183,7 @@ fn game(map: &str, cfg: PvConfig, store: u32, exact: bool) -> (f64, f64, u32) {
     let (e, net) = (Engine::shipped(map), net(map));
     let how = FlowHow { most: 256, kids: 0, together: 8, heavy: 128, ..FlowHow::with_room(100_000) };
     let small = FlowHow::with_room(store);
-    let chip = |how: &FlowHow| Halves(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], how, 128, 3));
+    let chip = |how: &FlowHow| halves(&net, &e, how, 128, false);
     let mut old = Flow::new(chip(&how), &how);
     let mut new = Lines::new(chip(&small), &Rules::new(&cfg, how.most, small.max_nodes, small.max_acts));
     let mut s = victris_gpusearch::game::game(&e, &net, PvConfig::default(), 8)[7].0;
@@ -262,7 +280,7 @@ fn what_stays_is_as_it_was() {
     let (e, net, cfg) = (Engine::shipped(map), net(map), PvConfig::default());
     let how = FlowHow { most: 256, kids: 0, ..FlowHow::with_room(100_000) };
     let trees = [false, true].map(|moved| {
-        let mut l = Lines::new(Halves(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 128, 3)), &Rules::new(&cfg, how.most, how.max_nodes, how.max_acts));
+        let mut l = Lines::new(halves(&net, &e, &how, 128, false), &Rules::new(&cfg, how.most, how.max_nodes, how.max_acts));
         l.plant(0, &e.new_match(5), &cfg).unwrap();
         l.run(10_000, None, 2, None).unwrap();
         if moved { assert!(l.make_room(None)); }

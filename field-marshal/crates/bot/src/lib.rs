@@ -10,6 +10,7 @@ pub mod gpu;
 pub mod gpuflow;
 pub mod dark;
 pub mod link;
+pub mod mind;
 pub mod policy;
 pub mod session;
 pub mod layers;

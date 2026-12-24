@@ -7,7 +7,7 @@
 //! itself, and only waits meanwhile, so there are a few more threads than cores that are meant to work.
 
 use crate::corenet::{half, whole};
-use crate::flow::{buckets, part_len, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, PATIENT, SLOTS};
+use crate::flow::{buckets, part_len, parts, Chip, FlowHow, GAsk, GGot, Kid, Lost, PATIENT, SLOTS};
 use crate::tree::{GAct, GNode};
 use crate::{rank, GAims, GPos, RawTables, Tables, OUT};
 use std::cell::UnsafeCell;
@@ -487,8 +487,8 @@ impl Cores {
         let ends = wait < PATIENT && self.hasty.is_none();
         let least = || if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
         let patience = || if ends { f64::INFINITY } else { self.hasty.unwrap_or(0.0).max(least()) };
-        if self.is_silent() { return silence(wait, patience()); }
         let state = || {
+            if self.is_silent() { return 0; }
             let far = self.work.place[slot].state.load(Acquire);
             #[cfg(test)]
             tests::looked();
