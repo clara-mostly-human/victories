@@ -606,24 +606,6 @@ pub struct Playbook {
     /// With `tree_pv_flow`: so many batches wait on the GPU ahead of time, written down by a thread of its own, and the search
     /// only gives the word for each (`FlowHow::armed`, up to 24; 12 is what was measured). 0, the default: none.
     pub tree_pv_flow_armed: u32,
-    /// With `tree_pv_flow`: the GPU goes down the tree as well, so many lines at once at most (0, the default: it does not; up to
-    /// 32,768, of which many find no room on their way: 16,384 is what was measured). Its store wants room for 4,000,000 positions
-    /// (`tree_pv_flow_nodes`, about 700 bytes each); of the other settings only `tree_pv_flow_out` and `tree_pv_flow_known` count
-    /// then (`victris_gpusearch::wave`).
-    pub tree_pv_waves: u32,
-    /// With `tree_pv_waves`: who reads the network beside the GPU. 0: nobody, 1: the search's core while it would only wait, 2 (the
-    /// default): the Neural Engine too, if its models are in `tree_pv_gpu_dir` (`MAP.whole.v512.mlmodelc`). With `tree_pv_waves_core` the
-    /// Neural Engine reads the boards of the core's half then, and with 3 those of the waves as well.
-    pub tree_pv_waves_beside: u32,
-    /// With `tree_pv_waves`: the next wave goes down the tree while the last one is worked out (`WaveHow::both`). Off by default.
-    pub tree_pv_waves_both: bool,
-    /// With `tree_pv_waves`: the core searches too, one line at a time, in a half of the tree of its own that has `tree_pv_flow_nodes`
-    /// positions (`victris_gpusearch::joint`). Off by default.
-    pub tree_pv_waves_core: bool,
-    /// ... and the positions that the waves' tree has room for then.
-    pub tree_pv_waves_nodes: u32,
-    /// With `tree_pv_waves`: a wave has at most this part of the lines so far (`WaveHow::share`, 0.03 by default).
-    pub tree_pv_waves_share: f32,
     /// With `tree_pv_flow`: a small file, the same for all the machine's bots, in which each says when it is on the clock and how
     /// much hangs on its move (`stake`), so that others hold back on the GPU they share (`gpusearch::turns`). A bot that
     /// waits for its next tick while another is on the clock keeps to `tree_pv_flow_turns_wait`, batches out and lines waiting ([1, 512]);
@@ -653,7 +635,7 @@ pub struct Playbook {
     /// With `tree_pv_flow`: a batch waits until so many positions want to go, or no line can go down any more (`Flow::fewest`). A MacBook Air without a fan makes a
     /// quarter more lines a move with 512, where it had 4,000 batches a move of 95 to 200 positions. 0, the default: it goes as soon as there is one and a place is free.
     pub tree_pv_flow_few: u32,
-    /// With `tree_pv_flow` and no waves: so many whole trees side by side (`victris_gpusearch::many`), for a bot that has a Mac to itself: one tree keeps one fast core
+    /// With `tree_pv_flow`: so many whole trees side by side (`victris_gpusearch::many`), for a bot that has a Mac to itself: one tree keeps one fast core
     /// busy and most of the GPU idle. The lines of the root's turns are added up at the end; guesses at an opponent out of sight are dealt out to the trees. Every tree
     /// has a store of `tree_pv_flow_nodes`, `tree_pv_flow_out` batches out and `tree_pv_flow_waiting` lines waiting; `tree_pv_flow_lines` counts for all together. With
     /// `tree_pv_flow_engine` the last tree has the Neural Engine and the others the GPU. 1, the default: one tree. At most 4.
@@ -664,14 +646,14 @@ pub struct Playbook {
     /// With `tree_pv_flow_trees`: so many times in a move the trees tell each other what they found at the positions near the root, so that all choose their turns there by
     /// the lines of all (`victris_gpusearch::tops`). 0, the default: never, their lines are only added up at the end. 24: about every 20 ms.
     pub tree_pv_flow_trees_tell: u32,
-    /// With `tree_pv_flow` and no waves: the Neural Engine runs the network, and the GPU only works out the positions and their lists of turns. Its models
+    /// With `tree_pv_flow`: the Neural Engine runs the network, and the GPU only works out the positions and their lists of turns. Its models
     /// `MAP.whole.v512.mlmodelc` lie beside the networks in `tree_pv_gpu_dir` (tools/nine_models.py); where one is missing the GPU does it all, as without this.
     /// Batches take longer there: `tree_pv_flow_out` 3. false, the default: off.
     pub tree_pv_flow_engine: bool,
     /// With `tree_pv_flow`: the search leaves the Mac's fast cores to the bots that don't have this, and so do the Neural Engine's own threads. 1: it gets a fast core
     /// while none of them wants it, and does its lines on a slow one otherwise. 2: slow ones only. What answers the ladder stays as it was. 0, the default: off.
     pub tree_pv_flow_spare: u32,
-    /// With `tree_pv_flow_engine`, or with waves and the Neural Engine for the core's half (`tree_pv_waves_beside` 2): so many threads on the Mac's slow cores work
+    /// With `tree_pv_flow_engine`: so many threads on the Mac's slow cores work
     /// out the positions and their lists of turns, and the GPU has nothing to do with these batches (`victris_gpusearch::cores`). 5 keep three to four slow cores at
     /// work with some 300,000 lines a move. Batches are out up to 4 at a time: `tree_pv_flow_out` 4. 0, the default: the GPU does it.
     pub tree_pv_flow_cores: u32,
@@ -968,12 +950,6 @@ impl Default for Playbook {
             tree_pv_flow_together: 1,
             tree_pv_flow_heavy: 128,
             tree_pv_flow_armed: 0,
-            tree_pv_waves: 0,
-            tree_pv_waves_beside: 2,
-            tree_pv_waves_both: false,
-            tree_pv_waves_core: false,
-            tree_pv_waves_nodes: 2_000_000,
-            tree_pv_waves_share: 0.03,
             tree_pv_flow_turns: String::new(),
             tree_pv_flow_turns_wait: [1, 512],
             tree_pv_flow_turns_less: [2, 1024],
@@ -1036,7 +1012,7 @@ impl Playbook {
         let pair = |w: [u32; 2]| (w[0], w[1]);
         let turns = Some(&self.tree_pv_flow_turns).filter(|p| !p.is_empty()).and_then(|p| crate::gpuflow::turns(p));
         let sharing = turns.map(|turns| victris_gpusearch::turns::Sharing { turns, weight: None, waiting: pair(self.tree_pv_flow_turns_wait), less: pair(self.tree_pv_flow_turns_less), by: self.tree_pv_flow_turns_by });
-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, waves: self.tree_pv_waves, beside: self.tree_pv_waves_beside, both: self.tree_pv_waves_both, core: self.tree_pv_waves_core, wave_nodes: self.tree_pv_waves_nodes, share: self.tree_pv_waves_share, pull: self.pull(), engine: self.tree_pv_flow_engine, spare: self.tree_pv_flow_spare, cores: self.tree_pv_flow_cores, cores_spare: self.tree_pv_flow_cores_spare, most: self.tree_pv_flow_lines, weigh: self.tree_pv_flow_weigh, fewest: self.tree_pv_flow_few, trees: self.tree_pv_flow_trees, trees_apart: self.tree_pv_flow_trees_apart, trees_tell: self.tree_pv_flow_trees_tell, sharing }
+        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, together: self.tree_pv_flow_together, heavy: self.tree_pv_flow_heavy, armed: self.tree_pv_flow_armed, pull: self.pull(), engine: self.tree_pv_flow_engine, spare: self.tree_pv_flow_spare, cores: self.tree_pv_flow_cores, cores_spare: self.tree_pv_flow_cores_spare, most: self.tree_pv_flow_lines, weigh: self.tree_pv_flow_weigh, fewest: self.tree_pv_flow_few, trees: self.tree_pv_flow_trees, trees_apart: self.tree_pv_flow_trees_apart, trees_tell: self.tree_pv_flow_trees_tell, sharing }
     }
     /// How `tree_pv_mix` weighs the pairs of turns.
     pub fn mix_how(&self) -> victris_engine::mixturn::How {
@@ -1489,24 +1465,6 @@ impl Playbook {
         }
         if let Some(x) = v.get("tree_pv_flow_armed").and_then(Value::as_u64) {
             p.tree_pv_flow_armed = x.min(24) as u32;
-        }
-        if let Some(x) = v.get("tree_pv_waves").and_then(Value::as_u64) {
-            p.tree_pv_waves = x.min(victris_gpusearch::wave::WIDEST as u64) as u32;
-        }
-        if let Some(x) = v.get("tree_pv_waves_beside").and_then(Value::as_u64) {
-            p.tree_pv_waves_beside = x.min(3) as u32;
-        }
-        if let Some(x) = v.get("tree_pv_waves_both").and_then(Value::as_bool) {
-            p.tree_pv_waves_both = x;
-        }
-        if let Some(x) = v.get("tree_pv_waves_core").and_then(Value::as_bool) {
-            p.tree_pv_waves_core = x;
-        }
-        if let Some(x) = v.get("tree_pv_waves_nodes").and_then(Value::as_u64) {
-            p.tree_pv_waves_nodes = x.clamp(100_000, 4_000_000) as u32;
-        }
-        if let Some(x) = v.get("tree_pv_waves_share").and_then(Value::as_f64) {
-            p.tree_pv_waves_share = (x as f32).clamp(0.002, 0.25);
         }
         if let Some(x) = v.get("tree_pv_flow_turns").and_then(Value::as_str) {
             p.tree_pv_flow_turns = x.to_string();

@@ -11,7 +11,7 @@ use std::time::Instant;
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, State};
-use victris_gpusearch::flow::{buckets, Chip, Flow, FlowHow, GAsk, GGot, Kid, Lost, Slow, SLOTS};
+use victris_gpusearch::flow::{buckets, first_shares, Chip, Flow, FlowHow, GAsk, GGot, Kid, Lost, Slow, SLOTS};
 use victris_gpusearch::game::game;
 use victris_gpusearch::lines::{Lines, Rules};
 use victris_gpusearch::tree::{list, GAct, GNode, NONE};
@@ -128,11 +128,12 @@ impl Chip for MadeUp {
                 for (b, (code, prior)) in to.iter_mut().zip(&r.turns[x]) {
                     *b = GAct { code: *code, prior: half(*prior), n: 0, w: 0.0 };
                 }
-                to_memory(to);
                 (g.acts[x], g.len[x]) = (at, to.len() as u32);
                 self.ends[slot] += (to.len() as u32).next_multiple_of(8);
                 self.lists[a.id as usize][x] = (at, g.len[x]);
             }
+            g.first = first_shares(&g, &self.acts);
+            for x in 0..2 { to_memory(&self.acts[g.acts[x] as usize..][..g.len[x] as usize]); }
             self.value[a.id as usize] = g.v;
             self.got[i] = g;
         }

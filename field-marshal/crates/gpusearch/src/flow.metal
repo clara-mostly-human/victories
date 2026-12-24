@@ -147,6 +147,11 @@ kernel void f_learn(TABLES, constant GAims& aim [[buffer(9)]], constant GCfg& cf
     }
     // (every thread takes every 32nd turn: the ways of moving have from none to nine)
     if (from + TURNS_MAX <= (part + 1) * PART_LEN(cfg.max_acts))
-        for (uint i = m; i < total; i += 32) new_act(acts[from + place_of(pool, total, i)], codes[i], shares[i]);
+        for (uint i = m; i < total; i += 32) {
+            uint k = place_of(pool, total, i);
+            new_act(acts[from + k], codes[i], shares[i]);
+            if (k < FIRST_TURNS) g.first[x][k] = as_type<ushort>(half(shares[i]));
+        }
+    if (m >= total && m < FIRST_TURNS) g.first[x][m] = as_type<ushort>(half(NO_TURN));
     if (m == 0) aadd(&fr.lists, 1);
 }

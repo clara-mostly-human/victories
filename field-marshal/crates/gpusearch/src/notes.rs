@@ -1,22 +1,15 @@
 //! For measuring: what happened when in a search, written down while somebody wants to know (`begin`), and read afterwards (`write`). A line of the
 //! file: what it was, four numbers, when the core began and ended it, and for some two times more, all in microseconds since the first.
-//!   0  a search                      waves out at most, batches out at most
 //!   1  a batch goes to the GPU       its place; when the GPU began and ended it
 //!   2  the same with the Neural      its place, or -1: only lists of batches before; of how many batches the lists of turns are made with it; when the
 //!      Engine (`Chip::early`)        GPU began and ended it
-//!   3  a wave goes to the GPU        its place, its steps; when the GPU began and ended it
 //!   4  a run of the Neural Engine    the first place of its batch, which run of it, the batch's boards; when its thread took the batch, and when
 //!                                    it knew that the GPU was done with the first steps
 //!   5  answers are taken in          the batch's place, its positions, `A_VALUES` or `A_LISTS` or both, lines that still wait
-//!   6  the halves tell each other
 //!   7  the core made a batch         its positions, the core's lines so far, those of them that stopped, lines that wait
-//!   8  the core had nothing to do
 
-pub const SEARCH: i32 = 0;
 pub const TAKEN: i32 = 5;
-pub const TOLD: i32 = 6;
 pub const MADE: i32 = 7;
-pub const IDLE: i32 = 8;
 
 #[cfg(gpusearch)]
 mod there {

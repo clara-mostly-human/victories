@@ -35,12 +35,10 @@ constexpr uint HEAVY = 128;
 constexpr uint DEPTH = 80;         // turns; a line ends there
 constexpr uint WALKERS = 6;        // lines on their way down at once: while one waits for memory the others go on
 constexpr uint TIRED = 256;        // lines stopped in a row until none begins any more before the next answers
-constexpr uint FIRST_TURNS = 4;    // of each fighter in a small block
 constexpr uint FIRST_KIDS = 8;
 constexpr uint MOST_SIZE = 6;      // a block of size s has room for FIRST_TURNS << s turns a side, 256 at most
 constexpr uint SMALL_LINES = 65000;  // (a small block counts in 16 bits)
 constexpr float COARSE = 1024.0f;  // sums of results as large as this are rounded up or down by chance (`add`)
-constexpr float NO_TURN = -65504.0f; // the share where a list has ended: the least number half a float can say
 
 // A place in the tree: what a pair of turns leads to. 0: nothing yet.
 constexpr uint KID_AT = (1u << 27) - 1;
@@ -180,16 +178,6 @@ static inline ushort to_half(float x) {
 #error "half floats: NEON or F16C"
 #endif
 }
-// the shares of the first turns of a list
-static inline void first_shares(const GAct* list, uint len, ushort* share) {
-    float p[FIRST_TURNS];
-    for (uint k = 0; k < FIRST_TURNS; k++) p[k] = k < len ? std::max(list[k].prior, NO_TURN) : NO_TURN;
-#if defined(__ARM_NEON)
-    vst1_u16(share, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(p))));
-#else
-    _mm_storel_epi64((__m128i*)share, _mm_cvtps_ph(_mm_loadu_ps(p), 0));
-#endif
-}
 static inline float from_half(ushort x) {
 #if defined(__ARM_NEON)
     return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(x))), 0);
@@ -213,6 +201,9 @@ static inline void add(Tree& t, float& sum, float v) {
     t.dice = t.dice * 1664525 + 1013904223;
     sum = (float)((double)sum + v + ((double)t.dice * 0x1p-32 - 0.5) * (step * 0x1p-23f));
 }
+// What a line under way is worth to fighter 0 at the position itself, where its two turns average `a` and `b`, each for its own fighter. Fighter 0's average alone would
+// not do: either one's best turns look better than the position is, and the more lines are under way, the better it would look for him.
+static inline float both_say(float a, float b) { return 0.5f * (a - b); }
 // the line counts as (a, b) at step `s` of its way, which is in block `d`, from now on, and so do as many as go with it
 static inline void count_as(Tree& t, Block* d, Step& s, float a, float b, float many) {
     float *x, *y;
@@ -224,7 +215,7 @@ static inline void count_as(Tree& t, Block* d, Step& s, float a, float b, float 
         x = l.sum + s.turn[0];
         y = l.sum + l.room + s.turn[1];
     }
-    add(t, d->w, (a - s.a) * many);
+    add(t, d->w, both_say(a - s.a, b - s.b) * many);
     add(t, *x, (a - s.a) * many);
     add(t, *y, (b - s.b) * many);
     s.a = a;
@@ -551,7 +542,7 @@ template <bool LARGE> static inline End take(Tree& t, uint slot, Block* d, uint 
         d->lines[0][i] += (ushort)many;
         d->lines[1][j] += (ushort)many;
     }
-    add(t, d->w, qa * (float)many);
+    add(t, d->w, both_say(qa, qb) * (float)many);
     add(t, *w0, qa * (float)many);
     add(t, *w1, qb * (float)many);
     d->tried[0] = (unsigned char)std::max((uint)d->tried[0], i + 1);
@@ -894,10 +885,6 @@ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
                 ask_for_unit((const char*)(t.line.data() + d->tag - 1) + UNIT);
             }
         }
-        if (i + 6 < n && lists) {
-            ask_for(t.lists + got[i + 6].acts[0]);
-            ask_for(t.lists + got[i + 6].acts[1]);
-        }
         if (i + 4 < n && values) {
             const Block* d = block(t, t.home[asks[i + 4].id]);
             if (d->tag != 0) {
@@ -930,8 +917,8 @@ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
             t.tops[p] = std::max(t.tops[p], g.acts[x] + g.len[x]);
             t.list[d->id][x] = g.acts[x];
             d->len[x] = (unsigned char)std::min(g.len[x], 255u);
-            first_shares(t.lists + g.acts[x], d->len[x], d->share[x]);
         }
+        memcpy(d->share, g.first, sizeof d->share);
         memset((void*)d->lines, 0, sizeof d->lines + sizeof d->sum);
         if (d->up == 0) {
             make_root(t, at);

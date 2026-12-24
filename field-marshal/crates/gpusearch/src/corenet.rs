@@ -1,5 +1,5 @@
 //! A network on one processor core, many boards at once (`corenet.c`): what the search's own core does for boards that wait for the
-//! Neural Engine while it has nothing else to do (`ocean.rs`).
+//! Neural Engine while it has nothing else to do.
 
 use crate::OUT;
 use victris_engine::pvnet::{PvNet, CLASSES, IN};
