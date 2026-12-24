@@ -7,7 +7,7 @@ use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::cores::{Cores, Nets};
-use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, Lost, Slow, SLOTS};
+use victris_gpusearch::flow::{first_shares, Chip, Flow, FlowHow, GAsk, Lost, Slow, SLOTS};
 use victris_gpusearch::tree::{adds_up, GAct, NONE};
 use victris_gpusearch::Tables;
 
@@ -29,6 +29,8 @@ fn answered(c: &mut dyn Chip, slot: usize, asks: &[GAsk]) -> Vec<(f32, u32, [Vec
     while !c.done(slot, 0.01).unwrap() {}
     let got = c.answers(slot).1[..asks.len()].to_vec();
     let (_, pos, acts, _) = c.tree();
+    // (every answer has the shares that its lists begin with)
+    for g in got.iter().filter(|g| g.result == 0) { assert_eq!(g.first, first_shares(g, acts), "{g:?}"); }
     got.iter().zip(asks).map(|(g, a)| (g.v, g.result, [0, 1].map(|x| acts[g.acts[x] as usize..][..g.len[x] as usize].iter().map(|t: &GAct| (t.code, t.prior)).collect()), pos[a.id as usize])).collect()
 }
 

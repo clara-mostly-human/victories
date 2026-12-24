@@ -35,12 +35,10 @@ constexpr uint HEAVY = 128;
 constexpr uint DEPTH = 80;         // turns; a line ends there
 constexpr uint WALKERS = 6;        // lines on their way down at once: while one waits for memory the others go on
 constexpr uint TIRED = 256;        // lines stopped in a row until none begins any more before the next answers
-constexpr uint FIRST_TURNS = 4;    // of each fighter in a small block
 constexpr uint FIRST_KIDS = 8;
 constexpr uint MOST_SIZE = 6;      // a block of size s has room for FIRST_TURNS << s turns a side, 256 at most
 constexpr uint SMALL_LINES = 65000;  // (a small block counts in 16 bits)
 constexpr float COARSE = 1024.0f;  // sums of results as large as this are rounded up or down by chance (`add`)
-constexpr float NO_TURN = -65504.0f; // the share where a list has ended: the least number half a float can say
 
 // A place in the tree: what a pair of turns leads to. 0: nothing yet.
 constexpr uint KID_AT = (1u << 27) - 1;
@@ -178,16 +176,6 @@ static inline ushort to_half(float x) {
     return (ushort)_cvtss_sh(std::max(x, NO_TURN), 0);
 #else
 #error "half floats: NEON or F16C"
-#endif
-}
-// the shares of the first turns of a list
-static inline void first_shares(const GAct* list, uint len, ushort* share) {
-    float p[FIRST_TURNS];
-    for (uint k = 0; k < FIRST_TURNS; k++) p[k] = k < len ? std::max(list[k].prior, NO_TURN) : NO_TURN;
-#if defined(__ARM_NEON)
-    vst1_u16(share, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(p))));
-#else
-    _mm_storel_epi64((__m128i*)share, _mm_cvtps_ph(_mm_loadu_ps(p), 0));
 #endif
 }
 static inline float from_half(ushort x) {
@@ -894,10 +882,6 @@ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
                 ask_for_unit((const char*)(t.line.data() + d->tag - 1) + UNIT);
             }
         }
-        if (i + 6 < n && lists) {
-            ask_for(t.lists + got[i + 6].acts[0]);
-            ask_for(t.lists + got[i + 6].acts[1]);
-        }
         if (i + 4 < n && values) {
             const Block* d = block(t, t.home[asks[i + 4].id]);
             if (d->tag != 0) {
@@ -930,8 +914,8 @@ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
             t.tops[p] = std::max(t.tops[p], g.acts[x] + g.len[x]);
             t.list[d->id][x] = g.acts[x];
             d->len[x] = (unsigned char)std::min(g.len[x], 255u);
-            first_shares(t.lists + g.acts[x], d->len[x], d->share[x]);
         }
+        memcpy(d->share, g.first, sizeof d->share);
         memset((void*)d->lines, 0, sizeof d->lines + sizeof d->sum);
         if (d->up == 0) {
             make_root(t, at);

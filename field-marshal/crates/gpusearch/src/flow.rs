@@ -91,7 +91,7 @@ pub struct GAsk {
     pub code: [u32; 2],
 }
 
-/// Its answer: the value, how the game stands, where its lists of turns start and how long they are.
+/// Its answer: the value, how the game stands, where its lists of turns start, how long they are and the shares they begin with.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GGot {
@@ -101,6 +101,13 @@ pub struct GGot {
     pub len: [u32; 2],
     /// the same for positions that go on alike
     pub name: [u32; 2],
+    /// the shares of each list's first turns as half floats
+    pub first: [[u16; 4]; 2],
+}
+
+/// What `GGot::first` is to be, by the lists themselves.
+pub fn first_shares(g: &GGot, acts: &[GAct]) -> [[u16; 4]; 2] {
+    [0, 1].map(|x| std::array::from_fn(|k| crate::corenet::half(if k < g.len[x] as usize { acts[g.acts[x] as usize + k].prior } else { -65504.0 })))
 }
 
 /// Eight places in the table of children (`FlowKid`): a line of memory.

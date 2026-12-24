@@ -187,6 +187,7 @@ void gs_flow_learn(const Tables* w, const GPos* pos, const GAims* aim, const GAs
         for (uint i = 0; i < k; i++) new_act(acts[at + i], code[i], prior[i]);
         got[v / 2].acts[v & 1] = at;
         got[v / 2].len[v & 1] = k;
+        first_of(acts + at, k, got[v / 2].first[v & 1]);
         if (v & 1) got[v / 2].v = tanh((out[(size_t)(v - 1) * OUT] - out[(size_t)v * OUT]) * 0.5f);
     }
 }

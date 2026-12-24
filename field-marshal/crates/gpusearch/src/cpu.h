@@ -21,6 +21,14 @@ typedef unsigned long ulong;  // (macOS has uint and ushort but not this one)
 #define OUT 72
 #include "tree.h"
 #include "flow.h"
+typedef _Float16 half;
+// The shares of a list's first turns, for its answer.
+static inline void first_of(const GAct* list, uint len, ushort* first) {
+    for (uint k = 0; k < FIRST_TURNS; k++) {
+        const half p = (half)(k < len ? std::max(list[k].prior, NO_TURN) : NO_TURN);
+        memcpy(first + k, &p, sizeof p);
+    }
+}
 struct Tables {
     const GRules* R;
     const uchar* walls;
