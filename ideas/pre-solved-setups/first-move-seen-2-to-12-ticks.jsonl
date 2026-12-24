@@ -1,0 +1,12 @@
+{"d":1,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":0,"secs":0.042421118,"secs_all":0.042423669,"side":0,"sure_of":0,"turn":null}
+{"d":2,"g":"t107ready","half":1,"mb":0,"no_better":true,"places":3,"secs":0.137410122,"secs_all":0.179898102,"side":0,"sure_of":-12,"turn":{"move":"N","tick":107}}
+{"d":3,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":34,"secs":0.156868931,"secs_all":0.336824387,"side":0,"sure_of":-12,"turn":{"move":"N","tick":107}}
+{"d":4,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":365,"secs":0.335817514,"secs_all":0.672703057,"side":0,"sure_of":-12,"turn":{"move":"N","tick":107}}
+{"d":5,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":2941,"secs":0.392177525,"secs_all":1.064969352,"side":0,"sure_of":-12,"turn":{"move":"N","tick":107}}
+{"d":6,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":12411,"secs":0.4459888,"secs_all":1.5110141110000002,"side":0,"sure_of":-12,"turn":{"move":"N","tick":107}}
+{"d":7,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":442717,"secs":7.442655157,"secs_all":8.953748871,"side":0,"sure_of":-12,"turn":{"attack":{"name":"ranged","target":[4,8]},"move":"N","tick":107}}
+{"d":8,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":3009371,"secs":49.845366263,"secs_all":58.799235771,"side":0,"sure_of":-12,"turn":{"attack":{"name":"ranged","target":[7,15]},"move":"N","tick":107}}
+{"d":9,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":4162774,"secs":19.736030135,"secs_all":78.53540943,"side":0,"sure_of":-12,"turn":{"attack":{"name":"ranged","target":[7,15]},"move":"N","tick":107}}
+{"d":10,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":7567830,"secs":63.930507258,"secs_all":142.466003031,"side":0,"sure_of":-17,"turn":{"attack":{"name":"ranged","target":[7,15]},"move":"N","tick":107}}
+{"d":11,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":23130802,"secs":370.154306178,"secs_all":512.620400633,"side":0,"sure_of":-17,"turn":{"attack":{"name":"ranged","target":[7,15]},"move":"N","tick":107}}
+{"d":12,"g":"t107ready","half":1,"mb":0,"no_better":false,"places":107464206,"secs":2540.517387942,"secs_all":3053.137968283,"side":0,"sure_of":-17,"turn":{"attack":{"name":"ranged","target":[7,15]},"move":"N","tick":107}}
