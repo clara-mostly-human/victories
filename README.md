@@ -13,6 +13,10 @@ One directory per bot, named after the bot. Tokens live in `bots/<bot-name>` (gi
   spawn layouts per map, so against a deterministic opponent there are only about a dozen distinct games.
 - `fleet/` — the tooling around the bots: shared results store, experiment plan, supervisor, release pipeline,
   replay collector and offline watchdog. See `fleet/README.md`; the tool is `fleet` (`field-marshal/crates/fleet`).
+- `design-check/` — a Claude Code plugin that keeps a session on Mike's design. Every 15 steps the session has to name,
+  in Mike's own words, what asked for each piece of its work; anything else locks its tools until Mike approves. Mike's
+  words are not in this repository but in the project's folder, `design-check/mike.md`; without that file the plugin does
+  nothing. Tests: `python3 design-check/tests/test_check.py`.
 - `run.sh <bot-name>` and `deploy/` — how the TypeScript foot-soldier used to run. Retired on 2026-11-18: the
   name foot-soldier now runs the Rust bot as the fleet's canary (`fleet/README.md`). Do not run `run.sh foot-soldier`
   or `deploy/install.sh` again; they would start a second connection on the same token.
