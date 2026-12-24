@@ -1,0 +1,5 @@
+{
+  "name": "design-check",
+  "version": "1.0.0",
+  "description": "Every 15 steps, reminds Claude of Mike's design and asks whether it is still building that."
+}
