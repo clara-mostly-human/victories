@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.victris.field-marshal</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$HOME/Projects/victris/field-marshal/tools/live.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>$HOME/Projects/victris</string>
+  <!-- Interactive: without this launchd runs the bot at background priority, and every
+       reply reaches the ladder 130 to 180 ms late (measured 2026-11-18). -->
+  <key>ProcessType</key><string>Interactive</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>1</integer>
+  <key>ExitTimeOut</key><integer>600</integer>
+  <key>StandardOutPath</key><string>$HOME/Projects/victris/logs/field-marshal/run.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Projects/victris/logs/field-marshal/run.log</string>
+</dict>
+</plist>

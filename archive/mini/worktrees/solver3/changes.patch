@@ -1,0 +1,472 @@
+diff --git a/field-marshal/crates/bot/src/bin/hiddenset.rs b/field-marshal/crates/bot/src/bin/hiddenset.rs
+index 1efdd51e1..81015ba2d 100644
+--- a/field-marshal/crates/bot/src/bin/hiddenset.rs
++++ b/field-marshal/crates/bot/src/bin/hiddenset.rs
+@@ -7,7 +7,6 @@
+ //! `record`: the bot goes through each game as `hiddenworth --live 1` does; every turn out of sight becomes a line with the true position, the
+ //! positions the board might have been in, and what the searches of them came to and when they began. `--times N`: with N times the move's time,
+ //! for the lines of a faster Mac; `weigh` counts all times in N'ths, so that the solver has a move's time as ever.
+-//! (ALONE 14: `store_guide_alone` 4 with `store_guide_alone_on`)
+ //! `weigh`: for each such turn and each set of settings (`store_guide_tiles`, `store_guide_hp`, `store_guide_fine`, `store_guide`,
+ //! `store_guide_alone`) the solver goes round the likely positions in the
+ //! move's time as in a game, shown each search's turns at the time that search began. What it left is played; where that is
+@@ -53,6 +52,7 @@ fn main() {
+ }
+ 
+ fn record(pb: &Playbook, out: &str, games: &[String], against: &str, times: u64) {
++    let pb = &Playbook { tree_ms: pb.tree_ms * times, ..pb.clone() };
+     marshal::gpuflow::wait(&pb.tree_pv_gpu_dir, pb.flow_ways());
+     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(out).expect("cannot write");
+     for path in games {
+@@ -63,16 +63,13 @@ fn record(pb: &Playbook, out: &str, games: &[String], against: &str, times: u64)
+         let x = 1 - them;
+         let r = victris_engine::replay::parse_replay(&text).expect("a replay");
+         let e = &r.engine;
+-        // (with the map's own settings, as in a match)
+-        let pb = pb.on_map(&e.map.name);
+-        let pb = &Playbook { tree_ms: pb.tree_ms * times, ..pb };
+         let mut s = e.new_match(r.seed);
+         let seed = r.seed as i64 + (1 << 40);
+         let mut slow = e.clone();
+         slow.rules.limits.tick_ms *= times as i32;
+         slow.rules.limits.match_budget_ms *= times as i32;
+         let mut t = Tracker::for_engine(slow, x, seed);
+-        (t.unseen_deeds, t.shot_origin, t.healing) = (pb.track_unseen, pb.track_shot_origin, pb.track_healing);
++        (t.unseen_deeds, t.shot_origin) = (pb.track_unseen, pb.track_shot_origin);
+         let mut dark: Vec<bool> = Vec::new();
+         {
+             let mut s = s;
+@@ -142,7 +139,7 @@ fn weigh(pb: &Playbook, from: &str, out: &str, ways: &str, (part, parts): (usize
+         let mut said: Vec<(RawTurn, Value)> = Vec::new();
+         for way in &ways {
+             let [tiles, hp, step, cores, alone] = way[..] else { panic!("TILES:HP:STEP:CORES:ALONE") };
+-            let pb = Playbook { store_guide_tiles: tiles as u32, store_guide_hp: hp, store_guide_fine: step, store_guide: cores as u32, store_guide_alone: alone as u32 % 10, store_guide_alone_on: alone >= 10.0, ..pb.clone() };
++            let pb = Playbook { store_guide_tiles: tiles as u32, store_guide_hp: hp, store_guide_fine: step, store_guide: cores as u32, store_guide_alone: alone as u32, ..pb.clone() };
+             let n = places.len().min(tiles as usize);
+             let started = Instant::now();
+             let beside = marshal::guide::start_round(e, &places[..n], me, solver_as(&pb, started, started + deadline));
+diff --git a/field-marshal/crates/bot/src/bin/hiddenturns.rs b/field-marshal/crates/bot/src/bin/hiddenturns.rs
+index 72f8ab5b1..dec5c287f 100644
+--- a/field-marshal/crates/bot/src/bin/hiddenturns.rs
++++ b/field-marshal/crates/bot/src/bin/hiddenturns.rs
+@@ -76,7 +76,7 @@ fn main() {
+             for _ in 0..times {
+                 let from = Instant::now();
+                 let end = from + Duration::from_secs_f64(ms / 1e3);
+-                let how = How { saver: None, threads: 1, ticks, further: 0, margin, fine: 0.0, alone: 0, alone_on: false, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end };
++                let how = How { saver: None, threads: 1, ticks, further: 0, margin, fine: 0.0, alone: 0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end };
+                 let round = start_round(e, &at, me, how);
+                 round.iter().zip(&lists).for_each(|(b, l)| b.guide.show(l.clone()));
+                 let mut last = None;
+diff --git a/field-marshal/crates/bot/src/bin/hiddenworth.rs b/field-marshal/crates/bot/src/bin/hiddenworth.rs
+index d3d5ee4aa..a0bbb44a3 100644
+--- a/field-marshal/crates/bot/src/bin/hiddenworth.rs
++++ b/field-marshal/crates/bot/src/bin/hiddenworth.rs
+@@ -146,7 +146,7 @@ fn main() {
+                         for (i, b) in books[..books.len() - 1].iter().enumerate() {
+                             let o = decide(&t, &view, b);
+                             let was = if o.turn == d.turn { now } else { after(&o.turn) };
+-                            writeln!(out, "{}", json!({ "book": i, "lines": o.sims, "map": e.map.name, "game": name, "x": x, "sight": near, "ticks": said.as_ref().map_or(0, |s| s.last.map_or(0, |l| l.0)), "was": turn_json(s.tick, &o.turn, e), "now": turn_json(s.tick, &d.turn, e), "meant": turn_json(s.tick, &meant, e), "answer": said.as_ref().map(|s| s.answer), "unasked": said.as_ref().map(|s| s.unasked), "value": [was, now], "state": marshal::situation::to_json(e, &s) })).unwrap();
++                            writeln!(out, "{}", json!({ "book": i, "lines": o.sims, "map": e.map.name, "game": name, "x": x, "sight": near, "ticks": said.map_or(0, |s| s.last.map_or(0, |l| l.0)), "was": turn_json(s.tick, &o.turn, e), "now": turn_json(s.tick, &d.turn, e), "meant": turn_json(s.tick, &meant, e), "answer": said.map(|s| s.answer), "unasked": said.map(|s| s.unasked), "value": [was, now], "state": marshal::situation::to_json(e, &s) })).unwrap();
+                         }
+                     }
+                 }
+@@ -185,7 +185,7 @@ fn main() {
+                         .enumerate()
+                         .map(|(i, b)| {
+                             if let Some((d, s, _)) = ready.get(i) {
+-                                told.push(s.as_ref().map_or(Value::Null, |s| json!([s.last.map_or(0, |l| l.0), s.changed, s.answer, s.unasked])));
++                                told.push(s.map_or(Value::Null, |s| json!([s.last.map_or(0, |l| l.0), s.changed, s.answer, s.unasked])));
+                                 return marshal::policy::Decision { turn: d.turn, sims: d.sims, score: d.score, note: d.note };
+                             }
+                             marshal::policy::SOLVER_SAID.with(|l| l.take());
+diff --git a/field-marshal/crates/bot/src/guide.rs b/field-marshal/crates/bot/src/guide.rs
+index 6a8dfb8be..899fca1c8 100644
+--- a/field-marshal/crates/bot/src/guide.rs
++++ b/field-marshal/crates/bot/src/guide.rs
+@@ -57,8 +57,6 @@ pub struct Said {
+     /// our turns that stand only as the answer to a turn of the other, by the last word: the search has to know of them, or that turn
+     /// looks better than it is, but they give up more than the margin themselves and are not to be played
+     pub only: Vec<RawTurn>,
+-    /// with the opponent out of sight: what each of our turns gives up more than the best one over the guesses, at least, by the last word
+-    pub gives: Vec<(RawTurn, f64)>,
+ }
+ 
+ /// A position waiting to be solved.
+@@ -112,8 +110,6 @@ pub struct How {
+     /// the same, with `twice`: over this many ticks the costs count by themselves, not only when a tick less says so too (0: never).
+     /// Over three they are often gone a tick later, over four seldom, and the fifth is not always reached in time.
+     pub alone: u32,
+-    /// and so do they over every number of ticks from there on: what comes up only in the fifth tick counts too
+-    pub alone_on: bool,
+     /// lines a position inside the tree needs to be asked about
+     pub least: u32,
+     /// after each pair of turns the root is left with, the ticks up to `ticks` are played as they
+@@ -344,8 +340,7 @@ impl Costs {
+         let none = [0.0, 100.0];
+         let now = self.cost.get(i).unwrap_or(&none)[k];
+         // (over two numbers of ticks the lesser counts, and nothing where only one was asked about)
+-        let alone = self.depth == how.alone || how.alone_on && how.alone > 0 && self.depth > how.alone;
+-        if how.twice && !alone { now.min(self.less.get(i).map_or(0.0, |c| c[k])) } else { now }
++        if how.twice && self.depth != how.alone { now.min(self.less.get(i).map_or(0.0, |c| c[k])) } else { now }
+     }
+ }
+ 
+@@ -383,7 +378,6 @@ fn say_round(all: &Round, how: &How, me: usize, sh: &[Arc<Shared>]) {
+         let them = if how.own { Keep::All } else { Keep::Open((0..p.lists[1].len()).map(|i| j[1].open.get(i).copied().unwrap_or(true)).collect(), j[1].more.clone()) };
+         let left = [p.lists[0].iter().filter(|t| ok(t)).count(), j[1].open.iter().filter(|o| **o).count() + j[1].more.len()];
+         sh.guide.tell(Told { node: 0, ticks: p.depth, keep: if me == 0 { [us, them] } else { [them, us] }, further: Vec::new() });
+-        held(&sh.said).gives = ours.iter().enumerate().map(|(i, t)| (*t, (sum(i, 0) - best).max(0.0))).collect();
+         held(&sh.said).only = j[0].answers.iter().filter(|t| !ok(t)).copied().collect();
+         held(&sh.said).root.push(Stage { ticks: p.depth, worth: p.worth, at: how.started.elapsed().as_secs_f64() * 1e3, of: [p.lists[0].len(), p.lists[1].len()], left });
+     }
+diff --git a/field-marshal/crates/bot/src/policy.rs b/field-marshal/crates/bot/src/policy.rs
+index 32fe3412e..419cd393b 100644
+--- a/field-marshal/crates/bot/src/policy.rs
++++ b/field-marshal/crates/bot/src/policy.rs
+@@ -607,9 +607,6 @@ pub struct Playbook {
+     /// to be on, and a turn is refused when what it gives up on each, by the tiles' weights, comes to `store_guide_hp` more than for
+     /// the best turn (`guide::start_round`).
+     pub store_guide_hidden: bool,
+-    /// only up to this many ticks after it was last in sight (0: always). Later the true tile is among the likely ones on 22 to 40% of the turns,
+-    /// and what it refused there was right to play
+-    pub store_guide_fog: u32,
+     /// a turn is refused only when it costs `store_guide_hp` or more over both of the last two numbers of ticks solved, each asked
+     /// anew (`guide::How::twice`). Without it what was refused over 3 ticks stays refused, though a tick more often shows it free.
+     pub store_guide_twice: bool,
+@@ -627,8 +624,6 @@ pub struct Playbook {
+     pub store_guide_fine: f64,
+     /// `guide::How::alone`
+     pub store_guide_alone: u32,
+-    /// from that many on every number of ticks counts by itself
+-    pub store_guide_alone_on: bool,
+     /// where the solver's answers of a move and the positions the search spent most lines on are
+     /// written, a line each ("": nowhere; `gather`)
+     pub store_found: String,
+@@ -924,7 +919,6 @@ impl Default for Playbook {
+             store_guide_ahead: false,
+             store_guide_busy: false,
+             store_guide_hidden: false,
+-            store_guide_fog: 0,
+             store_guide_twice: false,
+             store_guide_own: false,
+             store_guide_end: 0.0,
+@@ -939,7 +933,6 @@ impl Default for Playbook {
+             store_guide_tiles: 0,
+             store_guide_fine: 0.0,
+             store_guide_alone: 0,
+-            store_guide_alone_on: false,
+             store_ties: "store".to_string(),
+             book: std::collections::HashMap::new(),
+             tree_quiet_buff: 0,
+@@ -1000,11 +993,6 @@ impl Playbook {
+         b
+     }
+ 
+-    /// Does the solver go beside the search with the opponent out of sight for `ticks` (None: never seen yet)?
+-    pub fn guided_unseen(&self, ticks: Option<i32>) -> bool {
+-        self.store_guide_hidden && self.store_guide > 0 && (self.store_guide_fog == 0 || ticks.is_some_and(|n| n <= self.store_guide_fog as i32))
+-    }
+-
+     /// The settings for a match on `map`: these, or with the map's own laid over them.
+     pub fn on_map(&self, map: &str) -> Playbook {
+         self.maps.get(map).map_or_else(|| self.clone(), |v| Playbook::from_json(&self.name, v))
+@@ -1181,7 +1169,7 @@ impl Playbook {
+         if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
+             p.store_check_ticks = x.min(7) as u32;
+         }
+-        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_fog", &mut p.store_guide_fog), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits), ("store_guide_tiles", &mut p.store_guide_tiles), ("store_guide_alone", &mut p.store_guide_alone)] {
++        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits), ("store_guide_tiles", &mut p.store_guide_tiles), ("store_guide_alone", &mut p.store_guide_alone)] {
+             if let Some(x) = v.get(name).and_then(Value::as_u64) {
+                 *to = x as u32;
+             }
+@@ -1189,7 +1177,7 @@ impl Playbook {
+         if let Some(x) = v.get("store_guide_line").and_then(|x| x.as_u64().or(x.as_bool().map(u64::from))) {
+             p.store_guide_line = x as u32;
+         }
+-        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden), ("store_guide_twice", &mut p.store_guide_twice), ("store_guide_alone_on", &mut p.store_guide_alone_on), ("store_guide_own", &mut p.store_guide_own), ("store_guide_seen", &mut p.store_guide_seen)] {
++        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden), ("store_guide_twice", &mut p.store_guide_twice), ("store_guide_own", &mut p.store_guide_own), ("store_guide_seen", &mut p.store_guide_seen)] {
+             if let Some(x) = v.get(name).and_then(Value::as_bool) {
+                 *to = x;
+             }
+@@ -2458,7 +2446,7 @@ impl Guided {
+ 
+ /// The same in short, for the log of a match: the last word (ticks, ms since the move began, worth in hp for us, and our and their turns
+ /// asked about and left), and whether it ruled out the turn of ours that had the most lines by then.
+-#[derive(Clone, Debug)]
++#[derive(Clone, Copy, Debug)]
+ pub struct SolverSaid {
+     pub last: Option<(u32, f64, f64, [usize; 4])>,
+     pub changed: bool,
+@@ -2468,10 +2456,6 @@ pub struct SolverSaid {
+     pub answer: bool,
+     /// the turn played joined the search's list after the solver's last question
+     pub unasked: bool,
+-    /// out of sight, where the turn was changed: hp the search's own one gives up more than the best over the guesses, at least
+-    pub gives: Option<f64>,
+-    /// and how many ticks each guess was solved for
+-    pub depths: Vec<u32>,
+ }
+ 
+ thread_local! {
+@@ -2856,7 +2840,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
+                     let Some((turn, q)) = pv_turn(t, pb, &s, &standing(&f.root, me, f.settled[me].as_deref(), &only)) else { return idle };
+                     if let Some(b) = &beside {
+                         let last = b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]));
+-                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me].is_some(), was: f.turned[me].map(|i| f.root[me][i].0), answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)), unasked: f.settled[me].is_some() && f.root[me].iter().position(|a| a.0 == turn).is_some_and(|i| i >= f.asked[me]), gives: None, depths: Vec::new() })));
++                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me].is_some(), was: f.turned[me].map(|i| f.root[me][i].0), answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)), unasked: f.settled[me].is_some() && f.root[me].iter().position(|a| a.0 == turn).is_some_and(|i| i >= f.asked[me]) })));
+                         LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: Some(b.said()), lengths: vec![f.lines as u64], reused: f.reused, held: [0; 2], passed: Default::default(), found: Default::default(), recalled: Default::default() }));
+                     }
+                     if let Some(stamp) = f.stamp {
+@@ -4146,7 +4130,7 @@ pub fn solver_as(pb: &Playbook, started: Instant, end: Instant) -> crate::guide:
+ 
+ /// How the playbook wants the solver beside a search (`store_guide`).
+ fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, saver: Option<crate::worked::Saver>, started: Instant, end: Instant) -> crate::guide::How {
+-    crate::guide::How { saver, among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, fine: pb.store_guide_fine, alone_on: pb.store_guide_alone_on, alone: pb.store_guide_alone, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_end, shelf, started, end }
++    crate::guide::How { saver, among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, fine: pb.store_guide_fine, alone: pb.store_guide_alone, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_end, shelf, started, end }
+ }
+ 
+ /// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
+@@ -4395,8 +4379,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+         }
+     }
+     LAST_PLACES.with(|l| *l.borrow_mut() = places.iter().map(|(o, w, pads)| (set_down(s, me, (o, pads), t.healing, pb.tree_pv_fog_timers), *w / sum)).collect());
+-    // `store_guide_hidden`: the exact solver goes round the same positions meanwhile, `store_guide_fog` ticks long
+-    let beside: Vec<crate::guide::Beside> = if pb.guided_unseen(t.enemy_last_seen.map(|l| s.tick - l.0)) && flow.is_some() {
++    // `store_guide_hidden`: the exact solver goes round the same positions meanwhile
++    let beside: Vec<crate::guide::Beside> = if pb.store_guide_hidden && pb.store_guide > 0 && flow.is_some() {
+         let at: Vec<(State, f32)> = wide
+             .iter()
+             .map(|(o, w, pads)| (set_down(s, me, (o, pads), t.healing, pb.tree_pv_fog_timers), *w))
+@@ -4549,10 +4533,6 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+         }
+         // (the solver got as far as this on all of them)
+         let words: Vec<_> = beside.iter().take(stood.len()).map(|b| b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]))).collect();
+-        let depths = words.iter().map(|w| w.map_or(0, |w| w.0)).collect();
+-        let changed = most(&pooled) != was;
+-        // (the same on every guess that had a word)
+-        let gives = was.filter(|_| changed).and_then(|t| beside.iter().flat_map(|b| b.said().gives).filter(|g| g.0 == t).map(|g| g.1).reduce(f64::max));
+         let last = words.iter().copied().min_by_key(|w| w.map_or(0, |w| w.0)).flatten();
+         // GUIDE_ROUND=1, for looking into it: each guess with its weight, lines and the solver's words, and our turns before and after
+         if std::env::var_os("GUIDE_ROUND").is_some() {
+@@ -4563,7 +4543,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+             }).collect();
+             eprintln!("ROUND tick {} me {:?}: {each:?} was {was:?} now {:?}", s.tick, mine.pos, most(&pooled));
+         }
+-        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed, was, answer: false, unasked: false, gives, depths })));
++        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was, was, answer: false, unasked: false })));
+         note = if note == "pv-gpu-flow-guess" { "pv-gpu-flow-guess-guided" } else { note };
+     }
+     let took = started.elapsed().as_millis() as u64;
+diff --git a/field-marshal/crates/bot/src/session.rs b/field-marshal/crates/bot/src/session.rs
+index 42e4c49f3..54f5acfa9 100644
+--- a/field-marshal/crates/bot/src/session.rs
++++ b/field-marshal/crates/bot/src/session.rs
+@@ -674,8 +674,8 @@ impl Session {
+         // `store_guide`: what the exact solver beside the search came to
+         if let Some(b) = crate::policy::SOLVER_SAID.with(|l| l.take()) {
+             line["solver"] = match b.last {
+-                Some((ticks, ms, worth, [ours, theirs, left, left_theirs])) => json!({ "ticks": ticks, "ms": ms.round(), "worth": (worth * 100.0).round() / 100.0, "turns": [ours, theirs], "left": [left, left_theirs], "changed": b.changed, "answer": b.answer, "unasked": b.unasked, "gives": b.gives.map(|g| (g * 100.0).round() / 100.0), "depths": b.depths }),
+-                None => json!({ "ticks": 0, "changed": b.changed, "gives": b.gives.map(|g| (g * 100.0).round() / 100.0), "depths": b.depths }),
++                Some((ticks, ms, worth, [ours, theirs, left, left_theirs])) => json!({ "ticks": ticks, "ms": ms.round(), "worth": (worth * 100.0).round() / 100.0, "turns": [ours, theirs], "left": [left, left_theirs], "changed": b.changed, "answer": b.answer, "unasked": b.unasked }),
++                None => json!({ "ticks": 0 }),
+             };
+         }
+         let net_cap = tracker.net_cap_ms.get();
+diff --git a/field-marshal/crates/bot/tests/hidden.rs b/field-marshal/crates/bot/tests/hidden.rs
+index 2a553f9c6..412d1080f 100644
+--- a/field-marshal/crates/bot/tests/hidden.rs
++++ b/field-marshal/crates/bot/tests/hidden.rs
+@@ -25,7 +25,7 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
+             })
+             .collect();
+         let (from, d, margin) = (Instant::now(), 3, 2.0);
+-        let how = How { saver: None, threads: 1, ticks: d, further: 0, margin, fine: 0.0, alone: 0, alone_on: false, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
++        let how = How { saver: None, threads: 1, ticks: d, further: 0, margin, fine: 0.0, alone: 0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
+         let round = start_round(e, &at, me, how);
+         let lists: Vec<[Vec<RawTurn>; 2]> = at.iter().map(|(s, _)| shares(e, &net, &PvConfig::default(), s).map(|l| l.iter().map(|a| a.0).collect())).collect();
+         // (the second search begins when the first has been told something)
+@@ -89,18 +89,15 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
+ #[test]
+ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    // made up: pillars-21 at tick 40, both with all hp and every move ready, corner to corner. Standing still is refused, but it is the answer to
+-    // one of their turns
++    // tick 32 of a game lost on pillars: standing still walks into a dash with a slam, 40 hp, but is the answer to one of their turns
+     let e = lasting(&Engine::shipped("pillars-21"));
+-    let (mut s, me) = (e.new_match(7), 0);
+-    s.tick = 40;
+-    (s.fighters[me].pos, s.fighters[1 - me].pos) = ([8, 3], [9, 4]);
+-    s.pads.iter_mut().take(e.map.pads.len()).for_each(|p| p.available = true);
++    let v: serde_json::Value = serde_json::from_str(include_str!("tick32.json")).unwrap();
++    let (s, me) = (marshal::situation::from_json(e, &v["state"]).unwrap(), v["x"].as_u64().unwrap() as usize);
+     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/pillars-21.json")).unwrap().widened();
+     let lists: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+     let idle = lists[me].iter().position(|t| *t == RawTurn::IDLE).unwrap();
+     let from = Instant::now();
+-    let how = |end: u64| How { saver: None, threads: 1, ticks: 3, further: 0, margin: 2.0, fine: 0.0, alone: 0, alone_on: false, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
++    let how = |end: u64| How { saver: None, threads: 1, ticks: 3, further: 0, margin: 2.0, fine: 0.0, alone: 0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
+     let one = marshal::guide::start(e, &s, me, None, Box::leak(Box::new(net)), PvConfig::default(), how(20));
+     let round = start_round(e, &[(s, 1.0)], me, how(20)).remove(0);
+     for (b, name) in [(one, "in sight"), (round, "hidden")] {
+@@ -120,24 +117,15 @@ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
+     }
+ }
+ 
+-/// A made-up position: arena-21 at tick 40, all pads there, the second fighter with 60 hp three tiles from the lower health pad and the
+-/// first six tiles north of it, both a few ticks from their next shot. Over 3 ticks a step south costs 8 hp and more, over 4 and 5 nothing;
+-/// other turns cost 8 hp over 3 and over 4 ticks; and one costs nothing over 3 and 4 hp or more over 4.
+-fn by_the_pad(e: &Engine) -> State {
+-    let mut s = e.new_match(7);
+-    s.tick = 40;
+-    (s.fighters[0].pos, s.fighters[0].hp, s.fighters[0].cd_attack[0]) = ([11, 9], 90, 3);
+-    (s.fighters[1].pos, s.fighters[1].hp, s.fighters[1].cd_attack[0]) = ([11, 15], 60, 6);
+-    s.pads.iter_mut().take(e.map.pads.len()).for_each(|p| p.available = true);
+-    s
+-}
+-
+-/// `by_the_pad`: what a step south costs over 3 ticks is gone a tick later.
++/// Tick 40 of a ladder game (`pad40.jsonl`): over 3 ticks a step south costs 24 hp, over 4 and more nothing.
+ #[test]
+ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    let e = lasting(&Engine::shipped("arena-21"));
+-    let s = by_the_pad(e);
++    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
++    let e = lasting(&r.engine);
++    let mut s = e.new_match(r.seed);
++    r.ticks.iter().for_each(|t| { e.step(&mut s, &t.turns); });
++    assert_eq!((s.tick, s.fighters[1].pos), (40, [13, 15]));
+     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+     let me = 1;
+     let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+@@ -149,7 +137,7 @@ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
+     let net: &'static PvNet = Box::leak(Box::new(net));
+     for (twice, round) in [(false, false), (true, false), (false, true), (true, true)] {
+         let from = Instant::now();
+-        let how = How { saver: None, threads: 1, ticks: 5, further: 0, margin: 8.0, fine: 0.0, alone: 0, alone_on: false, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
++        let how = How { saver: None, threads: 1, ticks: 5, further: 0, margin: 8.0, fine: 0.0, alone: 0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
+         b.guide.show(list.clone());
+         // what was said over 3, 4 and 5 ticks (on a busy machine a word may be gone before it is read: the next one stands in its place)
+@@ -180,8 +168,10 @@ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
+ #[test]
+ fn a_turn_that_comes_up_late_is_refused_too() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    let e = lasting(&Engine::shipped("arena-21"));
+-    let s = by_the_pad(e);
++    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
++    let e = lasting(&r.engine);
++    let mut s = e.new_match(r.seed);
++    r.ticks.iter().for_each(|t| { e.step(&mut s, &t.turns); });
+     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+     let me = 1;
+     let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+@@ -191,7 +181,7 @@ fn a_turn_that_comes_up_late_is_refused_too() {
+     let net: &'static PvNet = Box::leak(Box::new(net));
+     for round in [false, true] {
+         let from = Instant::now();
+-        let how = How { saver: None, threads: 1, ticks: 4, further: 0, margin: 8.0, fine: 0.0, alone: 0, alone_on: false, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
++        let how = How { saver: None, threads: 1, ticks: 4, further: 0, margin: 8.0, fine: 0.0, alone: 0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
+         let mut l = list.clone();
+         l[me].remove(bad);
+@@ -216,17 +206,30 @@ fn a_turn_that_comes_up_late_is_refused_too() {
+ #[test]
+ fn four_ticks_count_by_themselves() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    let e = lasting(&Engine::shipped("arena-21"));
++    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
++    let e = lasting(&r.engine);
+     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+-    let (s, me) = (by_the_pad(e), 1);
+-    let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+-    let mut live = Live::new(e, &s, me, 60.0, None, false);
+-    let by: Vec<Vec<f64>> = (3..=4).map(|d| { let v = live.worth(d).unwrap(); live.at_least(d, v, &list[me], &[0.5, 4.0], false).unwrap() }).collect();
+-    assert_eq!(by[1].iter().copied().fold(f64::MAX, f64::min), 0.0);
+-    let bad = (0..list[me].len()).find(|i| by[0][*i] == 0.0 && by[1][*i] >= 4.0).expect("a turn that costs nothing over 3 ticks and 4 hp or more over 4");
++    let mut s = e.new_match(r.seed);
++    let mut found = None;
++    for t in &r.ticks {
++        for me in 0..2 {
++            if s.tick < 8 || s.fighters[me].state != victris_engine::state::FState::Idle || found.is_some() {
++                continue;
++            }
++            let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
++            let mut live = Live::new(e, &s, me, 60.0, None, false);
++            let by: Vec<Vec<f64>> = (3..=4).map(|d| { let v = live.worth(d).unwrap(); live.at_least(d, v, &list[me], &[0.5, 4.0], false).unwrap() }).collect();
++            let least = by[1].iter().copied().fold(f64::MAX, f64::min);
++            if let Some(bad) = (0..list[me].len()).find(|i| by[0][*i] == 0.0 && by[1][*i] >= 4.0 && least == 0.0) {
++                found = Some((s, me, list, bad));
++            }
++        }
++        e.step(&mut s, &t.turns);
++    }
++    let (s, me, list, bad) = found.expect("a turn that costs nothing over 3 ticks and 4 hp or more over 4");
+     for (alone, threads, places) in [(0, 1, 1), (4, 1, 1), (4, 2, 2), (4, 3, 2), (0, 2, 2)] {
+         let from = Instant::now();
+-        let how = How { saver: None, threads, ticks: 4, further: 0, margin: 2.0, fine: 0.5, alone, alone_on: false, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
++        let how = How { saver: None, threads, ticks: 4, further: 0, margin: 2.0, fine: 0.5, alone, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+         let at = vec![(s, 1.0); places];
+         let all = start_round(e, &at, me, how);
+         all.iter().for_each(|b| b.guide.show(list.clone()));
+@@ -241,9 +244,6 @@ fn four_ticks_count_by_themselves() {
+             let Keep::Open(open, _) = &t.keep[me] else { panic!("nothing said of our turns") };
+             stands = Some(open[bad] && !all[0].said().only.contains(&list[me][bad]));
+         }
+-        // what it gives up is in the log as it was reckoned: 2 hp and more where that refused it
+-        let gives = all[0].said().gives.iter().find(|g| g.0 == list[me][bad]).expect("asked about").1;
+-        assert_eq!(gives >= 2.0 - 1e-6, alone == 4, "alone {alone}: gives up {gives}");
+         assert_eq!(stands, Some(alone == 0), "alone {alone}, {threads} threads, {places} positions, tick {}: {:?}", s.tick, list[me][bad]);
+     }
+ }
+@@ -270,8 +270,10 @@ fn a_turn_nobody_asked_about_stands() {
+ #[test]
+ fn the_way_to_a_pad_counts_for_a_turn() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    let e = lasting(&Engine::shipped("arena-21"));
+-    let s = by_the_pad(e);
++    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
++    let e = lasting(&r.engine);
++    let mut s = e.new_match(r.seed);
++    r.ticks.iter().for_each(|t| { e.step(&mut s, &t.turns); });
+     let me = 1;
+     let mut live = Live::new(e, &s, me, 60.0, None, false);
+     live.worth(3).unwrap();
+@@ -289,7 +291,7 @@ fn the_way_to_a_pad_counts_for_a_turn() {
+     // turns left standing for us after 3 ticks, without and with what the ticks do not count
+     let left = |own: bool, ends: f64, round: bool| -> usize {
+         let from = Instant::now();
+-        let how = How { saver: None, threads: 1, ticks: 3, further: 0, margin: 8.0, fine: 0.0, alone: 0, alone_on: false, least: u32::MAX, line: 0, ahead: false, busy: false, twice: false, own, ends, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
++        let how = How { saver: None, threads: 1, ticks: 3, further: 0, margin: 8.0, fine: 0.0, alone: 0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: false, own, ends, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
+         b.guide.show(list.clone());
+         loop {
+@@ -309,13 +311,3 @@ fn the_way_to_a_pad_counts_for_a_turn() {
+         assert!(plain == own && ends >= own && own < list[me].len());
+     }
+ }
+-
+-/// `store_guide_fog`: the solver keeps to the first ticks after the opponent was last seen; without it, to none.
+-#[test]
+-fn the_solver_is_quiet_long_after_the_opponent_was_seen() {
+-    let book = |more: &str| marshal::policy::Playbook::from_json("t", &serde_json::from_str(&format!(r#"{{ "store_guide": 1, "store_guide_hidden": true{more} }}"#)).unwrap());
+-    let says = |more: &str| [Some(1), Some(10), Some(11), None].map(|n| book(more).guided_unseen(n));
+-    assert_eq!(says(""), [true; 4]);
+-    assert_eq!(says(r#", "store_guide_fog": 10"#), [true, true, false, false]);
+-    assert_eq!(says(r#", "store_guide_fog": 10, "store_guide_hidden": false"#), [false; 4]);
+-}
+diff --git a/field-marshal/crates/gpu/src/lib.rs b/field-marshal/crates/gpu/src/lib.rs
+index c330f0cdf..73fc6d468 100644
+--- a/field-marshal/crates/gpu/src/lib.rs
++++ b/field-marshal/crates/gpu/src/lib.rs
+@@ -361,7 +361,8 @@ pub fn from_g(g: &GState) -> State {
+         result: None,
+         seed: g.seed,
+         rng: g.rng,
+-        since: Since::NOBODY,
++        // (the GPU's copy doesn't say what a fighter last saw when)
++        since: victris_engine::state::Since::NOBODY,
+     };
+     if g.res_set != 0 {
+         s.result = Some(MatchResult {

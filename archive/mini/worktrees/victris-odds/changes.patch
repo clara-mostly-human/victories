@@ -1,0 +1,13 @@
+diff --git a/field-marshal/crates/bot/src/main.rs b/field-marshal/crates/bot/src/main.rs
+index 7feb3ddda..6ec5b9f8e 100644
+--- a/field-marshal/crates/bot/src/main.rs
++++ b/field-marshal/crates/bot/src/main.rs
+@@ -207,7 +207,7 @@ fn run_stdio(mut session: Session, provisional: bool) {
+             }
+         }
+         session.frame_wait_ms = 0;
+-        if sent_turn && queued.is_empty() {
++        if sent_turn && queued.is_empty() && std::env::var_os("NO_PONDER").is_none() {
+             if let Some(x) = ponder_until_next_frame(&mut session, &rx) {
+                 queued.push_back(x);
+             }

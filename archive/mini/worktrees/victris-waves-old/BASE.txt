@@ -1,0 +1,1 @@
+2765577f82a292816c91f977d84c4200e09b2e3a 2026-12-23 A turn no line looked at is no level game: left out of the choice of unseen_open

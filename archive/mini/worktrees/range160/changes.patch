@@ -1,0 +1,19 @@
+diff --git a/field-marshal/crates/bot/src/storeplay.rs b/field-marshal/crates/bot/src/storeplay.rs
+index 76ac39a1d..d423dc4ae 100644
+--- a/field-marshal/crates/bot/src/storeplay.rs
++++ b/field-marshal/crates/bot/src/storeplay.rs
+@@ -191,12 +191,12 @@ pub mod solver {
+         /// `budget` in seconds, from now.
+         pub fn new(e: &Engine, s: &State, x: usize, budget: f64, shelf: Option<&'static std::sync::RwLock<Store>>, keep: bool) -> Live {
+             // every shot is played two ticks from the end too, as the fills do (`--slabs 0`)
+-            SLABS.store(false, std::sync::atomic::Ordering::Relaxed);
++            SLABS.store(std::env::var("SLABS").is_ok(), std::sync::atomic::Ordering::Relaxed);
+             let k = kit(e);
+             let t = tables();
+             let c = Ctx {
+                 e: k.e, win: &k.win, x, full: false, merge: true, waste: true, bound: true, plain: false,
+-                pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: 1_500_000, stop: false,
++                pure: [HashMap::new(), HashMap::new()], memo: HashMap::new(), n: Count::default(), t0: Instant::now(), budget, max_entries: std::env::var("ENTRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(1_500_000), stop: false,
+                 keep: keep.then(Vec::new), keep_min: 2, keep_states: false, shelf, store_hits: 0, fold: false, fresh: HashMap::new(), fold_hits: 0, gpu: None,
+                 last: Some(Last { rules: &k.rules, games: &t.games }), kill: Default::default(), near: Some(Near { worths: &t.worths, bounds: &t.bounds }), depth: 0,
+             };

@@ -1,0 +1,1573 @@
+From 1fa1e9677543eb1c73174190dd95ab802eeea894 Mon Sep 17 00:00:00 2001
+From: Clara Lumis <clara@mostlyhuman.co>
+Date: Mon, 21 Dec 2026 20:54:00 -0500
+Subject: [PATCH] GPU: two ticks left in one kernel (tick, one-tick key, cache
+ lookup), twocheck
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ field-marshal/crates/bot/Cargo.toml          |   4 +
+ field-marshal/crates/bot/src/bin/twocheck.rs | 342 ++++++++++++++
+ field-marshal/crates/bot/src/onetick.rs      |   6 +
+ field-marshal/crates/gpu/src/lib.rs          | 289 +++++++++++-
+ field-marshal/crates/gpu/src/pool.rs         | 147 +++++-
+ field-marshal/crates/gpu/src/shim.m          |  61 ++-
+ field-marshal/crates/gpu/src/two.metal       | 446 +++++++++++++++++++
+ 7 files changed, 1271 insertions(+), 24 deletions(-)
+ create mode 100644 field-marshal/crates/bot/src/bin/twocheck.rs
+ create mode 100644 field-marshal/crates/gpu/src/two.metal
+
+diff --git a/field-marshal/crates/bot/Cargo.toml b/field-marshal/crates/bot/Cargo.toml
+index 8d7423fca..46e2fe349 100644
+--- a/field-marshal/crates/bot/Cargo.toml
++++ b/field-marshal/crates/bot/Cargo.toml
+@@ -18,3 +18,7 @@ gpu = ["dep:victris-gpu"]
+ 
+ [dev-dependencies]
+ flate2 = "1"
++
++[[bin]]
++name = "twocheck"
++required-features = ["gpu"]
+diff --git a/field-marshal/crates/bot/src/bin/twocheck.rs b/field-marshal/crates/bot/src/bin/twocheck.rs
+new file mode 100644
+index 000000000..2f7cefe7a
+--- /dev/null
++++ b/field-marshal/crates/bot/src/bin/twocheck.rs
+@@ -0,0 +1,342 @@
++//! twocheck: the GPU's two-ticks-left kernel (victris-gpu `two`) against the CPU, cell by cell,
++//! on positions from real games and from play that runs on from them.
++//!
++//!   twocheck --list GAMES.txt [--positions 20000] [--threads 4] [--tables 64] [--seed 1]
++//!            [--playout 10] [--mutate 0.5] [--one-bits 16]
++//!
++//! For each position, seat x at random: every pair of grow3's turns for both fighters is played
++//! one tick on the GPU, and for each pair these must be what the CPU gives: the gain, grow3's
++//! fingerprint and timers after the tick (`parts`, a random horizon), whether the game ended,
++//! and `OneTick::key` of the position after the tick, looked up in a shared `onetick::Cache`
++//! that holds made-up worths for about half the keys (written before the batch): a hit must be
++//! the cache's own answer for the CPU's key, a miss must carry the CPU's key and the cache must
++//! not have it. Cells the GPU hands back (C_STEP, C_NOKEY) are counted, not compared.
++//!
++//! The real games give start positions only; no move of theirs is learned from.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::Mutex;
++use std::time::Instant;
++use marshal::onetick::{Cache, OneTick, Worth};
++use victris_engine::pvnet::turns_full;
++use victris_engine::replay::parse_replay;
++use victris_engine::rules::AttackKind;
++use victris_engine::state::NO_BUFF;
++use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
++use victris_engine::{Engine, State};
++use victris_gpu::pool::{Pool, TwoTable};
++use victris_gpu::*;
++
++struct Rng(u64);
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
++        let mut z = self.0;
++        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
++        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
++        z ^ (z >> 31)
++    }
++    fn below(&mut self, n: u64) -> u64 {
++        if n == 0 {
++            0
++        } else {
++            self.next() % n
++        }
++    }
++    fn chance(&mut self, p: f64) -> bool {
++        (self.next() >> 11) as f64 / (1u64 << 53) as f64 <= p
++    }
++}
++
++/// grow3's turn list (crates/bot/src/bin/grow3.rs `turns`)
++fn turns(e: &Engine, s: &State, seat: usize, out: &mut Vec<RawTurn>) {
++    turns_full(e, s, seat, &[None; 3], 2, out);
++    let o = 1 - seat;
++    let at = s.fighters[o].pos;
++    let aimed = out.iter().any(|t| matches!(t.attack, AttackIn::Named { attack, target: TargetIn::Tile(p) } if p == at && matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. })));
++    if !aimed {
++        return;
++    }
++    let mut reach = Vec::new();
++    for d in 0..8u8 {
++        let mut s1 = *s;
++        let mut alone = [RawTurn::IDLE; 2];
++        alone[o] = RawTurn::step(d);
++        e.step(&mut s1, &alone);
++        let p = s1.fighters[o].pos;
++        if p != at && !reach.contains(&p) {
++            reach.push(p);
++        }
++    }
++    let n = out.len();
++    for i in 0..n {
++        let t = out[i];
++        if let AttackIn::Named { attack, target: TargetIn::Tile(p) } = t.attack {
++            if p == at && matches!(e.rules.attacks[attack as usize].kind, AttackKind::Projectile { .. }) {
++                for q in &reach {
++                    out.push(RawTurn { attack: AttackIn::Named { attack, target: TargetIn::Tile(*q) }, ..t });
++                }
++            }
++        }
++    }
++}
++
++fn replay_text(path: &str) -> Option<String> {
++    if path.ends_with(".gz") {
++        let out = std::process::Command::new("gzip").args(["-dc", path]).output().ok()?;
++        return String::from_utf8(out.stdout).ok();
++    }
++    std::fs::read_to_string(path).ok()
++}
++
++/// Details a tick can see changed at random: hp (often low), power buffs, pads.
++fn mutate(r: &mut Rng, s: &mut State) {
++    for f in s.fighters.iter_mut() {
++        if r.chance(0.5) {
++            f.hp = [1, 3, 6, 9, 12, 15, 20, 30, 60, 100][r.below(10) as usize].min(f.hp.max(1));
++        }
++        if r.chance(0.2) {
++            f.power_until = s.tick + r.below(4) as i32;
++        }
++    }
++    for p in s.pads.iter_mut() {
++        if r.chance(0.3) {
++            p.available = !p.available;
++            if !p.available {
++                p.respawn_tick = s.tick + 1 + r.below(30) as i32;
++            }
++        }
++    }
++}
++
++/// A made-up worth for a key (about half the keys get one).
++fn fake(k: u128) -> Option<Worth> {
++    let h = (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (k >> 64) as u64;
++    (h >> 63 == 0).then(|| Worth { v: (h % 2001) as f64 / 7.0 - 100.0, floor: [(h >> 8) as i32 % 50 - 25, (h >> 20) as i32 % 50 - 25] })
++}
++
++#[derive(Default)]
++struct Tally {
++    positions: AtomicU64,
++    cells: AtomicU64,
++    hits: AtomicU64,
++    misses: AtomicU64,
++    over: AtomicU64,
++    nokey: AtomicU64,
++    step: AtomicU64,
++    wrong: AtomicU64,
++    shots: AtomicU64,
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
++    let num = |name: &str, d: f64| opt(name).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
++    let list = opt("--list").expect("--list GAMES.txt");
++    let want = num("--positions", 20_000.0) as u64;
++    let threads = num("--threads", 4.0) as usize;
++    let per_trip = num("--tables", 64.0) as usize;
++    let seed = num("--seed", 1.0) as u64;
++    let playout = num("--playout", 10.0) as usize;
++    let mutate_p = num("--mutate", 0.5);
++    let bits = num("--one-bits", 16.0) as u32;
++
++    let files: Vec<String> = std::fs::read_to_string(&list).expect("cannot read --list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
++    let cache = Cache::new(bits);
++    let (mem, slots) = cache.raw();
++    let pool = Pool::start_two(64, 1 << 22, 2, Some((mem, slots))).unwrap_or_else(|e| panic!("GPU: {e}"));
++    eprintln!("gpu: {}; cache {} slots", pool.name, slots);
++    let tally = Tally::default();
++    let next_file = AtomicU64::new(0);
++    let first_wrong = Mutex::new(0u32);
++    let t0 = Instant::now();
++    // the cache is written only between batches, under this lock, so that what the GPU read is
++    // what the CPU reads afterwards
++    let gate = std::sync::RwLock::new(());
++    std::thread::scope(|sc| {
++        for th in 0..threads {
++            let (files, pool, cache, tally, next_file, first_wrong, gate) = (&files, &pool, &cache, &tally, &next_file, &first_wrong, &gate);
++            sc.spawn(move || {
++                let mut rng = Rng(seed.wrapping_mul(1000).wrapping_add(th as u64));
++                let mut engines: Vec<(Engine, u32, OneTick<'static>)> = Vec::new();
++                while tally.positions.load(Relaxed) < want {
++                    let fi = next_file.fetch_add(1, Relaxed) as usize;
++                    if fi > files.len() * 50 {
++                        break;
++                    }
++                    let Some(text) = replay_text(&files[fi % files.len()]) else { continue };
++                    let Ok(rep) = parse_replay(&text) else { continue };
++                    let wi = match engines.iter().position(|(e, _, _)| e.rules.hash == rep.engine.rules.hash && e.map.name == rep.engine.map.name) {
++                        Some(i) => i,
++                        None => {
++                            let Ok(w) = pool.world(&rep.engine) else { continue };
++                            let e: &'static Engine = Box::leak(Box::new(rep.engine.clone()));
++                            engines.push((e.clone(), w, OneTick::new(e)));
++                            engines.len() - 1
++                        }
++                    };
++                    let (e, world, one) = (&engines[wi].0, engines[wi].1, &engines[wi].2);
++                    // start positions from the game, then on by random pairs (shots favoured)
++                    let mut s = e.new_match(rep.seed);
++                    let mut todo: Vec<State> = Vec::new();
++                    let every = 1 + rng.below(20) as usize;
++                    for (k, t) in rep.ticks.iter().enumerate() {
++                        if s.result.is_some() {
++                            break;
++                        }
++                        if k % every == 0 && rng.chance(0.3) {
++                            let mut st = s;
++                            if rng.chance(mutate_p) {
++                                mutate(&mut rng, &mut st);
++                            }
++                            for _ in 0..1 + rng.below(playout as u64 + 1) {
++                                if st.result.is_some() || to_g(&st).is_none() {
++                                    break;
++                                }
++                                todo.push(st);
++                                let (mut a, mut b) = (Vec::new(), Vec::new());
++                                turns(e, &st, 0, &mut a);
++                                turns(e, &st, 1, &mut b);
++                                let pick = |l: &[RawTurn], rng: &mut Rng| {
++                                    let armed: Vec<&RawTurn> = l.iter().filter(|t| t.attack != AttackIn::None).collect();
++                                    if !armed.is_empty() && rng.chance(0.6) {
++                                        *armed[rng.below(armed.len() as u64) as usize]
++                                    } else {
++                                        l[rng.below(l.len() as u64) as usize]
++                                    }
++                                };
++                                let pair = [pick(&a, &mut rng), pick(&b, &mut rng)];
++                                e.step(&mut st, &pair);
++                            }
++                        }
++                        e.step(&mut s, &t.turns);
++                    }
++                    for chunk in todo.chunks(per_trip) {
++                        let mut lists = Vec::new();
++                        for st in chunk {
++                            let x = rng.below(2) as usize;
++                            let r = rng.below(9) as u32;
++                            let (mut a, mut b) = (Vec::new(), Vec::new());
++                            turns(e, st, x, &mut a);
++                            turns(e, st, 1 - x, &mut b);
++                            lists.push((x, r, a, b));
++                        }
++                        // the children on the CPU: state, gain, parts, key
++                        let mut kids: Vec<Vec<(State, i32, u128, [[i16; 8]; 2], u128)>> = Vec::new();
++                        {
++                            let _w = gate.write().unwrap();
++                            for (st, (x, r, a, b)) in chunk.iter().zip(&lists) {
++                                let mut v = Vec::with_capacity(a.len() * b.len());
++                                for ta in a {
++                                    for tb in b {
++                                        let mut c = *st;
++                                        let mut pair = [RawTurn::IDLE; 2];
++                                        pair[*x] = *ta;
++                                        pair[1 - x] = *tb;
++                                        e.step(&mut c, &pair);
++                                        let g = lead(&c, *x) - lead(st, *x);
++                                        let (k, cds) = parts(&c, *r);
++                                        let key = if c.result.is_none() { one.key(&c, *x) } else { 0 };
++                                        if c.result.is_none() {
++                                            if let Some(w) = fake(key) {
++                                                cache.put(key, w);
++                                            }
++                                        }
++                                        v.push((c, g, k, cds, key));
++                                    }
++                                }
++                                kids.push(v);
++                            }
++                        }
++                        let _r = gate.read().unwrap();
++                        let tabs: Vec<TwoTable> = chunk.iter().zip(&lists).map(|(st, (x, r, a, b))| TwoTable { s: st, x: *x, r: *r, ours: a, theirs: b }).collect();
++                        let mut out = Vec::new();
++                        let got = pool.two(e, world, &tabs, &mut out);
++                        for ((st, kv), range) in chunk.iter().zip(&kids).zip(&got) {
++                            let Some(range) = range else { continue };
++                            tally.positions.fetch_add(1, Relaxed);
++                            if st.n_projectiles > 0 {
++                                tally.shots.fetch_add(1, Relaxed);
++                            }
++                            for (cell, (c, g, k, cds, key)) in out[range.clone()].iter().zip(kv) {
++                                tally.cells.fetch_add(1, Relaxed);
++                                let mut bad = String::new();
++                                if cell.flags & C_STEP != 0 {
++                                    tally.step.fetch_add(1, Relaxed);
++                                    continue;
++                                }
++                                let kk = ((cell.k_hi as u128) << 64) | cell.k_lo as u128;
++                                if cell.g != *g || kk != *k || cell.c[..8] != cds[0] || cell.c[8..] != cds[1] {
++                                    bad = format!("tick/parts: gpu g {} cpu g {}", cell.g, g);
++                                } else if c.result.is_some() {
++                                    if cell.flags != C_OVER {
++                                        bad = format!("game over, gpu flags {}", cell.flags);
++                                    } else {
++                                        tally.over.fetch_add(1, Relaxed);
++                                    }
++                                } else if cell.flags == C_NOKEY {
++                                    tally.nokey.fetch_add(1, Relaxed);
++                                } else if cell.flags == C_HIT {
++                                    let (v, fl) = cell.worth();
++                                    match cache.get(*key) {
++                                        Some(w) if w.v.to_bits() == v.to_bits() && w.floor == fl => {
++                                            tally.hits.fetch_add(1, Relaxed);
++                                        }
++                                        w => bad = format!("hit: gpu {v} {fl:?}, cache for the cpu key {w:?}"),
++                                    }
++                                } else if cell.flags == C_MISS {
++                                    if cell.key() != *key {
++                                        bad = format!("key: gpu {:032x} cpu {:032x}", cell.key(), key);
++                                    } else if cache.get(*key).is_some() {
++                                        bad = "miss, but the cache has the key".into();
++                                    } else {
++                                        tally.misses.fetch_add(1, Relaxed);
++                                    }
++                                } else {
++                                    bad = format!("flags {}", cell.flags);
++                                }
++                                if !bad.is_empty() {
++                                    tally.wrong.fetch_add(1, Relaxed);
++                                    let mut fw = first_wrong.lock().unwrap();
++                                    if *fw < 5 {
++                                        *fw += 1;
++                                        eprintln!("WRONG: {bad}\n  from {:?}\n  after {:?}", st, c);
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            });
++        }
++        // progress
++        let mut last = 0;
++        while tally.positions.load(Relaxed) < want && t0.elapsed().as_secs() < 36_000 {
++            std::thread::sleep(std::time::Duration::from_secs(10));
++            let p = tally.positions.load(Relaxed);
++            if p == last {
++                break;
++            }
++            last = p;
++            eprintln!("{:.0} s: {} positions, {} cells, {} wrong", t0.elapsed().as_secs_f64(), p, tally.cells.load(Relaxed), tally.wrong.load(Relaxed));
++        }
++    });
++    let st = pool.stats();
++    println!(
++        "positions {} ({} with shots in the air), cells {}: hits {}, misses {}, game over {}, key left to the CPU {}, tick left to the CPU {}; WRONG {}; {:.1} s, {} batches, {:.0} cells a batch, {:.2} s on the GPU",
++        tally.positions.load(Relaxed),
++        tally.shots.load(Relaxed),
++        tally.cells.load(Relaxed),
++        tally.hits.load(Relaxed),
++        tally.misses.load(Relaxed),
++        tally.over.load(Relaxed),
++        tally.nokey.load(Relaxed),
++        tally.step.load(Relaxed),
++        tally.wrong.load(Relaxed),
++        t0.elapsed().as_secs_f64(),
++        st.batches,
++        st.pairs as f64 / st.batches.max(1) as f64,
++        st.gpu_ms / 1e3
++    );
++    let _ = NO_BUFF;
++}
+diff --git a/field-marshal/crates/bot/src/onetick.rs b/field-marshal/crates/bot/src/onetick.rs
+index 5ba1337ba..f644839c1 100644
+--- a/field-marshal/crates/bot/src/onetick.rs
++++ b/field-marshal/crates/bot/src/onetick.rs
+@@ -555,6 +555,12 @@ impl Cache {
+         Some(Worth { v: f64::from_bits(v), floor: [(l >> 32) as i32, l as i32] })
+     }
+ 
++    /// The slots' memory, for a GPU that reads them in place: where it starts and how many
++    /// slots of 32 bytes (a slot: key-high ^ v, key-low ^ l.rotate_left(17) ^ v, v, l).
++    pub fn raw(&self) -> (*const u8, usize) {
++        (self.slots.as_ptr() as *const u8, self.slots.len())
++    }
++
+     pub fn put(&self, k: u128, w: Worth) {
+         let s = &self.slots[(k >> 64) as usize & self.mask];
+         let (v, l) = (w.v.to_bits(), (w.floor[0] as u32 as u64) << 32 | w.floor[1] as u32 as u64);
+diff --git a/field-marshal/crates/gpu/src/lib.rs b/field-marshal/crates/gpu/src/lib.rs
+index 735564cd0..af7f874a1 100644
+--- a/field-marshal/crates/gpu/src/lib.rs
++++ b/field-marshal/crates/gpu/src/lib.rs
+@@ -23,7 +23,7 @@ use victris_engine::{Engine, State, TickSummary};
+ 
+ pub mod pool;
+ 
+-pub const SHADER: &str = include_str!("step.metal");
++pub const SHADER: &str = concat!(include_str!("step.metal"), include_str!("two.metal"));
+ 
+ /// Shots in the air the GPU state holds (the engine holds 16).
+ pub const GP: usize = 8;
+@@ -251,6 +251,221 @@ const _: () = assert!(std::mem::size_of::<GState>() == 56 + 136 + 64 * GP + 48 *
+ const _: () = assert!(std::mem::size_of::<GOut>() == 56);
+ const _: () = assert!(MAX_ATTACKS == 4 && MAX_PADS == 8);
+ 
++// ---------------------------------------------------------------- two ticks left (two.metal)
++
++/// A table for the `two` kernel: the position, both turn lists in the turn buffer (ours: seat
++/// x), and where its cells start; `meta` as [`meta`].
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug)]
++pub struct GTab {
++    pub pos: u32,
++    pub a_off: u32,
++    pub nr: u32,
++    pub b_off: u32,
++    pub nc: u32,
++    pub cell_off: u32,
++    pub meta: u32,
++    pub pad: u32,
++}
++
++/// What a pair of a two-ticks-left table gives: the fingerprint and timers after the tick (as
++/// `GOut`), the gain `g`, and by `flags`: `C_HIT`: `v` and `l` are the one-tick cache's slot
++/// words (the worth's bits and its floors); `C_MISS`: the key was made and the cache does not
++/// have it (`v`, `l`: the key, high and low); `C_OVER`: the game ended in the tick; `C_NOKEY`:
++/// the key is the CPU's to make; `C_STEP`: the pair is the CPU's to play.
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
++pub struct GCell {
++    pub k_hi: u64,
++    pub k_lo: u64,
++    pub v: u64,
++    pub l: u64,
++    pub g: i32,
++    pub flags: u32,
++    pub c: [i16; 16],
++}
++
++pub const C_HIT: u32 = 1;
++pub const C_OVER: u32 = 2;
++pub const C_MISS: u32 = 4;
++pub const C_NOKEY: u32 = 8;
++pub const C_STEP: u32 = 16;
++
++impl GCell {
++    /// The cached one-tick worth: (v, floors).
++    pub fn worth(&self) -> (f64, [i32; 2]) {
++        (f64::from_bits(self.v), [(self.l >> 32) as i32, self.l as i32])
++    }
++    pub fn key(&self) -> u128 {
++        ((self.v as u128) << 64) | self.l as u128
++    }
++}
++
++/// A world's one-tick constants (`OneTick::new`) and where its second-tick sweeps start.
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug)]
++pub struct GOneW {
++    pub rules: u64,
++    pub map: u64,
++    pub shot: i32,
++    pub burst: i32,
++    pub fly: i32,
++    pub push: i32,
++    pub sw2_off: [i32; 4],
++}
++
++/// The open tiles a shot already in the air crosses in the tick after this one.
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug)]
++pub struct GSwept {
++    pub n: i32,
++    pub tx: [i16; SWT],
++    pub ty: [i16; SWT],
++}
++
++/// The second tick of a new shot's flight from (0, 0) in one direction, before any wall.
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug)]
++pub struct GSweep2 {
++    pub n: i32,
++    pub sa: i32,
++    pub tx: [i8; SWT],
++    pub ty: [i8; SWT],
++}
++
++const _: () = assert!(std::mem::size_of::<GTab>() == 32);
++const _: () = assert!(std::mem::size_of::<GCell>() == 72);
++const _: () = assert!(std::mem::size_of::<GOneW>() == 48);
++const _: () = assert!(std::mem::size_of::<GSwept>() == 4 + 4 * SWT);
++const _: () = assert!(std::mem::size_of::<GSweep2>() == 8 + 2 * SWT);
++
++struct Mix(u64, u64);
++impl Mix {
++    fn add(&mut self, x: i64) {
++        let x = x as u64;
++        self.0 = (self.0 ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
++        self.1 = (self.1.rotate_left(31) ^ x.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x1656_67B1_9E37_79F9);
++    }
++    fn text(&mut self, t: &str) {
++        for b in t.bytes() {
++            self.add(b as i64);
++        }
++    }
++}
++
++/// `OneTick::new`'s constants: the rules' and map's hashes, the most a powered shot and
++/// repulsor take, how far a shot flies in a tick and a push.
++pub fn one_consts(e: &Engine) -> GOneW {
++    let powered = |v: i32| match e.rules.pickups.as_ref().and_then(|p| p.power) {
++        Some(p) => (v as i64 * p.mul_num as i64).div_euclid(p.mul_den as i64) as i32,
++        None => v,
++    };
++    let dealt = |d: i32| (d - e.rules.armor).max(1);
++    let mut h = Mix(0x4528_21E6_38D0_1377, 0xBE54_66CF_34E9_0C6C);
++    h.text(&e.rules.hash);
++    h.add(e.rules.legacy_pickups as i64);
++    let rules = h.0 ^ h.1;
++    h.text(&e.map.name);
++    let map = h.0 ^ h.1;
++    let (mut shot, mut burst, mut fly, mut push) = (0, 0, 0, 0);
++    for a in &e.rules.attacks {
++        match a.kind {
++            AttackKind::Projectile { speed, .. } => {
++                shot = shot.max(powered(dealt(a.damage)));
++                fly = fly.max(speed.max(1));
++            }
++            AttackKind::Burst { push: p } => {
++                burst = burst.max(powered(dealt(a.damage)) + powered(e.rules.wall_slam_damage) + powered(e.rules.fighter_collision_damage));
++                push = push.max(p);
++            }
++            AttackKind::Area { .. } => {}
++        }
++    }
++    GOneW { rules, map, shot, burst, fly, push, sw2_off: [-1; 4] }
++}
++
++/// The second tick of a new shot's flight (`speed` tiles a tick, `max_travel` sub-tile units)
++/// for every aim within `SWD`: the tiles it crosses, by the engine's own `shot_tiles`, before
++/// walls (the GPU stops at the first wall, as `swept` does).
++pub fn sweep2_table(speed: i32, max_travel: i32) -> Vec<GSweep2> {
++    let mut out = vec![GSweep2 { n: -1, ..Default::default() }; (SWS * SWS) as usize];
++    let mut buf: victris_engine::geom::ShotBuf = RayBuf::new();
++    let sa = (speed as i64 * SUB).min(max_travel as i64);
++    if sa >= max_travel as i64 {
++        return out;
++    }
++    let to = (sa + speed as i64 * SUB).min(max_travel as i64);
++    for dy in -SWD..=SWD {
++        for dx in -SWD..=SWD {
++            if dx == 0 && dy == 0 {
++                continue;
++            }
++            let w = &mut out[((dy + SWD) * SWS + dx + SWD) as usize];
++            let ray = Ray::new([0, 0], [dx, dy]);
++            victris_engine::geom::shot_tiles(&ray, sa, to, &mut buf);
++            w.sa = sa as i32;
++            if buf.len > SWT || buf.as_slice().iter().any(|rt| rt.tile[0].abs() > 127 || rt.tile[1].abs() > 127) {
++                w.n = -1;
++                continue;
++            }
++            w.n = buf.len as i32;
++            for (k, rt) in buf.as_slice().iter().enumerate() {
++                w.tx[k] = rt.tile[0] as i8;
++                w.ty[k] = rt.tile[1] as i8;
++            }
++        }
++    }
++    out
++}
++
++fn proj_of(p: &GProj) -> Projectile {
++    Projectile {
++        id: p.id,
++        owner: p.owner as u8,
++        attack: p.attack as u8,
++        origin: [p.ox, p.oy],
++        target: [p.tx, p.ty],
++        traveled: p.traveled,
++        max_travel: p.max_travel,
++        pos: [p.px, p.py],
++        exact_pos: [p.ex, p.ey],
++        speed: p.speed,
++        damage: p.damage,
++        bounces_left: p.bounces_left,
++    }
++}
++
++/// The tiles a shot in the air crosses in the tick after this one, when nothing stops it in
++/// this one: the engine's `swept` of the shot as this tick leaves it.
++pub fn swept_next(e: &Engine, f: &GFlight) -> GSwept {
++    let mut out = GSwept { n: -1, ..Default::default() };
++    if f.n_open < 0 || f.kept == 0 {
++        return out;
++    }
++    let mut tiles = Vec::new();
++    victris_engine::step::swept(&e.map, &proj_of(&f.after), &mut tiles);
++    if tiles.len() > SWT || tiles.iter().any(|t| t[0].abs() > 30000 || t[1].abs() > 30000) {
++        return out;
++    }
++    out.n = tiles.len() as i32;
++    for (k, t) in tiles.iter().enumerate() {
++        out.tx[k] = t[0] as i16;
++        out.ty[k] = t[1] as i16;
++    }
++    out
++}
++
++/// As [`pack`], with the next tick's sweeps of the shots in the air (`swepts`: `GP`).
++pub fn pack2(e: &Engine, s: &State, g: &mut GState, flights: &mut [GFlight], swepts: &mut [GSwept]) -> bool {
++    if !pack(e, s, g, flights) {
++        return false;
++    }
++    for j in 0..s.n_projectiles as usize {
++        swepts[j] = swept_next(e, &flights[j]);
++    }
++    true
++}
++
+ /// `GReq::meta`: `r` ticks still to solve after this one (the fingerprint's horizon), our seat
+ /// `x` (whose hp lead `g` is), and the world (map and rules) from [`Gpu::world`].
+ #[inline]
+@@ -840,6 +1055,8 @@ extern "C" {
+     fn vgpu_commit(g: *mut c_void, slot: i32, n: u32, mode: u32) -> i32;
+     fn vgpu_wait(g: *mut c_void, slot: i32, gpu_ms: *mut f64) -> i32;
+     fn vgpu_ready(g: *mut c_void, slot: i32) -> i32;
++    fn vgpu_cache(g: *mut c_void, mem: *mut c_void, bytes: usize) -> i32;
++    fn vgpu_commit2(g: *mut c_void, slot: i32, n: u32, n_tabs: u32, mask: u32) -> i32;
+ }
+ 
+ /// Elsewhere there is no Metal: `Gpu::open` says so and nothing else is reached.
+@@ -867,6 +1084,12 @@ mod no_metal {
+     pub unsafe fn vgpu_ready(_g: *mut c_void, _slot: i32) -> i32 {
+         1
+     }
++    pub unsafe fn vgpu_cache(_g: *mut c_void, _mem: *mut c_void, _bytes: usize) -> i32 {
++        -1
++    }
++    pub unsafe fn vgpu_commit2(_g: *mut c_void, _slot: i32, _n: u32, _n_tabs: u32, _mask: u32) -> i32 {
++        -1
++    }
+ }
+ #[cfg(not(target_os = "macos"))]
+ use no_metal::*;
+@@ -883,6 +1106,12 @@ const B_OSTATES: i32 = 7;
+ const B_SUMS: i32 = 8;
+ const B_SWEEPS: i32 = 11;
+ const B_FLIGHTS: i32 = 12;
++const B_TABS: i32 = 13;
++const B_TURNS: i32 = 14;
++const B_CELLS: i32 = 15;
++const B_SWEPT: i32 = 16;
++const B_SWEEP2: i32 = 17;
++const B_ONEW: i32 = 18;
+ 
+ /// What a batch asks the GPU to write.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+@@ -905,6 +1134,10 @@ pub struct Gpu {
+     blocked: Vec<u8>,
+     los: Vec<u8>,
+     sweeps: Vec<GSweep>,
++    onews: Vec<GOneW>,
++    sweep2s: Vec<GSweep2>,
++    /// one-tick cache slots - 1 (0: no cache: every key comes back as a miss)
++    mask: u32,
+     busy: [bool; SLOTS],
+ }
+ 
+@@ -931,7 +1164,7 @@ impl Gpu {
+         let mut info = [0u32; 4];
+         unsafe { vgpu_info(h, name.as_mut_ptr() as *mut c_char, name.len(), info.as_mut_ptr()) };
+         let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+-        Ok(Gpu { h, name: String::from_utf8_lossy(&name[..end]).to_string(), info, keys: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), busy: [false; SLOTS] })
++        Ok(Gpu { h, name: String::from_utf8_lossy(&name[..end]).to_string(), info, keys: Vec::new(), rules: Vec::new(), walls: Vec::new(), blocked: Vec::new(), los: Vec::new(), sweeps: Vec::new(), onews: Vec::new(), sweep2s: Vec::new(), mask: 0, busy: [false; SLOTS] })
+     }
+ 
+     /// The world number of this engine's map and rules (its tables are sent to the GPU the
+@@ -956,6 +1189,7 @@ impl Gpu {
+         let (w, b, l) = map_tables(e);
+         let mut g = g_rules(e, self.walls.len() as i32, self.los.len() as i32)?;
+         g.sweep_off = [-1; 4];
++        let mut one = one_consts(e);
+         for (i, a) in e.rules.attacks.iter().enumerate() {
+             if let AttackKind::Projectile { range, speed, .. } = a.kind {
+                 let max_travel = match range {
+@@ -964,8 +1198,11 @@ impl Gpu {
+                 };
+                 g.sweep_off[i] = self.sweeps.len() as i32;
+                 self.sweeps.extend(sweep_table(speed, max_travel));
++                one.sw2_off[i] = self.sweep2s.len() as i32;
++                self.sweep2s.extend(sweep2_table(speed, max_travel));
+             }
+         }
++        self.onews.push(one);
+         self.walls.extend_from_slice(&w);
+         self.blocked.extend_from_slice(&b);
+         self.los.extend_from_slice(&l);
+@@ -976,6 +1213,10 @@ impl Gpu {
+             std::ptr::copy_nonoverlapping(self.rules.as_ptr(), p, self.rules.len());
+             let p = vgpu_buf(self.h, 0, B_SWEEPS, self.sweeps.len() * std::mem::size_of::<GSweep>()) as *mut GSweep;
+             std::ptr::copy_nonoverlapping(self.sweeps.as_ptr(), p, self.sweeps.len());
++            let p = vgpu_buf(self.h, 0, B_SWEEP2, self.sweep2s.len().max(1) * std::mem::size_of::<GSweep2>()) as *mut GSweep2;
++            std::ptr::copy_nonoverlapping(self.sweep2s.as_ptr(), p, self.sweep2s.len());
++            let p = vgpu_buf(self.h, 0, B_ONEW, self.onews.len() * std::mem::size_of::<GOneW>()) as *mut GOneW;
++            std::ptr::copy_nonoverlapping(self.onews.as_ptr(), p, self.onews.len());
+             for (which, v) in [(B_WALLS, &self.walls), (B_BLOCKED, &self.blocked), (B_LOS, &self.los)] {
+                 let p = vgpu_buf(self.h, 0, which, v.len()) as *mut u8;
+                 std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
+@@ -1051,6 +1292,50 @@ impl Gpu {
+         self.buf::<GSum>(slot, B_SUMS, n)
+     }
+ 
++    /// The one-tick cache the `two` kernel looks keys up in: `slots` slots of 32 bytes at
++    /// `mem` (page-aligned, a whole number of 16 KB pages, a power of two slots), read in place
++    /// while the caller keeps writing it. Call before any batch.
++    pub fn set_cache(&mut self, mem: *const u8, slots: usize) -> Result<(), String> {
++        let bytes = slots * 32;
++        if slots == 0 || !slots.is_power_of_two() || slots > 1 << 32 || mem as usize % 16384 != 0 || bytes % 16384 != 0 {
++            return Err(format!("cache at {mem:p}, {bytes} bytes: not whole pages"));
++        }
++        if unsafe { vgpu_cache(self.h, mem as *mut c_void, bytes) } != 0 {
++            return Err("the GPU cannot take the cache's memory".into());
++        }
++        self.mask = (slots - 1) as u32;
++        Ok(())
++    }
++
++    /// Room in `slot` for a `two` batch: positions (with their flights and next sweeps), tables
++    /// and turns, to be filled in place.
++    #[allow(clippy::type_complexity)]
++    pub fn two_inputs(&mut self, slot: usize, n_states: usize, n_tabs: usize, n_turns: usize) -> (&mut [GState], &mut [GFlight], &mut [GSwept], &mut [GTab], &mut [u32]) {
++        assert!(!self.busy[slot]);
++        let s = self.buf::<GState>(slot, B_STATES, n_states) as *mut [GState];
++        let f = self.buf::<GFlight>(slot, B_FLIGHTS, n_states * GP) as *mut [GFlight];
++        let w = self.buf::<GSwept>(slot, B_SWEPT, n_states * GP) as *mut [GSwept];
++        let t = self.buf::<GTab>(slot, B_TABS, n_tabs) as *mut [GTab];
++        let q = self.buf::<u32>(slot, B_TURNS, n_turns);
++        (unsafe { &mut *s }, unsafe { &mut *f }, unsafe { &mut *w }, unsafe { &mut *t }, q)
++    }
++
++    /// Starts the `two` kernel on `n` cells of the first `n_tabs` tables of `slot`.
++    pub fn commit_two(&mut self, slot: usize, n: usize, n_tabs: usize) -> Result<(), String> {
++        assert!(!self.busy[slot]);
++        self.buf::<GCell>(slot, B_CELLS, n);
++        let rc = unsafe { vgpu_commit2(self.h, slot as i32, n as u32, n_tabs as u32, self.mask) };
++        if rc != 0 {
++            return Err(format!("commit (two) failed ({rc})"));
++        }
++        self.busy[slot] = n > 0;
++        Ok(())
++    }
++
++    pub fn cells(&mut self, slot: usize, n: usize) -> &[GCell] {
++        self.buf::<GCell>(slot, B_CELLS, n)
++    }
++
+     /// One batch, start to end: the outputs (and in `Full` mode the states and summaries).
+     /// `flights`: `GP` for each state (see [`pack`]).
+     pub fn run(&mut self, slot: usize, states: &[GState], flights: &[GFlight], reqs: &[GReq], mode: Mode) -> Result<(Vec<GOut>, Vec<GState>, Vec<GSum>), String> {
+diff --git a/field-marshal/crates/gpu/src/pool.rs b/field-marshal/crates/gpu/src/pool.rs
+index 64f8a0672..12971415f 100644
+--- a/field-marshal/crates/gpu/src/pool.rs
++++ b/field-marshal/crates/gpu/src/pool.rs
+@@ -20,6 +20,8 @@ const DEPTH: usize = 2;
+ struct Answer {
+     ready: AtomicBool,
+     out: Mutex<Vec<GOut>>,
++    /// a two-ticks-left job's answers
++    cells: Mutex<Vec<GCell>>,
+     /// the thread waiting for it (woken by itself, not with every other waiting thread)
+     thread: std::thread::Thread,
+ }
+@@ -28,6 +30,8 @@ struct Answer {
+ struct Sub {
+     g: GState,
+     fl: [GFlight; GP],
++    /// (two-ticks-left jobs) the next tick's sweeps of the shots in the air
++    sw: [GSwept; GP],
+     meta: u32,
+     x: usize,
+     ours: Vec<u32>,
+@@ -39,6 +43,18 @@ struct Job {
+     answer: Arc<Answer>,
+     subs: Vec<Sub>,
+     n_pairs: usize,
++    /// the `two` kernel (two ticks left: tick, key, lookup) instead of `pairs`
++    two: bool,
++}
++
++/// A table for `Pool::two`: every pair of `ours` (seat `x`) against `theirs` from `s` played one
++/// tick, its fingerprint `r` ticks deep, and the one-tick game it leads to looked up.
++pub struct TwoTable<'a> {
++    pub s: &'a State,
++    pub x: usize,
++    pub r: u32,
++    pub ours: &'a [RawTurn],
++    pub theirs: &'a [RawTurn],
+ }
+ 
+ /// A table for `Pool::tables`: every pair of `ours` (seat `x`) against `theirs` from `s`, the
+@@ -98,8 +114,17 @@ impl Pool {
+ 
+     /// As `start`, with `depth` batches on the GPU at once (1 to `SLOTS`).
+     pub fn start_deep(tg: u32, max_pairs: usize, depth: usize) -> Result<Pool, String> {
++        Pool::start_two(tg, max_pairs, depth, None)
++    }
++
++    /// As `start_deep`, with the one-tick cache (`mem`, slots; see `Gpu::set_cache`) the `two`
++    /// kernel looks keys up in. The cache must outlive the pool.
++    pub fn start_two(tg: u32, max_pairs: usize, depth: usize, cache: Option<(*const u8, usize)>) -> Result<Pool, String> {
+         let depth = depth.clamp(1, SLOTS);
+-        let gpu = Gpu::open(tg)?;
++        let mut gpu = Gpu::open(tg)?;
++        if let Some((mem, slots)) = cache {
++            gpu.set_cache(mem, slots)?;
++        }
+         let name = gpu.name.clone();
+         let sh = Arc::new(Sync {
+             m: Mutex::new(Shared { pending: VecDeque::new(), next: 1, world_req: Vec::new(), world_done: HashMap::new(), worlds: HashMap::new(), stats: PoolStats::default() }),
+@@ -184,17 +209,17 @@ impl Pool {
+             let n = po.len() * pt.len();
+             where_.push(Some(n_pairs..n_pairs + n));
+             n_pairs += n;
+-            subs.push(Sub { g, fl, meta: meta(t.r, t.x, world) | if t.lead_only { LEAD_ONLY } else { 0 }, x: t.x, ours: po, theirs: pt });
++            subs.push(Sub { g, fl, sw: [GSwept::default(); GP], meta: meta(t.r, t.x, world) | if t.lead_only { LEAD_ONLY } else { 0 }, x: t.x, ours: po, theirs: pt });
+         }
+         out.clear();
+         if subs.is_empty() {
+             return where_;
+         }
+-        let answer = Arc::new(Answer { ready: AtomicBool::new(false), out: Mutex::new(Vec::new()), thread: std::thread::current() });
++        let answer = Arc::new(Answer { ready: AtomicBool::new(false), out: Mutex::new(Vec::new()), cells: Mutex::new(Vec::new()), thread: std::thread::current() });
+         let sh = &*self.sh;
+         {
+             let mut st = sh.m.lock().unwrap();
+-            st.pending.push_back(Job { answer: answer.clone(), subs, n_pairs });
++            st.pending.push_back(Job { answer: answer.clone(), subs, n_pairs, two: false });
+             sh.backlog.fetch_add(n_pairs, Ordering::SeqCst);
+             sh.waiting.fetch_add(1, Ordering::SeqCst);
+         }
+@@ -206,6 +231,52 @@ impl Pool {
+         where_
+     }
+ 
++    /// Several two-ticks-left tables in one trip (see [`TwoTable`]), their cells one after
++    /// another in `out`, row by row: for each table the range of its cells, or None when it does
++    /// not fit the GPU (not played). What each cell holds is in its flags (see [`GCell`]).
++    pub fn two(&self, e: &Engine, world: u32, tabs: &[TwoTable], out: &mut Vec<GCell>) -> Vec<Option<std::ops::Range<usize>>> {
++        let mut subs = Vec::with_capacity(tabs.len());
++        let mut where_ = Vec::with_capacity(tabs.len());
++        let mut n_pairs = 0usize;
++        for t in tabs {
++            let mut g = GState::default();
++            let mut fl = [GFlight::default(); GP];
++            let mut sw = [GSwept::default(); GP];
++            if t.ours.is_empty() || t.theirs.is_empty() || t.s.result.is_some() || !pack2(e, t.s, &mut g, &mut fl, &mut sw) {
++                where_.push(None);
++                continue;
++            }
++            let po: Option<Vec<u32>> = t.ours.iter().map(|m| m.pack()).collect();
++            let pt: Option<Vec<u32>> = t.theirs.iter().map(|m| m.pack()).collect();
++            let (Some(po), Some(pt)) = (po, pt) else {
++                where_.push(None);
++                continue;
++            };
++            let n = po.len() * pt.len();
++            where_.push(Some(n_pairs..n_pairs + n));
++            n_pairs += n;
++            subs.push(Sub { g, fl, sw, meta: meta(t.r, t.x, world), x: t.x, ours: po, theirs: pt });
++        }
++        out.clear();
++        if subs.is_empty() {
++            return where_;
++        }
++        let answer = Arc::new(Answer { ready: AtomicBool::new(false), out: Mutex::new(Vec::new()), cells: Mutex::new(Vec::new()), thread: std::thread::current() });
++        let sh = &*self.sh;
++        {
++            let mut st = sh.m.lock().unwrap();
++            st.pending.push_back(Job { answer: answer.clone(), subs, n_pairs, two: true });
++            sh.backlog.fetch_add(n_pairs, Ordering::SeqCst);
++            sh.waiting.fetch_add(1, Ordering::SeqCst);
++        }
++        sh.work.notify_one();
++        while !answer.ready.load(Ordering::Acquire) {
++            std::thread::park();
++        }
++        *out = std::mem::take(&mut *answer.cells.lock().unwrap());
++        where_
++    }
++
+     /// Pairs handed over that the GPU has not started on: how far behind it is.
+     pub fn backlog(&self) -> usize {
+         self.sh.backlog.load(Ordering::Relaxed)
+@@ -229,8 +300,9 @@ impl Drop for Pool {
+     }
+ }
+ 
+-/// A batch on the GPU: its slot and (answer, first output, pairs) of each job.
+-type Flight = (usize, Vec<(Arc<Answer>, usize, usize)>);
++/// A batch on the GPU: its slot, (answer, first output, pairs) of each job, and whether it is a
++/// `two` batch.
++type Flight = (usize, Vec<(Arc<Answer>, usize, usize)>, bool);
+ 
+ /// The pool's thread: start a batch whenever tables wait and a slot is free, else hand back
+ /// the oldest batch on the GPU (waiting for it), else sleep until a table comes.
+@@ -243,11 +315,12 @@ fn run(mut gpu: Gpu, sh: Arc<Sync>, max_pairs: usize, depth: usize) {
+                 let mut st = sh.m.lock().unwrap();
+                 // world tables only while the GPU is idle (they change shared buffers)
+                 let worlds = if inflight.is_empty() { std::mem::take(&mut st.world_req) } else { Vec::new() };
+-                // the oldest tables first, up to the batch's size
++                // the oldest tables first, up to the batch's size, all of one kernel
+                 let (mut k, mut n) = (0usize, 0usize);
++                let kind = st.pending.front().map(|j| j.two).unwrap_or(false);
+                 while k < st.pending.len() {
+                     let np = st.pending[k].n_pairs;
+-                    if k > 0 && n + np > max_pairs {
++                    if k > 0 && (n + np > max_pairs || st.pending[k].two != kind) {
+                         break;
+                     }
+                     n += np;
+@@ -273,8 +346,8 @@ fn run(mut gpu: Gpu, sh: Arc<Sync>, max_pairs: usize, depth: usize) {
+             }
+         }
+         // the oldest batch first (the GPU's queue runs them in order)
+-        if let Some((s0, index)) = inflight.pop_front() {
+-            finish(&mut gpu, &sh, s0, index);
++        if let Some((s0, index, two)) = inflight.pop_front() {
++            finish(&mut gpu, &sh, s0, index, two);
+             free.push(s0);
+             continue;
+         }
+@@ -293,6 +366,33 @@ fn start(gpu: &mut Gpu, slot: usize, jobs: Vec<Job>) -> Flight {
+     let n_pairs: usize = jobs.iter().map(|j| j.n_pairs).sum();
+     let n_pos: usize = jobs.iter().map(|j| j.subs.len()).sum();
+     let mut index = Vec::with_capacity(jobs.len());
++    if jobs[0].two {
++        let n_turns: usize = jobs.iter().flat_map(|j| j.subs.iter()).map(|s| s.ours.len() + s.theirs.len()).sum();
++        {
++            let (states, flights, swepts, tabs, turns) = gpu.two_inputs(slot, n_pos, n_pos, n_turns);
++            let (mut q, mut k, mut u) = (0usize, 0usize, 0usize);
++            for j in &jobs {
++                let first = q;
++                for sub in &j.subs {
++                    states[k] = sub.g;
++                    flights[k * GP..(k + 1) * GP].copy_from_slice(&sub.fl);
++                    swepts[k * GP..(k + 1) * GP].copy_from_slice(&sub.sw);
++                    let a_off = u;
++                    turns[u..u + sub.ours.len()].copy_from_slice(&sub.ours);
++                    u += sub.ours.len();
++                    let b_off = u;
++                    turns[u..u + sub.theirs.len()].copy_from_slice(&sub.theirs);
++                    u += sub.theirs.len();
++                    tabs[k] = GTab { pos: k as u32, a_off: a_off as u32, nr: sub.ours.len() as u32, b_off: b_off as u32, nc: sub.theirs.len() as u32, cell_off: q as u32, meta: sub.meta, pad: 0 };
++                    q += sub.ours.len() * sub.theirs.len();
++                    k += 1;
++                }
++                index.push((j.answer.clone(), first, q - first));
++            }
++        }
++        gpu.commit_two(slot, n_pairs, n_pos).expect("GPU commit (two)");
++        return (slot, index, true);
++    }
+     {
+         let (states, flights, reqs) = gpu.inputs(slot, n_pos, n_pairs);
+         let (mut q, mut k) = (0usize, 0usize);
+@@ -314,19 +414,30 @@ fn start(gpu: &mut Gpu, slot: usize, jobs: Vec<Job>) -> Flight {
+         }
+     }
+     gpu.commit(slot, n_pairs, Mode::Pairs).expect("GPU commit");
+-    (slot, index)
++    (slot, index, false)
+ }
+ 
+ /// Hands each job of an ended batch its answers.
+-fn finish(gpu: &mut Gpu, sh: &Sync, s0: usize, index: Vec<(Arc<Answer>, usize, usize)>) {
++fn finish(gpu: &mut Gpu, sh: &Sync, s0: usize, index: Vec<(Arc<Answer>, usize, usize)>, two: bool) {
+     let ms = gpu.wait(s0).expect("GPU batch");
+     let total: usize = index.iter().map(|k| k.2).sum();
+-    let outs = gpu.outs(s0, total);
+-    let flagged = outs.iter().filter(|o| o.flags != 0).count() as u64;
+-    for (a, first, n) in &index {
+-        *a.out.lock().unwrap() = outs[*first..*first + *n].to_vec();
+-        a.ready.store(true, Ordering::Release);
+-        a.thread.unpark();
++    let flagged;
++    if two {
++        let cells = gpu.cells(s0, total);
++        flagged = cells.iter().filter(|o| o.flags & (C_STEP | C_NOKEY) != 0).count() as u64;
++        for (a, first, n) in &index {
++            *a.cells.lock().unwrap() = cells[*first..*first + *n].to_vec();
++            a.ready.store(true, Ordering::Release);
++            a.thread.unpark();
++        }
++    } else {
++        let outs = gpu.outs(s0, total);
++        flagged = outs.iter().filter(|o| o.flags != 0).count() as u64;
++        for (a, first, n) in &index {
++            *a.out.lock().unwrap() = outs[*first..*first + *n].to_vec();
++            a.ready.store(true, Ordering::Release);
++            a.thread.unpark();
++        }
+     }
+     let mut st = sh.m.lock().unwrap();
+     st.stats.batches += 1;
+diff --git a/field-marshal/crates/gpu/src/shim.m b/field-marshal/crates/gpu/src/shim.m
+index 8c7d9563b..f7d24b700 100644
+--- a/field-marshal/crates/gpu/src/shim.m
++++ b/field-marshal/crates/gpu/src/shim.m
+@@ -8,14 +8,16 @@
+ #include <string.h>
+ 
+ #define NSLOTS 8
+-#define NBUF 13
+-// buffers shared by every slot: the world tables (0-3) and the shot sweeps (11)
+-static inline int shared_buf(int w) { return w < 4 || w == 11; }
++#define NBUF 21
++// buffers shared by every slot: the world tables (0-3), the shot sweeps (11), the second-tick
++// sweeps (17), the one-tick constants (18) and the one-tick cache (19)
++static inline int shared_buf(int w) { return w < 4 || w == 11 || w == 17 || w == 18 || w == 19; }
+ 
+ @interface VGpu : NSObject
+ @property(strong) id<MTLDevice> dev;
+ @property(strong) id<MTLCommandQueue> queue;
+ @property(strong) id<MTLComputePipelineState> pso;
++@property(strong) id<MTLComputePipelineState> pso2;
+ @end
+ 
+ @implementation VGpu {
+@@ -59,6 +61,15 @@ static void put_err(char* err, size_t len, NSString* s) {
+             return NULL;
+         }
+         VGpu* g = [VGpu new];
++        // the two-ticks-left kernel, when the source has it
++        id<MTLFunction> fn2 = [lib newFunctionWithName:@"two"];
++        if (fn2) {
++            g.pso2 = [dev newComputePipelineStateWithFunction:fn2 error:&e];
++            if (!g.pso2) {
++                put_err(err, errlen, e ? [e description] : @"pipeline (two) failed");
++                return NULL;
++            }
++        }
+         g.dev = dev;
+         g.queue = [dev newCommandQueue];
+         g.pso = pso;
+@@ -88,6 +99,16 @@ void vgpu_info(void* p, char* name, size_t len, uint32_t* info) {
+     info[3] = (uint32_t)g.pso.staticThreadgroupMemoryLength;
+ }
+ 
++// The one-tick cache: the caller's own memory (page-aligned, a whole number of pages), which
++// the GPU reads in place while the caller keeps writing it. 0 when it is taken.
++int vgpu_cache(void* p, void* mem, size_t bytes) {
++    VGpu* g = (__bridge VGpu*)p;
++    id<MTLBuffer> b = [g.dev newBufferWithBytesNoCopy:mem length:bytes options:MTLResourceStorageModeShared deallocator:nil];
++    if (!b) return -1;
++    g->bufs[0][19] = b;
++    return 0;
++}
++
+ // The buffer `which` of `slot`, at least `bytes` long; its old content is kept when it grows.
+ // Buffers 0 to 3 (rules, walls, blocked steps, sight) are shared by every slot.
+ void* vgpu_buf(void* p, int slot, int which, size_t bytes) {
+@@ -116,7 +137,7 @@ int vgpu_commit(void* p, int slot, uint32_t n, uint32_t mode) {
+         id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+         [enc setComputePipelineState:g.pso];
+-        for (int w = 0; w < NBUF; w++) {
++        for (int w = 0; w < 13; w++) {
+             if (w == 9 || w == 10) continue;
+             int s = shared_buf(w) ? 0 : slot;
+             id<MTLBuffer> b = g->bufs[s][w];
+@@ -136,6 +157,38 @@ int vgpu_commit(void* p, int slot, uint32_t n, uint32_t mode) {
+     return 0;
+ }
+ 
++// The two-ticks-left kernel on `n` cells of `n_tabs` tables (buffers 0-4, 11-19; constants at 20).
++int vgpu_commit2(void* p, int slot, uint32_t n, uint32_t n_tabs, uint32_t mask) {
++    VGpu* g = (__bridge VGpu*)p;
++    if (slot < 0 || slot >= NSLOTS || g->pending[slot] || !g.pso2) return -1;
++    if (n == 0) return 0;
++    @autoreleasepool {
++        id<MTLCommandBuffer> cb = [g.queue commandBufferWithUnretainedReferences];
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        [enc setComputePipelineState:g.pso2];
++        int ws[] = {0, 1, 2, 3, 4, 11, 12, 13, 14, 15, 16, 17, 18, 19};
++        for (int k = 0; k < (int)(sizeof(ws) / sizeof(ws[0])); k++) {
++            int w = ws[k];
++            int s = shared_buf(w) ? 0 : slot;
++            id<MTLBuffer> b = g->bufs[s][w];
++            if (!b) {
++                vgpu_buf(p, slot, w, 16);
++                b = g->bufs[s][w];
++            }
++            [enc setBuffer:b offset:0 atIndex:w];
++        }
++        uint32_t k4[4] = {n, n_tabs, mask, g->bufs[0][19] != nil && g->bufs[0][19].length > 32 ? 1u : 0u};
++        [enc setBytes:k4 length:16 atIndex:20];
++        uint32_t tg = g->tg;
++        if (tg > g.pso2.maxTotalThreadsPerThreadgroup) tg = (uint32_t)g.pso2.maxTotalThreadsPerThreadgroup;
++        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
++        [enc endEncoding];
++        [cb commit];
++        g->pending[slot] = cb;
++    }
++    return 0;
++}
++
+ // 1 when the slot has no batch on the GPU or its batch has ended (no waiting).
+ int vgpu_ready(void* p, int slot) {
+     VGpu* g = (__bridge VGpu*)p;
+diff --git a/field-marshal/crates/gpu/src/two.metal b/field-marshal/crates/gpu/src/two.metal
+new file mode 100644
+index 000000000..50fb81609
+--- /dev/null
++++ b/field-marshal/crates/gpu/src/two.metal
+@@ -0,0 +1,446 @@
++
++// ================================================================ two ticks left
++//
++// The `two` kernel: every pair of a table with two ticks left is played one tick (`step`), and
++// the position it leads to is looked up in the solver's table of one-tick games: the key is
++// grow3's `OneTick::key` (crates/bot/src/onetick.rs) ported line by line, and the table is the
++// solver's own `onetick::Cache`, whose memory the GPU reads directly while the CPU keeps
++// writing into it. A slot is checked as the CPU checks it (key mixed with the answer), so a
++// slot half written gives no answer, never a wrong one.
++//
++// Shots in the air after the tick need the tiles they cross in the next tick: the host works
++// those out for shots already flying (`GSwept`, by the engine's own `swept`), and for shots
++// fired this tick the second tick of their flight comes from a table (`GSweep2`); a shot that
++// turned off a wall this tick starts again from the first-tick table. Whatever this port does
++// not hold comes back flagged, never guessed.
++
++// what a cell gives (flags)
++constant uint C_HIT = 1;   // looked up: v and l are the one-tick game after the tick
++constant uint C_OVER = 2;  // the game ended in this tick: worth nothing beyond the gain
++constant uint C_MISS = 4;  // the key was made but the table does not have it
++constant uint C_NOKEY = 8; // the key could not be made here: the CPU makes it
++constant uint C_STEP = 16; // the tick could not be played here: the CPU plays the pair
++
++struct GTab {
++    uint pos;   // index into the batch's states
++    uint a_off; // our turns (seat x) in the turn buffer
++    uint nr;
++    uint b_off; // theirs
++    uint nc;
++    uint cell_off;
++    uint meta;  // as GReq::meta: bits 0-7 r of the fingerprint, bit 8 our seat, 9-15 world
++    uint pad;
++};
++
++struct GCell {
++    ulong k_hi; // grow3's parts(state after, r)
++    ulong k_lo;
++    ulong v;    // the one-tick worth's bits, as the cache holds them
++    ulong l;    // the floors, as the cache holds them
++    int g;
++    uint flags;
++    short c[16];
++};
++
++// a world's one-tick constants (OneTick::new)
++struct GOneW {
++    ulong rules;
++    ulong map;
++    int shot, burst, fly, push;
++    int sw2_off[NATK];
++};
++
++// the open tiles a shot already in the air crosses in the tick after this one (absolute)
++struct GSwept {
++    int n; // -1: more than this holds
++    short tx[SWT];
++    short ty[SWT];
++};
++
++// the second tick of a new shot's flight from (0, 0) in one direction, before walls
++struct GSweep2 {
++    int n;  // -1: more than this holds
++    int sa; // travel at the start of the second tick
++    char tx[SWT];
++    char ty[SWT];
++};
++
++struct TwoK {
++    uint n;      // cells
++    uint n_tabs;
++    uint mask;   // cache slots - 1
++    uint has_cache;
++};
++
++static_assert(sizeof(GTab) == 32, "GTab");
++static_assert(sizeof(GCell) == 72, "GCell");
++static_assert(sizeof(GOneW) == 48, "GOneW");
++static_assert(sizeof(GSwept) == 4 + 4 * SWT, "GSwept");
++static_assert(sizeof(GSweep2) == 8 + 2 * SWT, "GSweep2");
++
++struct Mix {
++    ulong a, b;
++};
++inline void madd(thread Mix& h, long xv) {
++    ulong x = (ulong)xv;
++    h.a = rotl((h.a ^ x) * 0x9E3779B97F4A7C15UL, 29);
++    h.b = (rotl(h.b, 31) ^ (x * 0xC2B2AE3D27D4EB4FUL)) * 0x165667B19E3779F9UL;
++}
++
++inline int powered1(constant GRules* R, int v) {
++    if (!R->pickups_on || !R->has_power) return v;
++    return (int)ldiv_e((long)v * (long)R->power_num, (long)R->power_den);
++}
++inline int dealt1(constant GRules* R, int damage) { return imax_(damage - R->armor, 1); }
++
++inline bool ready1(thread const GFighter& f, constant GRules* R, bool burst) {
++    if (f.state != IDLE) return false;
++    for (int j = 0; j < R->n_attacks; j++) {
++        if (f.cd_attack[j] <= 0) {
++            int k = R->atk_kind[j];
++            if (k == K_PROJ && !burst) return true;
++            if (k == K_BURST && burst) return true;
++        }
++    }
++    return false;
++}
++
++inline bool proj_eq(thread const GProj& a, device const GProj& b) {
++    return a.id == b.id && a.owner == b.owner && a.attack == b.attack && a.ox == b.ox && a.oy == b.oy && a.tx == b.tx && a.ty == b.ty && a.traveled == b.traveled && a.max_travel == b.max_travel && a.px == b.px && a.py == b.py && a.ex == b.ex && a.ey == b.ey && a.speed == b.speed && a.damage == b.damage && a.bounces_left == b.bounces_left;
++}
++
++// The open tiles shot `p` of the state after the tick crosses in the next tick (the engine's
++// `swept`), into tx/ty; their count, or -1 when this port cannot say.
++inline int swept2(thread Ctx& c, thread const GProj& p, device const GState& in, device const GSwept* sw, device const GOneW& W, device const GSweep2* sweep2s, thread int* tx, thread int* ty) {
++    int np_in = c.n_in;
++    for (int j = 0; j < np_in; j++) {
++        if (in.p[j].id != p.id) continue;
++        // a shot that was in the air before: only as the host's flight left it
++        if (!c.flights[j].kept || !proj_eq(p, c.flights[j].after)) return -1;
++        device const GSwept& w = sw[j];
++        if (w.n < 0) return -1;
++        for (int k = 0; k < w.n; k++) {
++            tx[k] = (int)w.tx[k];
++            ty[k] = (int)w.ty[k];
++        }
++        return w.n;
++    }
++    // fired this tick
++    int ddx = p.tx - p.ox, ddy = p.ty - p.oy;
++    if (iabs_(ddx) > SWD || iabs_(ddy) > SWD || p.attack < 0 || p.attack >= NATK) return -1;
++    int idx = (ddy + SWD) * SWS + (ddx + SWD);
++    int n = 0;
++    if (p.traveled == 0) {
++        // turned off a wall this tick: its flight starts again
++        int off = c.R->sweep_off[p.attack];
++        if (off < 0) return -1;
++        device const GSweep& w = c.sweeps[off + idx];
++        long full = (long)p.speed * SUB;
++        if (w.n < 0 || (long)w.sb != full || (long)p.max_travel < full) return -1;
++        for (int k = 0; k < w.n; k++) {
++            int x = p.ox + (int)w.tx[k], y = p.oy + (int)w.ty[k];
++            if (is_wall(c, x, y)) break;
++            tx[n] = x;
++            ty[n] = y;
++            n++;
++        }
++        return n;
++    }
++    int off = W.sw2_off[p.attack];
++    if (off < 0) return -1;
++    device const GSweep2& w = sweep2s[off + idx];
++    if (w.n < 0 || p.traveled != w.sa) return -1;
++    for (int k = 0; k < w.n; k++) {
++        int x = p.ox + (int)w.tx[k], y = p.oy + (int)w.ty[k];
++        if (is_wall(c, x, y)) break;
++        tx[n] = x;
++        ty[n] = y;
++        n++;
++    }
++    return n;
++}
++
++// lexicographic order of two shot lists (the Rust Vec<i64> order)
++inline bool shot_less(thread const long* a, int na, thread const long* b, int nb) {
++    int m = imin_(na, nb);
++    for (int k = 0; k < m; k++) {
++        if (a[k] != b[k]) return a[k] < b[k];
++    }
++    return na < nb;
++}
++
++// OneTick::key of the state in c.s, seen from fighter x. False when this port cannot make it.
++inline bool onekey(thread Ctx& c, int x, device const GState& in, device const GSwept* sw, device const GOneW& W, device const GSweep2* sweep2s, thread ulong& khi, thread ulong& klo) {
++    constant GRules* R = c.R;
++    thread const GState& s = c.s;
++    int own[2];
++    for (int i = 0; i < 2; i++) {
++        thread const GFighter& f = s.f[i];
++        own[i] = f.state != IDLE ? 0 : (f.cd_dash <= 0 ? imax_(R->dash_distance, 1) : (f.cd_move <= 0 ? 1 : 0));
++    }
++    int apart = cheb(s.f[0].px, s.f[0].py, s.f[1].px, s.f[1].py);
++    bool meet = apart <= own[0] + own[1] + 1;
++    bool burst[2] = {ready1(s.f[0], R, true) && meet, ready1(s.f[1], R, true) && meet};
++    int far[2] = {own[0] + (burst[1] ? W.push : 0), own[1] + (burst[0] ? W.push : 0)};
++    bool near = apart <= far[0] + far[1] + W.fly + 1;
++    bool gun[2] = {ready1(s.f[0], R, false) && near, ready1(s.f[1], R, false) && near};
++    Mix h = {0x5BD1E9959D1CA3E5UL ^ W.rules, 0x27D4EB2F165667C5UL};
++    madd(h, (long)x);
++    if (meet || gun[0] || gun[1]) {
++        int ax = s.f[x].px, ay = s.f[x].py, bx = s.f[1 - x].px, by = s.f[1 - x].py;
++        madd(h, (long)(bx - ax));
++        madd(h, (long)(by - ay));
++        if (gun[0] || gun[1]) {
++            bool see = cheb(s.f[0].px, s.f[0].py, s.f[1].px, s.f[1].py) <= R->sight_radius && has_los(c, s.f[0].px, s.f[0].py, s.f[1].px, s.f[1].py);
++            if (c.flags != 0) return false;
++            if (!see) {
++                madd(h, (long)W.map);
++                madd(h, (long)ax);
++                madd(h, (long)ay);
++            }
++        }
++    } else {
++        madd(h, (long)(-9223372036854775807L - 1));
++    }
++    int heal = (R->pickups_on && R->has_health) ? R->health_amount : 0;
++    for (int ii = 0; ii < 2; ii++) {
++        int i = ii == 0 ? x : 1 - x;
++        int o = 1 - i;
++        thread const GFighter& f = s.f[i];
++        bool idle = f.state == IDLE;
++        long bits = (long)(idle && f.cd_move <= 0) | ((long)(idle && f.cd_dash <= 0) << 1) | ((long)burst[i] << 2) | ((long)gun[i] << 3) | ((long)(f.invulnerable != 0) << 4);
++        madd(h, bits);
++        int r = far[i];
++        int most = 0;
++        // shots in the air: the tiles they cross this tick that it can stand on
++        long shots[GP][SWT + 1];
++        int ns[GP];
++        int nshots = 0;
++        for (int j = 0; j < s.n_proj; j++) {
++            thread const GProj& p = s.p[j];
++            if (p.owner != o) continue;
++            int tx[SWT], ty[SWT];
++            int n = swept2(c, p, in, sw, W, sweep2s, tx, ty);
++            if (n < 0) return false;
++            int m = 0;
++            long on[SWT + 1];
++            for (int k = 0; k < n; k++) {
++                if (cheb(tx[k], ty[k], f.px, f.py) <= r) {
++                    on[m++] = (long)((tx[k] - f.px) * 64 + ty[k] - f.py);
++                }
++            }
++            if (m == 0) continue;
++            // sort (insertion: at most SWT)
++            for (int a = 1; a < m; a++) {
++                long v = on[a];
++                int b = a - 1;
++                while (b >= 0 && on[b] > v) {
++                    on[b + 1] = on[b];
++                    b--;
++                }
++                on[b + 1] = v;
++            }
++            on[m++] = (long)p.damage;
++            most += powered1(R, dealt1(R, p.damage));
++            for (int k = 0; k < m; k++) shots[nshots][k] = on[k];
++            ns[nshots] = m;
++            nshots++;
++        }
++        // sort the lists (insertion, by index)
++        int ord[GP];
++        for (int a = 0; a < nshots; a++) ord[a] = a;
++        for (int a = 1; a < nshots; a++) {
++            int v = ord[a];
++            int b = a - 1;
++            while (b >= 0 && shot_less(shots[v], ns[v], shots[ord[b]], ns[ord[b]])) {
++                ord[b + 1] = ord[b];
++                b--;
++            }
++            ord[b + 1] = v;
++        }
++        madd(h, (long)nshots);
++        for (int a = 0; a < nshots; a++) {
++            int q = ord[a];
++            madd(h, (long)ns[q]);
++            for (int k = 0; k < ns[q]; k++) madd(h, shots[q][k]);
++        }
++        // the frosts that go off this tick near it, in the state's order
++        int bl[GA];
++        int nb = 0;
++        for (int j = 0; j < s.n_areas; j++) {
++            thread const GArea& a = s.a[j];
++            if (a.owner == o && a.explodes == s.tick && cheb(a.px, a.py, f.px, f.py) <= r + a.radius) bl[nb++] = j;
++        }
++        int wide = r + (gun[i] ? W.fly : 0);
++        madd(h, (long)(r * 64 + wide));
++        int pads = 0;
++        bool outside = false;
++        for (int dy = -wide; dy <= wide; dy++) {
++            for (int dx = -wide; dx <= wide; dx++) {
++                int px = f.px + dx, py = f.py + dy;
++                long code = is_wall(c, px, py) ? 1 : 0;
++                if (code == 0 && imax_(iabs_(dx), iabs_(dy)) <= r) {
++                    if (cheb(px, py, R->cx, R->cy) > s.zone_radius) {
++                        code |= 2;
++                        outside = true;
++                    }
++                    for (int k = 0; k < R->n_pads; k++) {
++                        if (R->pad_x[k] == px && R->pad_y[k] == py && s.pad_avail[k]) {
++                            if (R->pad_kind[k] == 0) {
++                                pads += 1;
++                                code |= 4;
++                            } else {
++                                code |= 8;
++                            }
++                        }
++                    }
++                    for (int n = 0; n < nb; n++) {
++                        thread const GArea& a = s.a[bl[n]];
++                        if (in_blast(c, a.px, a.py, a.radius, px, py)) code |= (long)a.damage << (8 + 8 * n);
++                    }
++                    if (c.flags != 0) return false;
++                }
++                if (code != 0) {
++                    madd(h, (long)((dy + 32) * 64 + dx + 32));
++                    madd(h, code);
++                }
++            }
++        }
++        for (int n = 0; n < nb; n++) most += powered1(R, dealt1(R, s.a[bl[n]].damage));
++        if (outside) {
++            int zone = R->z_dbase + R->z_dstep * idiv_e(f.ticks_outside, R->z_dstep_ticks);
++            madd(h, (long)zone);
++            most += zone;
++        }
++        if (gun[o]) most += W.shot;
++        if (burst[o]) most += W.burst;
++        bool hit = nshots > 0 || nb > 0 || gun[o] || burst[o];
++        madd(h, (long)(hit && s.f[o].power_until != NO_BUFF));
++        bool hp = f.hp <= most || (pads > 0 && f.hp + heal * pads > R->max_hp);
++        madd(h, hp ? (long)f.hp : -1L);
++    }
++    khi = h.a;
++    klo = h.b;
++    return true;
++}
++
++kernel void two(constant GRules* worlds [[buffer(0)]],
++                device const uchar* walls [[buffer(1)]],
++                device const uchar* blocked [[buffer(2)]],
++                device const uchar* los [[buffer(3)]],
++                device const GState* states [[buffer(4)]],
++                device const GSweep* sweeps [[buffer(11)]],
++                device const GFlight* flights [[buffer(12)]],
++                device const GTab* tabs [[buffer(13)]],
++                device const uint* turns [[buffer(14)]],
++                device GCell* cells [[buffer(15)]],
++                device const GSwept* swepts [[buffer(16)]],
++                device const GSweep2* sweep2s [[buffer(17)]],
++                device const GOneW* onews [[buffer(18)]],
++                device const ulong* cache [[buffer(19)]],
++                constant TwoK& K [[buffer(20)]],
++                uint gid [[thread_position_in_grid]]) {
++    if (gid >= K.n) return;
++    // the table this cell is in: the last whose first cell is at or before it
++    uint lo = 0, hi = K.n_tabs;
++    while (hi - lo > 1) {
++        uint mid = (lo + hi) / 2;
++        if (tabs[mid].cell_off <= gid) lo = mid;
++        else hi = mid;
++    }
++    GTab t = tabs[lo];
++    uint q = gid - t.cell_off;
++    uint i = q / t.nc, j = q % t.nc;
++    int r = (int)(t.meta & 255);
++    int x = (int)((t.meta >> 8) & 1);
++    uint world = (t.meta >> 9) & 127;
++    uint ta = turns[t.a_off + i], tb = turns[t.b_off + j];
++
++    Ctx c;
++    c.R = &worlds[world];
++    c.walls = walls;
++    c.blocked = blocked;
++    c.los = los;
++    c.sweeps = sweeps;
++    c.flights = flights + (ulong)t.pos * GP;
++    device const GState& in = states[t.pos];
++    c.s.seed = in.seed;
++    c.s.rng = in.rng;
++    c.s.tick = in.tick;
++    c.s.n_proj = in.n_proj;
++    c.s.n_areas = in.n_areas;
++    c.s.next_id = in.next_id;
++    c.s.zone_radius = in.zone_radius;
++    c.s.res_set = in.res_set;
++    c.s.res_winner = in.res_winner;
++    c.s.res_reason = in.res_reason;
++    c.s.res_final = in.res_final;
++    c.s.pad0 = 0;
++    c.s.f[0] = in.f[0];
++    c.s.f[1] = in.f[1];
++    int np_in = min(max(in.n_proj, 0), GP);
++    int na_in = min(max(in.n_areas, 0), GA);
++    for (int k = 0; k < np_in; k++) c.s.p[k] = in.p[k];
++    c.n_in = np_in;
++    for (int k = 0; k < na_in; k++) c.s.a[k] = in.a[k];
++    for (int k = 0; k < NPADS; k++) {
++        c.s.pad_avail[k] = in.pad_avail[k];
++        c.s.pad_respawn[k] = in.pad_respawn[k];
++    }
++    c.hp_lost[0] = 0;
++    c.hp_lost[1] = 0;
++    c.slam[0] = 0;
++    c.slam[1] = 0;
++    c.flags = 0;
++    if (c.s.n_proj > GP || c.s.n_areas > GA || c.s.n_proj < 0 || c.s.n_areas < 0) c.flags |= F_INPUT;
++
++    GCell o;
++    o.k_hi = 0;
++    o.k_lo = 0;
++    o.v = 0;
++    o.l = 0;
++    o.g = 0;
++    for (int k = 0; k < 16; k++) o.c[k] = 0;
++    if (c.flags == 0) {
++        int before = lead(c.s, x);
++        Turn t0 = decode(c, x == 0 ? ta : tb);
++        Turn t1 = decode(c, x == 0 ? tb : ta);
++        if (c.flags == 0) step(c, t0, t1, 0);
++        if (c.flags == 0) {
++            o.g = lead(c.s, x) - before;
++            GOut po;
++            parts(c.s, r, po);
++            o.k_hi = po.k_hi;
++            o.k_lo = po.k_lo;
++            for (int k = 0; k < 16; k++) o.c[k] = po.c[k];
++        }
++    }
++    if (c.flags != 0) {
++        o.flags = C_STEP;
++    } else if (c.s.res_set) {
++        o.flags = C_OVER;
++    } else {
++        ulong khi = 0, klo = 0;
++        if (!onekey(c, x, in, swepts + (ulong)t.pos * GP, onews[world], sweep2s, khi, klo)) {
++            o.flags = C_NOKEY;
++        } else if (K.has_cache == 0) {
++            o.flags = C_MISS;
++            o.v = khi;
++            o.l = klo;
++        } else {
++            device const ulong* sl = cache + (ulong)(khi & (ulong)K.mask) * 4;
++            ulong a = sl[0], b = sl[1], v = sl[2], l = sl[3];
++            if ((a ^ v) == khi && (b ^ rotl(l, 17) ^ v) == klo) {
++                o.flags = C_HIT;
++                o.v = v;
++                o.l = l;
++            } else {
++                // the key, for the host
++                o.flags = C_MISS;
++                o.v = khi;
++                o.l = klo;
++            }
++        }
++    }
++    cells[gid] = o;
++}
+-- 
+2.50.1 (Apple Git-155)
+

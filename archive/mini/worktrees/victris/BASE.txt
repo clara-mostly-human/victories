@@ -1,0 +1,1 @@
+64c7c2650e27ea8a83d44cf33ef34c50d3552134 2026-12-19 Live nets: twice as wide (128x64) on all three maps (#12)

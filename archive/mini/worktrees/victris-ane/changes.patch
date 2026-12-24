@@ -1,0 +1,116 @@
+diff --git a/field-marshal/crates/gpusearch/build.rs b/field-marshal/crates/gpusearch/build.rs
+index 63f9e73f7..f4ee8a30d 100644
+--- a/field-marshal/crates/gpusearch/build.rs
++++ b/field-marshal/crates/gpusearch/build.rs
+@@ -22,6 +22,8 @@ fn main() {
+             println!("cargo:rustc-cfg=gpusearch");
+             println!("cargo:rustc-link-lib=framework=Metal");
+             println!("cargo:rustc-link-lib=framework=Foundation");
++            println!("cargo:rustc-link-lib=framework=CoreML");
++            println!("cargo:rustc-link-lib=framework=CoreVideo");
+         } else {
+             println!("cargo:warning=the GPU search (crates/gpusearch/src/shim.m) did not compile: built without it");
+         }
+diff --git a/field-marshal/crates/gpusearch/src/gpu.rs b/field-marshal/crates/gpusearch/src/gpu.rs
+index 2be37df2c..e1ff1c94c 100644
+--- a/field-marshal/crates/gpusearch/src/gpu.rs
++++ b/field-marshal/crates/gpusearch/src/gpu.rs
+@@ -7,6 +7,9 @@ use std::ffi::{c_char, c_void, CString};
+ use std::time::Instant;
+ use victris_engine::pvnet::{PvNet, CLASSES};
+ 
++#[path = "ane.rs"]
++pub mod ane;
++
+ extern "C" {
+     fn gm_open(src: *const c_char, names: *const *const c_char, n: i32) -> *mut c_void;
+     fn gm_buffer(g: *mut c_void, len: usize, hidden: i32) -> i32;
+@@ -33,9 +36,11 @@ struct Cmd {
+ }
+ 
+ const HEAD: &str = include_str!("head.metal");
+-const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
++const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("ane.metal"));
+ /// The kernels in the order a batch goes through them.
+ const STEPS: [&str; 6] = ["f_step", "f_read", "first", "second", "third", "f_learn"];
++/// The two more that a batch with the Neural Engine goes through (`ane.rs`).
++const HANDED: [&str; 2] = ["f_dense", "widen"];
+ /// Views a tile of the second and third layer (`net.metal`).
+ const TILE: u32 = 16;
+ 
+@@ -77,8 +82,8 @@ impl Gpu {
+     fn open(defs: &[(&str, usize)]) -> Result<Gpu, String> {
+         let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
+         let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
+-        let names = STEPS.map(|n| CString::new(n).unwrap());
+-        let names = names.each_ref().map(|n| n.as_ptr());
++        let names: Vec<CString> = STEPS.iter().chain(&HANDED).map(|n| CString::new(*n).unwrap()).collect();
++        let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
+         let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) };
+         if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
+     }
+@@ -122,6 +127,8 @@ struct Map {
+     // the directions past the table's own, which change with `Tables::pack`
+     dirs: Buf<GDir>,
+     sweeps: Buf<GSweep>,
++    /// the Neural Engine beside the GPU
++    engine: Option<ane::Engine>,
+ }
+ 
+ impl Map {
+@@ -166,7 +173,7 @@ impl Map {
+         let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(&net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
+         g.hold(25, &halves)?;
+         g.hold(26, &bias)?;
+-        Ok(Map { h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, t, g })
++        Ok(Map { engine: None, h: [h1 as u32, h2 as u32], aim, n_acts, asks, got, dirs, sweeps, t, g })
+     }
+ }
+ 
+@@ -299,6 +306,9 @@ impl Chip for Metal {
+         &mut self.maps[self.now].asks[slot * self.size..][..self.size]
+     }
+     fn start(&mut self, slot: usize, n: usize) {
++        if self.engine_next() && self.start_engine(slot, n) {
++            return;
++        }
+         self.hand_over(slot, n);
+     }
+     fn done(&mut self, _: usize, wait: bool) -> Result<bool, Lost> {
+diff --git a/field-marshal/crates/gpusearch/src/shim.m b/field-marshal/crates/gpusearch/src/shim.m
+index 65ea9c5eb..4c24061d1 100644
+--- a/field-marshal/crates/gpusearch/src/shim.m
++++ b/field-marshal/crates/gpusearch/src/shim.m
+@@ -6,6 +6,7 @@
+ #import <Metal/Metal.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <stdatomic.h>
+ 
+ #define PLACES 8
+ 
+@@ -20,6 +21,7 @@ @interface Search : NSObject {
+     size_t stride[30];                            // the bytes from one place's part of it to the next's
+     NSMutableArray<id<MTLCommandBuffer>>* out;    // handed over and not seen back yet, the oldest first
+     int places[PLACES];                           // theirs
++    _Atomic int failed[PLACES];                   // the Neural Engine did not do its part of the one out there (`ane.m`)
+     NSMutableArray<id<MTLCommandBuffer>>* past;   // back since `gm_worked` was last asked
+     id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
+     uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
+@@ -130,8 +132,10 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
+ // the oldest is out no longer; 1, or -1 when it broke
+ static int back(Search* g) {
+     id<MTLCommandBuffer> cb = g->out[0];
++    int place = g->places[0];
+     [g->out removeObjectAtIndex:0];
+     for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
++    if (atomic_exchange(&g->failed[place], 0)) return -1;
+     if (cb.status == MTLCommandBufferStatusError) {
+         fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
+         return -1;
+@@ -192,3 +196,5 @@ int gm_out(void* p) {
+     }
+     return sum;
+ }
++
++#include "ane.m"

@@ -1,0 +1,63 @@
+{
+  "default": {
+    "name": "learned/isolation-columns-pillars-big-store",
+    "tree_ms": 450,
+    "tree_value": 1.0,
+    "tree_gen": 13,
+    "tree_dash_burst": true,
+    "tree_depth_buff": 24,
+    "tree_quiet_buff": 10,
+    "tree_threads": 1,
+    "tree_reuse": true,
+    "tree_slam_prior": 0.228,
+    "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/wide",
+    "tree_pv_weigh": 0.0,
+    "tree_pv_nodes": 150000,
+    "tree_pv_fog_ticks": 10,
+    "tree_pv_lead": 256,
+    "tree_pv_fog_maps": [
+      "columns-21",
+      "pillars-21"
+    ],
+    "tree_pv_corner_shots": true,
+    "tree_pv_wall_shots": true,
+    "tree_pv_corner_maps": [
+      "columns-21",
+      "pillars-21"
+    ],
+    "tree_pv_gpu_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c100-p90",
+    "tree_pv_flight": 1024,
+    "tree_pv_flight_loss": 0.0,
+    "tree_pv_gpu_nodes": 300000,
+    "tree_pv_gpu_threads": 1,
+    "tree_pv_flight_batch": 256,
+    "tree_pv_flight_out": 2,
+    "tree_pv_flight_pairs": true,
+    "tree_pv_flow": true,
+    "tree_pv_flow_out": 2,
+    "tree_pv_flow_side": false,
+    "tree_pv_flow_nodes": 1200000,
+    "tree_pv_flow_least": 0.0,
+    "tree_pv_flow_waiting": 2048,
+    "tree_pv_flow_known": 524288,
+    "track_unseen": true,
+    "maps": {
+      "columns-21": {
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c100-p90",
+        "tree_pv_open": true,
+        "tree_pv_unseen_lead": true,
+        "tree_pv_fog_ticks": 1000,
+        "tree_pv_carry": true
+      },
+      "pillars-21": {
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c100-p90",
+        "tree_pv_open": true,
+        "tree_pv_unseen_lead": true,
+        "tree_pv_fog_ticks": 1000,
+        "tree_pv_carry": true
+      }
+    }
+  },
+  "opponents": {},
+  "_note": "spy-master v13, live since 2026-12-23 ~03:40Z: v12's own search settings with the networks of the blind self-play, columns generation 100 and pillars generation 90 (663 inputs), and on those two maps the settings they need; arena as v12. Release r77-249e0e4. Differs from shock-trooper v17 only in the store (1,200,000 positions, not 800,000) and in tree_pv_carry, which shock-trooper has on arena too. Way back: spy-master.v12.json with r73-06de7b5."
+}

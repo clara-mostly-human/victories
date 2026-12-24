@@ -1,0 +1,58 @@
+diff --git a/field-marshal/crates/engine/src/bin/azreal.rs b/field-marshal/crates/engine/src/bin/azreal.rs
+index 9c9952306..a15ecd173 100644
+--- a/field-marshal/crates/engine/src/bin/azreal.rs
++++ b/field-marshal/crates/engine/src/bin/azreal.rs
+@@ -20,7 +20,7 @@
+ //! (checked by replaying what was saved next to the original, tick by tick).
+ 
+ use victris_engine::azdata::{GameLog, TickLog};
+-use victris_engine::pvnet::CLASSES;
++use victris_engine::pvnet::{class_of, CLASSES};
+ use victris_engine::pvsearch::outcome;
+ use victris_engine::replay::parse_replay;
+ use victris_engine::Engine;
+@@ -34,6 +34,10 @@ fn main() {
+     let list: String = arg(&args, "--list", String::new());
+     let out: String = arg(&args, "--out", String::from("real.az"));
+     let map: String = arg(&args, "--map", String::from("columns-21"));
++    // --teach NAME (one offline test, 19 Dec): that bot's played turn becomes its move target (all of the
++    // share on the kind of turn it sent); the other fighter still gets no shares (no moves loss)
++    let teach: String = arg(&args, "--teach", String::new());
++    let mut taught = 0u64;
+     let e = Engine::shipped(&map);
+     let files: Vec<String> = std::fs::read_to_string(&list).expect("cannot read the list").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+     let mut bytes = Vec::new();
+@@ -52,6 +56,11 @@ fn main() {
+             st[2] += 1;
+             continue;
+         }
++        let who: Option<usize> = if teach.is_empty() { None } else { replay.bots.iter().position(|b| *b == teach) };
++        if !teach.is_empty() && who.is_none() {
++            st[2] += 1;
++            continue;
++        }
+         let mut log = GameLog { seed: replay.seed, z: 0, ticks: Vec::new() };
+         let mut s = e.new_match(replay.seed);
+         let mut trace = Vec::new();
+@@ -64,7 +73,12 @@ fn main() {
+             // a lesson with no shares: the position and, from the game, who won
+             let both = s.fighters[0].alive && s.fighters[1].alive;
+             positions += both as u64;
+-            log.ticks.push(TickLog { turns: t.turns, q: None, pol: if both { Some([[0u8; CLASSES]; 2]) } else { None }, guess: [None; 2] });
++            let mut pol = [[0u8; CLASSES]; 2];
++            if let (true, Some(x)) = (both, who) {
++                pol[x][class_of(&t.turns[x])] = 255;
++                taught += 1;
++            }
++            log.ticks.push(TickLog { turns: t.turns, q: None, pol: if both { Some(pol) } else { None }, guess: [None; 2] });
+             e.step(&mut s, &t.turns);
+         }
+         let Some(z) = outcome(&s) else {
+@@ -100,4 +114,7 @@ fn main() {
+         "azreal {map}: {} games kept, {} positions; skipped: {} of another map or rules, {} without a result, {} not carried exactly, {} unreadable -> {out}",
+         st[0], st[1], st[2], st[3], st[4], st[5]
+     );
++    if !teach.is_empty() {
++        println!("azreal: {taught} positions with {teach}'s played turn as the move target (a game without {teach} counts as another map)");
++    }
+ }

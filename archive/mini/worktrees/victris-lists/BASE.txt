@@ -1,0 +1,1 @@
+bdf735a5801dba8075bbd1df3391af300339a304 2026-12-22 gpusearch: an example that says where a batch's time goes on this Mac's GPU

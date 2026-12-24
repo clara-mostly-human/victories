@@ -1,0 +1,1 @@
+c67312de512128d23536fedab3daf8a0efdd5e47 2026-12-17 Lesson games: a bigger search for the first ticks after a setup start (ARENA_SETUP_DEEP), unset by default

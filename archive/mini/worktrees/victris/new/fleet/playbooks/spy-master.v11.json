@@ -1,0 +1,46 @@
+{
+ "default": {
+  "name": "learned/big-gpu-flow-night",
+  "tree_ms": 450,
+  "tree_value": 1.0,
+  "tree_gen": 13,
+  "tree_dash_burst": true,
+  "tree_depth_buff": 24,
+  "tree_quiet_buff": 10,
+  "tree_threads": 1,
+  "tree_reuse": true,
+  "tree_slam_prior": 0.228,
+  "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/wide",
+  "tree_pv_weigh": 0.0,
+  "tree_pv_nodes": 150000,
+  "tree_pv_fog_ticks": 10,
+  "tree_pv_lead": 256,
+  "tree_pv_fog_maps": [
+   "columns-21",
+   "pillars-21"
+  ],
+  "tree_pv_corner_shots": true,
+  "tree_pv_wall_shots": true,
+  "tree_pv_corner_maps": [
+   "columns-21",
+   "pillars-21"
+  ],
+  "tree_pv_gpu_dir": "/Volumes/Projects/victris/data/scout-nets/big-gpu-v11d",
+  "tree_pv_flight": 1024,
+  "tree_pv_flight_loss": 0.0,
+  "tree_pv_gpu_nodes": 300000,
+  "tree_pv_gpu_threads": 1,
+  "tree_pv_flight_batch": 256,
+  "tree_pv_flight_out": 2,
+  "tree_pv_flight_pairs": true,
+  "tree_pv_flow": true,
+  "tree_pv_flow_out": 2,
+  "tree_pv_flow_side": false,
+  "tree_pv_flow_nodes": 1200000,
+  "tree_pv_flow_least": 0.0,
+  "tree_pv_flow_waiting": 2048,
+  "tree_pv_flow_known": 524288
+ },
+ "opponents": {},
+ "_note": "spy-master v11 (release r70-eb086eb, live on the owner's yes 2026-12-22 15:33Z): v10's playbook with nets big-gpu-v11d (arena-steps-plain, columns-small3-plain from nets-26, pillars-small3-plain from nets-28) and the search way 2w2048n512 (flow_out 2, flow_waiting 2048, flow_known 524288) in a store of 1,200,000 lines. Way back: spy-master.v10.json on r67-e6e927a."
+}

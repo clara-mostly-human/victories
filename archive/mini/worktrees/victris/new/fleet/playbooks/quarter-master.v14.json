@@ -1,0 +1,83 @@
+{
+  "default": {
+    "name": "learned/isolation-engine",
+    "tree_ms": 450,
+    "tree_value": 1.0,
+    "tree_gen": 13,
+    "tree_dash_burst": true,
+    "tree_depth_buff": 24,
+    "tree_quiet_buff": 10,
+    "tree_threads": 1,
+    "tree_reuse": true,
+    "tree_slam_prior": 0.228,
+    "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/wide",
+    "tree_pv_weigh": 0.0,
+    "tree_pv_nodes": 150000,
+    "tree_pv_fog_ticks": 10,
+    "tree_pv_lead": 256,
+    "tree_pv_fog_maps": [
+      "columns-21",
+      "pillars-21"
+    ],
+    "tree_pv_corner_shots": true,
+    "tree_pv_wall_shots": true,
+    "tree_pv_corner_maps": [
+      "columns-21",
+      "pillars-21"
+    ],
+    "tree_pv_gpu_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200-ane",
+    "tree_pv_flight": 1024,
+    "tree_pv_flight_loss": 0.0,
+    "tree_pv_gpu_nodes": 300000,
+    "tree_pv_gpu_threads": 1,
+    "tree_pv_flight_batch": 256,
+    "tree_pv_flight_out": 2,
+    "tree_pv_flight_pairs": true,
+    "tree_pv_flow": true,
+    "tree_pv_flow_out": 4,
+    "tree_pv_flow_side": false,
+    "tree_pv_flow_nodes": 800000,
+    "tree_pv_flow_least": 0.0,
+    "tree_pv_flow_waiting": 2048,
+    "tree_pv_flow_known": 524288,
+    "tree_pv_carry": true,
+    "track_unseen": true,
+    "track_healing": true,
+    "tree_pv_fog_timers": true,
+    "track_shot_origin": true,
+    "track_heard_shot": true,
+    "maps": {
+      "columns-21": {
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200",
+        "tree_pv_open": true,
+        "tree_pv_unseen_lead": true,
+        "tree_pv_fog_ticks": 1000,
+        "tree_pv_unseen_frost": true,
+        "tree_pv_unseen_lanes": true,
+        "tree_pv_frost_reach": true,
+        "tree_pv_whole_list": true,
+        "tree_pv_dodge": true
+      },
+      "pillars-21": {
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200",
+        "tree_pv_open": true,
+        "tree_pv_unseen_lead": true,
+        "tree_pv_fog_ticks": 1000,
+        "tree_pv_unseen_frost": true,
+        "tree_pv_unseen_lanes": true,
+        "tree_pv_frost_reach": true,
+        "tree_pv_whole_list": true,
+        "tree_pv_dodge": true
+      }
+    },
+    "tree_pv_flow_engine": true,
+    "tree_pv_flow_cores": 5,
+    "tree_pv_flow_spare": 2,
+    "tree_pv_flow_cores_spare": 2,
+    "tree_pv_flow_together": 8,
+    "tree_pv_flow_heavy": 128,
+    "tree_pv_flow_weigh": 0
+  },
+  "opponents": {},
+  "_note": "quarter-master v13 (the engine bot: Neural Engine and five threads on the slow cores, spare 2) with the turns missing from the list on columns and pillars: tree_pv_frost_reach, tree_pv_whole_list and tree_pv_dodge. For 5623b3b62 or later. Way back: quarter-master.v13.json with r86-9a7ccb5, or v12 with r75-cad296c."
+}

@@ -1,0 +1,34 @@
+diff --git a/field-marshal/crates/bot/src/bin/sbbench.rs b/field-marshal/crates/bot/src/bin/sbbench.rs
+index b94717766..909428b63 100644
+--- a/field-marshal/crates/bot/src/bin/sbbench.rs
++++ b/field-marshal/crates/bot/src/bin/sbbench.rs
+@@ -201,6 +201,20 @@ fn main() {
+                                 continue;
+                             }
+                             let root = LAST_ROOT.with(|l| l.borrow().as_ref().filter(|r| r.root.tick == st.tick).map(|r| (if x == 0 { r.value } else { -r.value }, r.acts[o].clone())));
++                            // ours at the root (coordinator Dec 20 05:21Z): lines on standing, on steps and on dashes,
++                            // and the best turn of each kind by the root table's own value for that turn
++                            let mine = LAST_ROOT.with(|l| l.borrow().as_ref().filter(|r| r.root.tick == st.tick).map(|r| r.acts[x].clone())).unwrap_or_default();
++                            let mut cls = [(0u32, f64::NEG_INFINITY, 0u32); 3];
++                            for (t, n, q) in &mine {
++                                let c = if matches!(t.dash, victris_engine::turn::DirIn::Dir(_)) { 2 } else if matches!(t.mv, victris_engine::turn::DirIn::Dir(_)) { 1 } else { 0 };
++                                cls[c].0 += n;
++                                if *n > cls[c].2 {
++                                    cls[c].1 = *q;
++                                    cls[c].2 = *n;
++                                }
++                            }
++                            let fin = |v: f64| if v.is_finite() { Some(v) } else { None };
++                            let mine_json = json!({"stay": cls[0].0, "step": cls[1].0, "dash": cls[2].0, "qstay": fin(cls[0].1), "qstep": fin(cls[1].1), "qdash": fin(cls[2].1)});
+                             let real_next = &states[k + 1];
+                             let (b1, b2, bk) = two(st, d.turn, k);
+                             let (r1, r2, rk) = two(st, turns[k][x], k);
+@@ -249,7 +263,7 @@ fn main() {
+                                 "xcd": [me.cd_move, me.cd_dash, shot.map(|i| me.cd_attack[i]).unwrap_or(0), frost.map(|i| me.cd_attack[i]).unwrap_or(0), burst.map(|i| me.cd_attack[i]).unwrap_or(0)],
+                                 "sent": marshal::session::turn_json(st.tick, &d.turn, e), "real": marshal::session::turn_json(st.tick, &turns[k][x], e),
+                                 "same": phys(b1) == phys(*real_next),
+-                                "oreal": marshal::session::turn_json(st.tick, &turns[k][o], e), "okind": okind, "share": share, "listed": listed, "value": value,
++                                "oreal": marshal::session::turn_json(st.tick, &turns[k][o], e), "okind": okind, "share": share, "listed": listed, "value": value, "mine": mine_json,
+                                 "b1": [b1.fighters[x].hp, b1.fighters[o].hp], "r1": [r1.fighters[x].hp, r1.fighters[o].hp],
+                                 "b2": [b2.fighters[x].hp, b2.fighters[o].hp], "r2": [r2.fighters[x].hp, r2.fighters[o].hp],
+                                 "bpos": b1.fighters[x].pos, "rpos": r1.fighters[x].pos, "bk": bk, "rk": rk,

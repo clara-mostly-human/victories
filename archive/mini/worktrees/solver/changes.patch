@@ -1,0 +1,2613 @@
+diff --git a/field-marshal/crates/bot/src/arena.rs b/field-marshal/crates/bot/src/arena.rs
+index 688ca0f20..c0afc61db 100644
+--- a/field-marshal/crates/bot/src/arena.rs
++++ b/field-marshal/crates/bot/src/arena.rs
+@@ -101,8 +101,6 @@ fn starts(engine: &Engine) -> Option<std::sync::Arc<Vec<victris_engine::azdata::
+ /// play on from there. The saved ticks teach nothing (ARENA_AZ saves them without lessons,
+ /// as azgen does with --from); the game, its lessons and its replay carry the saved seed.
+ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from: Option<&victris_engine::azdata::GameLog>) -> GameResult {
+-    let books = books.map(|b| b.map(|b| b.on_map(&engine.map.name)));
+-    let books = [books[0].as_ref(), books[1].as_ref()];
+     let pool = if from.is_none() { starts(engine) } else { None };
+     let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+     // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
+@@ -138,7 +136,6 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+             trackers[i].shot_origin = true;
+         }
+         trackers[i].unseen_deeds = books[i].map(|b| b.track_unseen).unwrap_or(false);
+-        trackers[i].healing = books[i].map(|b| b.track_healing).unwrap_or(false);
+     }
+     let mut prev: [Option<RawTurn>; 2] = [None, None];
+     let mut events = Vec::new();
+@@ -182,8 +179,6 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
+     let timing = std::env::var_os("ARENA_THINK").is_some();
+     let changed = std::env::var_os("ARENA_CHANGED").is_some();
+-    // ARENA_SLOW=MS (with ARENA_THINK=1): the decisions that took longer than this are printed, with their ticks
+-    let slow: Option<f64> = std::env::var("ARENA_SLOW").ok().and_then(|v| v.parse().ok());
+     // ARENA_STOP=N: a game ends after N ticks with no winner, and nothing of it is saved. For
+     // timing decisions, not for scores.
+     let stop: i32 = std::env::var("ARENA_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(i32::MAX);
+@@ -246,9 +241,6 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+             }
+             if timing {
+                 note_think(&book.name, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
+-                if let Some(over) = slow.filter(|o| thinking.elapsed().as_secs_f64() * 1e3 > *o) {
+-                    eprintln!("over {over} ms: {} tick {} {} {:.0} ms, {} lines", book.name, s.tick, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
+-                }
+             }
+             if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
+                 && notes.as_ref().map(|n| n.iter().any(|x| x == d.note)).unwrap_or(true)
+@@ -490,13 +482,6 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
+             e.rules.limits.match_budget_ms = (e.rules.limits.match_budget_ms as f64 * clock) as i32;
+         }
+     }
+-    // (as a bot that has been up for a minute; ARENA_COLD=1: as one whose first match comes at once)
+-    if std::env::var_os("ARENA_COLD").is_some() {
+-        [Some(a), b].into_iter().flatten().for_each(crate::policy::read_ahead);
+-    } else {
+-        let names: Vec<String> = engines.iter().map(|e| e.map.name.clone()).collect();
+-        [Some(a), b].into_iter().flatten().for_each(|p| crate::policy::ready(p, &names));
+-    }
+     let jobs: Vec<(usize, i64, bool)> = (0..pairs)
+         .flat_map(|k| (0..engines.len()).flat_map(move |m| [(m, first_seed + k as i64, false), (m, first_seed + k as i64, true)]))
+         .collect();
+diff --git a/field-marshal/crates/bot/src/bin/hiddenset.rs b/field-marshal/crates/bot/src/bin/hiddenset.rs
+deleted file mode 100644
+index 1efdd51e1..000000000
+--- a/field-marshal/crates/bot/src/bin/hiddenset.rs
++++ /dev/null
+@@ -1,244 +0,0 @@
+-//! hiddenset: ladder games' turns with the opponent out of sight, and what the solver beside the search does on them by its settings.
+-//!
+-//!   hiddenset record PLAYBOOK.json OUT.jsonl REPLAY.jsonl... [--against songbird] [--times 1]
+-//!   hiddenset weigh PLAYBOOK.json IN.jsonl OUT.jsonl TILES:HP:STEP:CORES:ALONE,... [--part I/N] [--ticks 6]
+-//!   hiddenset table IN.jsonl OUT.jsonl [--part I/N] [--ticks 5]
+-//!
+-//! `record`: the bot goes through each game as `hiddenworth --live 1` does; every turn out of sight becomes a line with the true position, the
+-//! positions the board might have been in, and what the searches of them came to and when they began. `--times N`: with N times the move's time,
+-//! for the lines of a faster Mac; `weigh` counts all times in N'ths, so that the solver has a move's time as ever.
+-//! (ALONE 14: `store_guide_alone` 4 with `store_guide_alone_on`)
+-//! `weigh`: for each such turn and each set of settings (`store_guide_tiles`, `store_guide_hp`, `store_guide_fine`, `store_guide`,
+-//! `store_guide_alone`) the solver goes round the likely positions in the
+-//! move's time as in a game, shown each search's turns at the time that search began. What it left is played; where that is
+-//! not what the searches meant, both turns are solved exactly at the true position. The searches are the same for all settings.
+-/// The steps of `table`'s costs in hp.
+-const FINE: [f64; 15] = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 32.0];
+-
+-use marshal::policy::{decide, left_by, solver_as, Hidden, Playbook, LAST_HIDDEN};
+-use marshal::session::turn_json;
+-use marshal::storeplay::solver::Live;
+-use marshal::tracker::Tracker;
+-use serde_json::{json, Value};
+-use std::collections::HashMap;
+-use std::io::Write;
+-use std::time::{Duration, Instant};
+-use victris_engine::events::visible_events;
+-use victris_engine::observe::View;
+-use victris_engine::state::FState;
+-use victris_engine::{Engine, RawTurn, State};
+-
+-fn book(f: &str) -> Playbook {
+-    Playbook::from_json(f, &serde_json::from_str(&std::fs::read_to_string(f).expect("a playbook")).expect("a playbook"))
+-}
+-
+-fn main() {
+-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+-    let mut take = |name: &str, or: &str| -> String {
+-        let Some(i) = args.iter().position(|a| a == name) else { return or.to_string() };
+-        args.remove(i);
+-        args.remove(i)
+-    };
+-    let against = take("--against", "songbird");
+-    let ticks: u32 = take("--ticks", "6").parse().expect("--ticks");
+-    let times: u64 = take("--times", "1").parse().expect("--times");
+-    let part = take("--part", "0/1");
+-    let (part, parts) = part.split_once('/').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).expect("--part I/N");
+-    match args[0].as_str() {
+-        "record" => record(&book(&args[1]), &args[2], &args[3..], &against, times),
+-        "weigh" => weigh(&book(&args[1]), &args[2], &args[3], &args[4], (part, parts), ticks),
+-        "table" => table(&args[1], &args[2], (part, parts), ticks.min(5)),
+-        _ => panic!("record, weigh or table"),
+-    }
+-}
+-
+-fn record(pb: &Playbook, out: &str, games: &[String], against: &str, times: u64) {
+-    marshal::gpuflow::wait(&pb.tree_pv_gpu_dir, pb.flow_ways());
+-    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(out).expect("cannot write");
+-    for path in games {
+-        let text = std::fs::read_to_string(path).expect("a replay");
+-        let head: Value = serde_json::from_str(text.lines().next().expect("a header")).expect("a header");
+-        let name = path.rsplit('/').next().unwrap().trim_end_matches(".jsonl");
+-        let Some(them) = (0..2).find(|i| head["bots"][*i]["name"].as_str().is_some_and(|n| n.contains(against))) else { continue };
+-        let x = 1 - them;
+-        let r = victris_engine::replay::parse_replay(&text).expect("a replay");
+-        let e = &r.engine;
+-        // (with the map's own settings, as in a match)
+-        let pb = pb.on_map(&e.map.name);
+-        let pb = &Playbook { tree_ms: pb.tree_ms * times, ..pb };
+-        let mut s = e.new_match(r.seed);
+-        let seed = r.seed as i64 + (1 << 40);
+-        let mut slow = e.clone();
+-        slow.rules.limits.tick_ms *= times as i32;
+-        slow.rules.limits.match_budget_ms *= times as i32;
+-        let mut t = Tracker::for_engine(slow, x, seed);
+-        (t.unseen_deeds, t.shot_origin, t.healing) = (pb.track_unseen, pb.track_shot_origin, pb.track_healing);
+-        let mut dark: Vec<bool> = Vec::new();
+-        {
+-            let mut s = s;
+-            for q in &r.ticks {
+-                dark.push(View::from_state(e, &s, x).enemy.is_none());
+-                e.step(&mut s, &q.turns);
+-            }
+-        }
+-        let (mut prev, mut events, mut last) = (None, Vec::new(), -1i32);
+-        for (n, q) in r.ticks.iter().enumerate() {
+-            if s.result.is_some() {
+-                break;
+-            }
+-            let view = View::from_state(e, &s, x);
+-            let told: Vec<Value> = visible_events(e, &s, x, &events).iter().map(|v| v.to_json(e)).collect();
+-            t.observe(&view, &told, prev);
+-            if view.enemy.is_some() {
+-                last = s.tick;
+-            }
+-            if (dark[n] || dark.get(n + 1) == Some(&true)) && s.fighters.iter().all(|f| f.alive) {
+-                LAST_HIDDEN.with(|l| *l.borrow_mut() = Some(Hidden { places: Vec::new(), until: 0, searched: Vec::new() }));
+-                let d = decide(&t, &view, pb);
+-                let h = LAST_HIDDEN.with(|l| l.borrow_mut().take()).filter(|h| !h.searched.is_empty());
+-                marshal::policy::sent_was(seed, x, q.turns[x]);
+-                if let (Some(h), true, true) = (h, dark[n], s.fighters[x].state == FState::Idle) {
+-                    let list = |l: &[(RawTurn, u32, f32)]| l.iter().map(|a| json!([turn_json(s.tick, &a.0, e), a.1, a.2])).collect::<Vec<_>>();
+-                    let v = json!({
+-                        "game": name, "map": e.map.name, "tick": s.tick, "x": x, "since": s.tick - last, "lines": d.sims, "until": h.until / times, "state": marshal::situation::to_json(e, &s),
+-                        "theirs": turn_json(s.tick, &q.turns[1 - x], e),
+-                        "places": h.places.iter().map(|p| json!([marshal::situation::to_json(e, &p.0), p.1])).collect::<Vec<_>>(),
+-                        "searched": h.searched.iter().map(|q| json!([q.0 / times, [list(&q.1[0]), list(&q.1[1])]])).collect::<Vec<_>>(),
+-                    });
+-                    writeln!(out, "{v}").unwrap();
+-                }
+-            }
+-            prev = Some(q.turns[x]);
+-            e.step_events(&mut s, &q.turns, &mut events);
+-            if q.hash.as_ref().is_some_and(|h| e.state_hash(&s) != *h) {
+-                eprintln!("{name} at tick {}: not this engine's game any more", s.tick);
+-                break;
+-            }
+-        }
+-    }
+-}
+-
+-fn weigh(pb: &Playbook, from: &str, out: &str, ways: &str, (part, parts): (usize, usize), ticks: u32) {
+-    let ways: Vec<Vec<f64>> = ways.split(',').map(|w| w.split(':').map(|v| v.parse().expect("TILES:HP:STEP:CORES:ALONE")).collect()).collect();
+-    let mut out = std::fs::File::create(out).expect("cannot write");
+-    let mut engines: HashMap<String, Engine> = HashMap::new();
+-    for l in std::fs::read_to_string(from).expect("the turns").lines().enumerate().filter(|(n, _)| n % parts == part).map(|l| l.1) {
+-        let v: Value = serde_json::from_str(l).expect("a turn");
+-        let map = v["map"].as_str().expect("a map");
+-        let e = &*engines.entry(map.to_string()).or_insert_with(|| Engine::shipped(map));
+-        let state = |v: &Value| marshal::situation::from_json(e, v).expect("a situation of its map");
+-        let (s, me) = (state(&v["state"]), v["x"].as_u64().expect("a seat") as usize);
+-        let places: Vec<(State, f32)> = v["places"].as_array().unwrap().iter().map(|p| (state(&p[0]), p[1].as_f64().unwrap() as f32)).collect();
+-        let list = |v: &Value| -> Vec<(RawTurn, u32, f32)> {
+-            v.as_array().unwrap().iter().map(|a| (RawTurn::from_json(Some(&a[0]), &e.rules), a[1].as_u64().unwrap() as u32, a[2].as_f64().unwrap() as f32)).collect()
+-        };
+-        let searched: Vec<(u64, [Vec<(RawTurn, u32, f32)>; 2])> = v["searched"].as_array().unwrap().iter().map(|q| (q[0].as_u64().unwrap(), [list(&q[1][0]), list(&q[1][1])])).collect();
+-        let there = s.fighters[1 - me].pos;
+-        let all: f32 = places.iter().take(searched.len()).map(|p| p.1).sum::<f32>().max(1e-9);
+-        let stood = || searched.iter().zip(&places).map(|(q, p)| (p.1 / all, q.1[me].clone(), None)).collect::<Vec<(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)>>();
+-        let most = |l: Vec<(RawTurn, f32, f32)>| l.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|a| a.0);
+-        let Some(was) = left_by(&[], me, &mut stood()).and_then(most) else { continue };
+-        let deadline = Duration::from_millis(v["until"].as_u64().unwrap());
+-        let mut said: Vec<(RawTurn, Value)> = Vec::new();
+-        for way in &ways {
+-            let [tiles, hp, step, cores, alone] = way[..] else { panic!("TILES:HP:STEP:CORES:ALONE") };
+-            let pb = Playbook { store_guide_tiles: tiles as u32, store_guide_hp: hp, store_guide_fine: step, store_guide: cores as u32, store_guide_alone: alone as u32 % 10, store_guide_alone_on: alone >= 10.0, ..pb.clone() };
+-            let n = places.len().min(tiles as usize);
+-            let started = Instant::now();
+-            let beside = marshal::guide::start_round(e, &places[..n], me, solver_as(&pb, started, started + deadline));
+-            for (q, b) in searched.iter().zip(&beside) {
+-                std::thread::sleep(Duration::from_millis(q.0).saturating_sub(started.elapsed()));
+-                b.guide.show([0, 1].map(|f| q.1[f].iter().map(|a| a.0).collect()));
+-            }
+-            std::thread::sleep(deadline.saturating_sub(started.elapsed()));
+-            let mut stood = stood();
+-            let now = left_by(&beside, me, &mut stood).and_then(most).unwrap_or(was);
+-            let told: Vec<_> = beside.iter().map(|b| b.said().root).collect();
+-            let near = places[..n].iter().filter(|p| p.0.fighters[1 - me].pos == there).map(|p| p.1).sum::<f32>() / places[..n].iter().map(|p| p.1).sum::<f32>().max(1e-9);
+-            said.push((now, json!({
+-                "tiles": tiles, "hp": hp, "step": step, "cores": cores, "alone": alone, "looked": n, "true": near, "depth": told.iter().flatten().map(|r| r.ticks).max().unwrap_or(0),
+-                "first": told.iter().flatten().map(|r| r.at).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.min(b)))),
+-                "refused": stood.iter().any(|g| g.2.as_ref().is_some_and(|l| l.contains(&false))), "changed": now != was, "now": turn_json(s.tick, &now, e),
+-            })));
+-            // (the solver's thread ends by itself)
+-            std::thread::sleep(Duration::from_millis(8));
+-        }
+-        // what the turns give up at the true position, `was` first
+-        let mut turns = vec![was];
+-        said.iter().for_each(|d| if !turns.contains(&d.0) { turns.push(d.0) });
+-        let mut gives: Vec<Vec<f64>> = Vec::new();
+-        let mut live = Live::new(e, &s, me, 20.0, None, false);
+-        // (where all settings play the same, five ticks do)
+-        for d in 1..=if turns.len() > 1 { ticks } else { ticks.min(5) } {
+-            let Some(w) = live.worth(d) else { break };
+-            let Some(l) = turns.iter().map(|t| live.gives_up(d, *t, w)).collect::<Option<Vec<f64>>>() else { break };
+-            gives.push(l);
+-        }
+-        let of = |t: &RawTurn| gives.iter().map(|g| g[turns.iter().position(|u| u == t).unwrap()]).collect::<Vec<_>>();
+-        let rows: Vec<Value> = said.into_iter().map(|(t, mut v)| { v["gives"] = json!(of(&t)); v }).collect();
+-        let v = json!({ "game": v["game"], "map": map, "tick": s.tick, "x": me, "since": v["since"], "hp": [s.fighters[me].hp, s.fighters[1 - me].hp], "was": turn_json(s.tick, &was, e), "gives": of(&was),
+-            "places": places.len(), "among": places.iter().position(|p| p.0.fighters[1 - me].pos == there), "ways": rows });
+-        writeln!(out, "{v}").and_then(|_| out.flush()).expect("cannot write");
+-    }
+-}
+-
+-/// What the solver could find with no limit of time: what each turn the searches looked at gives up on each likely position and on the true one, over
+-/// 3, 4, ... ticks. Where the searches' turn costs next to nothing on the likely ones only its own costs are there.
+-fn table(from: &str, out: &str, (part, parts): (usize, usize), ticks: u32) {
+-    let mut out = std::fs::File::create(out).expect("cannot write");
+-    let mut engines: HashMap<String, Engine> = HashMap::new();
+-    for l in std::fs::read_to_string(from).expect("the turns").lines().enumerate().filter(|(n, _)| n % parts == part).map(|l| l.1) {
+-        let v: Value = serde_json::from_str(l).expect("a turn");
+-        let map = v["map"].as_str().expect("a map");
+-        let e = &*engines.entry(map.to_string()).or_insert_with(|| Engine::shipped(map));
+-        let state = |v: &Value| marshal::situation::from_json(e, v).expect("a situation of its map");
+-        let (s, me) = (state(&v["state"]), v["x"].as_u64().expect("a seat") as usize);
+-        let there = s.fighters[1 - me].pos;
+-        let places: Vec<(State, f32)> = v["places"].as_array().unwrap().iter().map(|p| (state(&p[0]), p[1].as_f64().unwrap() as f32)).collect();
+-        let whole: f32 = places.iter().map(|p| p.1).sum::<f32>().max(1e-9);
+-        let near: Vec<&(State, f32)> = places.iter().take(10).filter(|p| p.1 > 0.004 * whole).collect();
+-        let k = v["searched"].as_array().unwrap().len();
+-        let all: f32 = places.iter().take(k).map(|p| p.1).sum::<f32>().max(1e-9);
+-        // our turns with their part of the lines, most first
+-        let mut turns: Vec<(RawTurn, f32)> = Vec::new();
+-        for (q, p) in v["searched"].as_array().unwrap().iter().zip(&places) {
+-            let l = q[1][me].as_array().unwrap();
+-            let lines = l.iter().map(|a| a[1].as_f64().unwrap()).sum::<f64>().max(1.0);
+-            for a in l {
+-                let (t, w) = (RawTurn::from_json(Some(&a[0]), &e.rules), p.1 / all * (a[1].as_f64().unwrap() / lines) as f32);
+-                match turns.iter_mut().find(|b| b.0 == t) {
+-                    Some(b) => b.1 += w,
+-                    None => turns.push((t, w)),
+-                }
+-            }
+-        }
+-        turns.sort_by(|a, b| b.1.total_cmp(&a.1));
+-        let mut at: Vec<Live> = near.iter().map(|p| &p.0).chain([&s]).map(|s| Live::new(e, s, me, 30.0, None, false)).collect();
+-        // (by place, turn and number of ticks from three on)
+-        let mut costs = |list: &[RawTurn]| -> Option<Vec<Vec<Vec<f64>>>> {
+-            at.iter_mut().map(|live| {
+-                live.go_on(30.0);
+-                let mut found = vec![Vec::new(); list.len()];
+-                for d in 1..=ticks {
+-                    let w = live.worth(d)?;
+-                    if d >= 3 {
+-                        live.at_least(d, w, list, &FINE, false)?.iter().zip(&mut found).for_each(|(c, l)| l.push(*c));
+-                    }
+-                }
+-                Some(found)
+-            }).collect()
+-        };
+-        let list: Vec<RawTurn> = turns.iter().map(|t| t.0).collect();
+-        let Some(mut c) = costs(&list[..1]) else { continue };
+-        let sum: f32 = near.iter().map(|p| p.1).sum::<f32>().max(1e-9);
+-        let meant: f64 = c.iter().zip(&near).map(|(c, p)| c[0].iter().rev().take(2).copied().fold(0.0, f64::max) * (p.1 / sum) as f64).sum();
+-        if meant >= 0.5 && list.len() > 1 {
+-            let Some(l) = costs(&list) else { continue };
+-            c = l;
+-        }
+-        let v = json!({ "game": v["game"], "map": map, "tick": s.tick, "x": me, "since": v["since"], "lines": v["lines"], "searched": k, "weights": near.iter().map(|p| p.1).collect::<Vec<_>>(),
+-            "among": places.iter().position(|p| p.0.fighters[1 - me].pos == there), "meant": meant, "turns": turns.iter().take(c[0].len()).map(|t| json!([turn_json(s.tick, &t.0, e), t.1])).collect::<Vec<_>>(),
+-            "costs": &c[..near.len()], "true": c[near.len()] });
+-        writeln!(out, "{v}").and_then(|_| out.flush()).expect("cannot write");
+-    }
+-}
+diff --git a/field-marshal/crates/bot/src/bin/hiddenturns.rs b/field-marshal/crates/bot/src/bin/hiddenturns.rs
+index 72f8ab5b1..c97ba1d51 100644
+--- a/field-marshal/crates/bot/src/bin/hiddenturns.rs
++++ b/field-marshal/crates/bot/src/bin/hiddenturns.rs
+@@ -76,7 +76,7 @@ fn main() {
+             for _ in 0..times {
+                 let from = Instant::now();
+                 let end = from + Duration::from_secs_f64(ms / 1e3);
+-                let how = How { saver: None, threads: 1, ticks, further: 0, margin, fine: 0.0, alone: 0, alone_on: false, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end };
++                let how = How { saver: None, threads: 1, ticks, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end };
+                 let round = start_round(e, &at, me, how);
+                 round.iter().zip(&lists).for_each(|(b, l)| b.guide.show(l.clone()));
+                 let mut last = None;
+diff --git a/field-marshal/crates/bot/src/bin/hiddenworth.rs b/field-marshal/crates/bot/src/bin/hiddenworth.rs
+index d3d5ee4aa..a0bbb44a3 100644
+--- a/field-marshal/crates/bot/src/bin/hiddenworth.rs
++++ b/field-marshal/crates/bot/src/bin/hiddenworth.rs
+@@ -146,7 +146,7 @@ fn main() {
+                         for (i, b) in books[..books.len() - 1].iter().enumerate() {
+                             let o = decide(&t, &view, b);
+                             let was = if o.turn == d.turn { now } else { after(&o.turn) };
+-                            writeln!(out, "{}", json!({ "book": i, "lines": o.sims, "map": e.map.name, "game": name, "x": x, "sight": near, "ticks": said.as_ref().map_or(0, |s| s.last.map_or(0, |l| l.0)), "was": turn_json(s.tick, &o.turn, e), "now": turn_json(s.tick, &d.turn, e), "meant": turn_json(s.tick, &meant, e), "answer": said.as_ref().map(|s| s.answer), "unasked": said.as_ref().map(|s| s.unasked), "value": [was, now], "state": marshal::situation::to_json(e, &s) })).unwrap();
++                            writeln!(out, "{}", json!({ "book": i, "lines": o.sims, "map": e.map.name, "game": name, "x": x, "sight": near, "ticks": said.map_or(0, |s| s.last.map_or(0, |l| l.0)), "was": turn_json(s.tick, &o.turn, e), "now": turn_json(s.tick, &d.turn, e), "meant": turn_json(s.tick, &meant, e), "answer": said.map(|s| s.answer), "unasked": said.map(|s| s.unasked), "value": [was, now], "state": marshal::situation::to_json(e, &s) })).unwrap();
+                         }
+                     }
+                 }
+@@ -185,7 +185,7 @@ fn main() {
+                         .enumerate()
+                         .map(|(i, b)| {
+                             if let Some((d, s, _)) = ready.get(i) {
+-                                told.push(s.as_ref().map_or(Value::Null, |s| json!([s.last.map_or(0, |l| l.0), s.changed, s.answer, s.unasked])));
++                                told.push(s.map_or(Value::Null, |s| json!([s.last.map_or(0, |l| l.0), s.changed, s.answer, s.unasked])));
+                                 return marshal::policy::Decision { turn: d.turn, sims: d.sims, score: d.score, note: d.note };
+                             }
+                             marshal::policy::SOLVER_SAID.with(|l| l.take());
+diff --git a/field-marshal/crates/bot/src/guide.rs b/field-marshal/crates/bot/src/guide.rs
+index 6a8dfb8be..f38aaa960 100644
+--- a/field-marshal/crates/bot/src/guide.rs
++++ b/field-marshal/crates/bot/src/guide.rs
+@@ -57,8 +57,6 @@ pub struct Said {
+     /// our turns that stand only as the answer to a turn of the other, by the last word: the search has to know of them, or that turn
+     /// looks better than it is, but they give up more than the margin themselves and are not to be played
+     pub only: Vec<RawTurn>,
+-    /// with the opponent out of sight: what each of our turns gives up more than the best one over the guesses, at least, by the last word
+-    pub gives: Vec<(RawTurn, f64)>,
+ }
+ 
+ /// A position waiting to be solved.
+@@ -106,14 +104,6 @@ pub struct How {
+     pub further: u32,
+     /// hp a turn may give up and still be searched
+     pub margin: f64,
+-    /// with the opponent out of sight: how closely is found out what a turn gives up (0: by margins). By margins one that gives up
+-    /// one and a half may stand, as the best turn is known only to give up less than one.
+-    pub fine: f64,
+-    /// the same, with `twice`: over this many ticks the costs count by themselves, not only when a tick less says so too (0: never).
+-    /// Over three they are often gone a tick later, over four seldom, and the fifth is not always reached in time.
+-    pub alone: u32,
+-    /// and so do they over every number of ticks from there on: what comes up only in the fifth tick counts too
+-    pub alone_on: bool,
+     /// lines a position inside the tree needs to be asked about
+     pub least: u32,
+     /// after each pair of turns the root is left with, the ticks up to `ticks` are played as they
+@@ -145,12 +135,6 @@ pub struct How {
+     pub end: Instant,
+ }
+ 
+-impl How {
+-    fn step(&self) -> f64 {
+-        if self.fine > 0.0 { self.fine.min(self.margin) } else { self.margin }
+-    }
+-}
+-
+ /// Starts the solver on `s`, seen by fighter `me`, on threads of its own. They end by themselves
+ /// when the time is up; nobody waits for them.
+ pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net: &'static PvNet, cfg: PvConfig, how: How) -> Beside {
+@@ -174,60 +158,23 @@ pub fn start(e: &Engine, s: &State, me: usize, book: Option<&'static Book>, net:
+     Beside { guide, shared }
+ }
+ 
+-/// The position without the note of what a fighter last saw when (`State::since`): the solver has no use for it, and the engine
+-/// keeps it up to date in every step it plays.
+-fn plain(s: &State) -> State {
+-    State { since: victris_engine::state::Since::NOBODY, ..*s }
+-}
+-
+ /// The same for the positions the board may be in while the opponent is out of sight, likeliest first, each with its likelihood and
+-/// a search of its own that may begin later. A thread goes round them: all are solved for a tick more before any goes on. With more
+-/// (`How::threads`) the first has the likeliest to itself and the others share the rest.
++/// a search of its own that may begin later. One thread goes round them: all are solved for a tick more before any goes on.
+ /// A turn of ours is refused on all of them alike: when what it gives up on each, by the likelihoods, comes to `How::margin` more
+ /// than for the best turn. (It may be sure to lose on one position and right on the others.) Until each is solved for `LEAST`
+ /// ticks nothing is said.
+ pub fn start_round(e: &Engine, at: &[(State, f32)], me: usize, how: How) -> Vec<Beside> {
+     let e = solver::lasting(e);
+-    let at: Vec<(State, f32)> = at.iter().map(|(s, w)| (plain(s), *w)).collect();
+     let shared: Vec<Arc<Shared>> = at.iter().map(|_| Arc::new(Shared { guide: Arc::new(Guide::new(u32::MAX, 0, None)), view: None, waiting: Default::default(), said: Default::default() })).collect();
+-    let all = Arc::new(Mutex::new(Round { ours: Vec::new(), found: at.iter().map(|_| None).collect() }));
+-    let threads = how.threads.clamp(1, at.len().max(1));
+-    for n in 0..threads {
+-        let of = move |i: &usize| threads == 1 || (*i == 0) == (n == 0) && (n == 0 || (i - 1) % (threads - 1) == n - 1);
+-        let (sh, at, how, all) = (shared.clone(), at.clone(), how.clone(), all.clone());
+-        std::thread::spawn(move || round(e, &at, me, &how, &sh, &(0..at.len()).filter(of).collect::<Vec<_>>(), &all));
+-    }
++    let (sh, at) = (shared.clone(), at.to_vec());
++    std::thread::spawn(move || round(e, &at, me, &how, &sh));
+     shared.into_iter().map(|shared| Beside { guide: shared.guide.clone(), shared }).collect()
+ }
+ 
+-/// What the threads of `start_round` know together.
+-struct Round {
+-    /// our turns in all the searches, in the order they came up
+-    ours: Vec<RawTurn>,
+-    /// by position: what each of these turns gives up there, once it was asked about
+-    found: Vec<Option<Costs>>,
+-}
+-
+-/// The last word on one of the positions.
+-#[derive(Clone, Default)]
+-struct Costs {
+-    /// its likelihood, all together 1
+-    odds: f64,
+-    depth: u32,
+-    worth: f64,
+-    /// the lists of its search that were asked about, ours first; whether it has begun
+-    lists: [Vec<RawTurn>; 2],
+-    begun: bool,
+-    judged: [Judged; 2],
+-    cost: Vec<[f64; 2]>,
+-    less: Vec<[f64; 2]>,
+-}
+-
+ /// One of the positions of `start_round`.
+ struct Place {
+     live: Live,
+-    /// which of them
+-    i: usize,
++    /// its likelihood, all together 1
+     odds: f64,
+     depth: u32,
+     worths: Vec<f64>,
+@@ -251,43 +198,42 @@ struct Place {
+ /// The steps by which it is found out how much a refused turn gives up, in margins.
+ const STEPS: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
+ 
+-fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Arc<Shared>], mine: &[usize], all: &Mutex<Round>) {
+-    let sum: f64 = at.iter().map(|a| a.1 as f64).sum::<f64>().max(1e-9);
+-    let new = |i: &usize| Place { live: Live::new(e, &at[*i].0, me, left(how), None, false).save_to(&how.saver), i: *i, odds: at[*i].1 as f64 / sum, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
+-    let mut places: Vec<Place> = mine.iter().map(new).collect();
++fn round(e: &'static Engine, at: &[(State, f32)], me: usize, how: &How, sh: &[Arc<Shared>]) {
++    let all: f64 = at.iter().map(|a| a.1 as f64).sum::<f64>().max(1e-9);
++    let new = |a: &(State, f32)| Place { live: Live::new(e, &a.0, me, left(how), None, false).save_to(&how.saver), odds: a.1 as f64 / all, depth: 0, worths: Vec::new(), over: false, seen: 0, lists: Default::default(), asked: (0, 0, 0), judged: None, cost: Vec::new(), of: 0, less: Vec::new(), out: Default::default(), kept: Default::default() };
++    let mut places: Vec<Place> = at.iter().map(new).collect();
++    // our turns in all the searches, in the order they came up
++    let mut ours: Vec<RawTurn> = Vec::new();
+     while left(how) > 0.001 {
+-        // our turns in all the searches so far
+-        let ours = {
+-            let mut all = held(all);
+-            for p in places.iter_mut() {
+-                if let Some((n, l)) = sh[p.i].guide.root(p.seen) {
+-                    (p.seen, p.lists) = (n, ours_first(l, me));
+-                    p.lists[0].iter().for_each(|t| if !all.ours.contains(t) { all.ours.push(*t) });
+-                }
++        for (p, sh) in places.iter_mut().zip(sh) {
++            if let Some((n, l)) = sh.guide.root(p.seen) {
++                (p.seen, p.lists) = (n, ours_first(l, me));
++                p.lists[0].iter().for_each(|t| if !ours.contains(t) { ours.push(*t) });
+             }
+-            all.ours.clone()
+-        };
++        }
+         // first what is solved but was not asked about every turn, the likeliest before the others
+         let due = |p: &Place| !ours.is_empty() && p.depth >= LEAST && p.asked != (ours.len(), p.lists[1].len(), p.depth);
+-        if let Some(p) = places.iter_mut().find(|p| due(p)) {
++        if let Some(i) = places.iter().position(due) {
++            let p = &mut places[i];
+             let asked = (ours.len(), p.lists[1].len(), p.depth);
+             if p.judge(&ours, how).is_none() {
+                 break;
+             }
+             p.asked = asked;
+-            let mut all = held(all);
+             if let Some(j) = &p.judged {
+                 // (turns only the solver knows are looked at on every position)
+-                j[0].more.iter().for_each(|t| if !all.ours.contains(t) { all.ours.push(*t) });
++                j[0].more.iter().for_each(|t| if !ours.contains(t) { ours.push(*t) });
++            }
++            if !places.iter().any(|p| p.judged.is_none()) {
++                say_round(&places, &ours, how, me, sh);
+             }
+-            all.found[p.i] = p.found();
+-            say_round(&all, how, me, sh);
+             continue;
+         }
+-        let Some(p) = places.iter_mut().filter(|p| !p.over).min_by_key(|p| p.depth) else {
++        let Some(i) = (0..places.len()).filter(|i| !places[*i].over).min_by_key(|i| places[*i].depth) else {
+             std::thread::sleep(Duration::from_micros(50));
+             continue;
+         };
++        let p = &mut places[i];
+         p.live.go_on(left(how));
+         let Some(v) = p.live.worth(p.depth + 1) else { break };
+         p.depth += 1;
+@@ -303,7 +249,7 @@ impl Place {
+         let (d, v) = (self.depth, self.worths[self.depth as usize - 1]);
+         // (what was found over fewer ticks helps for turns asked about then; the lists only grow)
+         let anew = (how.twice && self.judged.is_some()).then(|| again(&self.kept));
+-        let mut j = self.live.judge(d, v, [ours, &self.lists[1]], how.step(), [&[]; 2], how.ahead, anew.as_ref().or(self.judged.as_ref()))?;
++        let mut j = self.live.judge(d, v, [ours, &self.lists[1]], how.margin, [&[]; 2], how.ahead, anew.as_ref().or(self.judged.as_ref()))?;
+         let cost = costs(&mut self.live, d, v, &j[0], ours, how)?;
+         if how.twice {
+             if self.judged.is_none() {
+@@ -323,7 +269,7 @@ impl Place {
+         let known = self.less.len();
+         if how.twice && d > LEAST && known < ours.len() {
+             let (l, new) = (self.worths[d as usize - 2], &ours[known..]);
+-            let less = self.live.judge(d - 1, l, [new, &[]], how.step(), [&[]; 2], how.ahead, Some(&again(&self.kept)));
++            let less = self.live.judge(d - 1, l, [new, &[]], how.margin, [&[]; 2], how.ahead, Some(&again(&self.kept)));
+             if let Some(less) = less.and_then(|j| costs(&mut self.live, d - 1, l, &j[0], new, how)) {
+                 self.less.extend(less);
+             }
+@@ -332,20 +278,12 @@ impl Place {
+         Some(())
+     }
+ 
+-    fn found(&self) -> Option<Costs> {
+-        let judged = self.judged.clone()?;
+-        Some(Costs { odds: self.odds, depth: self.depth, worth: self.worths[self.depth as usize - 1], lists: self.lists.clone(), begun: self.seen > 0, judged, cost: self.cost.clone(), less: self.less.clone() })
+-    }
+-}
+-
+-impl Costs {
+     /// What turn `i` gives up here, at least (`k` 0) or at most. (One that came up since the last question is not known.)
+-    fn gives(&self, i: usize, k: usize, how: &How) -> f64 {
++    fn gives(&self, i: usize, k: usize, twice: bool) -> f64 {
+         let none = [0.0, 100.0];
+         let now = self.cost.get(i).unwrap_or(&none)[k];
+         // (over two numbers of ticks the lesser counts, and nothing where only one was asked about)
+-        let alone = self.depth == how.alone || how.alone_on && how.alone > 0 && self.depth > how.alone;
+-        if how.twice && !alone { now.min(self.less.get(i).map_or(0.0, |c| c[k])) } else { now }
++        if twice { now.min(self.less.get(i).map_or(0.0, |c| c[k])) } else { now }
+     }
+ }
+ 
+@@ -354,38 +292,35 @@ fn costs(live: &mut Live, d: u32, v: f64, j: &Judged, turns: &[RawTurn], how: &H
+     // (one that stands only as an answer to a turn of theirs costs more than the margin too)
+     let out: Vec<usize> = (0..turns.len()).filter(|i| !j.open[*i] || j.answers.contains(&turns[*i])).collect();
+     let ruled: Vec<RawTurn> = out.iter().map(|i| turns[*i]).collect();
+-    let low = live.at_least(d, v, &ruled, &STEPS.map(|s| s * how.step()), how.ahead)?;
++    let low = live.at_least(d, v, &ruled, &STEPS.map(|s| s * how.margin), how.ahead)?;
+     let best = live.best(d)?;
+-    let mut cost: Vec<[f64; 2]> = turns.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.step()] }).collect();
++    let mut cost: Vec<[f64; 2]> = turns.iter().map(|t| if best[0].iter().any(|m| m.0 == *t) { [0.0; 2] } else { [0.0, how.margin] }).collect();
+     // (what one leaves more is taken off what it gives up, place by place)
+     let less = spared(live, d, 0, &ruled, how.ends);
+     for (n, (i, low)) in out.into_iter().zip(low).enumerate() {
+         let less = less.get(n).copied().unwrap_or(0.0);
+-        let next = STEPS.iter().map(|s| s * how.step()).find(|s| *s > low).unwrap_or(100.0);
++        let next = STEPS.iter().map(|s| s * how.margin).find(|s| *s > low).unwrap_or(100.0);
+         cost[i] = [low, next].map(|c| (c - less).max(0.0));
+     }
+     Some(cost)
+ }
+ 
+-/// Tells each search which turns stand, once every position was asked about.
+-fn say_round(all: &Round, how: &How, me: usize, sh: &[Arc<Shared>]) {
+-    let Some(places) = all.found.iter().map(|f| f.as_ref()).collect::<Option<Vec<&Costs>>>() else { return };
+-    let ours = &all.ours;
+-    let sum = |i: usize, k: usize| places.iter().map(|p| p.odds * p.gives(i, k, how)).sum::<f64>();
++/// Tells each search which turns stand.
++fn say_round(places: &[Place], ours: &[RawTurn], how: &How, me: usize, sh: &[Arc<Shared>]) {
++    let sum = |i: usize, k: usize| places.iter().map(|p| p.odds * p.gives(i, k, how.twice)).sum::<f64>();
+     let best = (0..ours.len()).map(|i| sum(i, 1)).fold(f64::MAX, f64::min);
+     let stands: Vec<bool> = (0..ours.len()).map(|i| sum(i, 0) < best + how.margin - 1e-6).collect();
+     let ok = |t: &RawTurn| ours.iter().position(|q| q == t).is_none_or(|i| stands[i]);
+-    for (p, sh) in places.iter().zip(sh).filter(|(p, _)| p.begun) {
+-        let j = &p.judged;
++    for (p, sh) in places.iter().zip(sh) {
++        let Some(j) = p.judged.as_ref().filter(|_| p.seen > 0) else { continue };
+         // (the search on this position has to know of the answers to turns of theirs, played or not)
+         let look = |t: &RawTurn| ok(t) || j[0].answers.contains(t);
+         let us = Keep::Open(p.lists[0].iter().map(look).collect(), j[0].more.iter().filter(|t| look(t)).copied().collect());
+         let them = if how.own { Keep::All } else { Keep::Open((0..p.lists[1].len()).map(|i| j[1].open.get(i).copied().unwrap_or(true)).collect(), j[1].more.clone()) };
+         let left = [p.lists[0].iter().filter(|t| ok(t)).count(), j[1].open.iter().filter(|o| **o).count() + j[1].more.len()];
+         sh.guide.tell(Told { node: 0, ticks: p.depth, keep: if me == 0 { [us, them] } else { [them, us] }, further: Vec::new() });
+-        held(&sh.said).gives = ours.iter().enumerate().map(|(i, t)| (*t, (sum(i, 0) - best).max(0.0))).collect();
+         held(&sh.said).only = j[0].answers.iter().filter(|t| !ok(t)).copied().collect();
+-        held(&sh.said).root.push(Stage { ticks: p.depth, worth: p.worth, at: how.started.elapsed().as_secs_f64() * 1e3, of: [p.lists[0].len(), p.lists[1].len()], left });
++        held(&sh.said).root.push(Stage { ticks: p.depth, worth: p.worths[p.depth as usize - 1], at: how.started.elapsed().as_secs_f64() * 1e3, of: [p.lists[0].len(), p.lists[1].len()], left });
+     }
+ }
+ 
+diff --git a/field-marshal/crates/bot/src/main.rs b/field-marshal/crates/bot/src/main.rs
+index 7feb3ddda..92168b943 100644
+--- a/field-marshal/crates/bot/src/main.rs
++++ b/field-marshal/crates/bot/src/main.rs
+@@ -384,10 +384,7 @@ fn main() {
+         },
+     };
+     // (a few seconds' work, which the first match need not wait for)
+-    for pb in [&playbooks.default].into_iter().chain(playbooks.by_opponent.values()) {
+-        marshal::policy::warm(pb);
+-        marshal::policy::read_ahead(pb);
+-    }
++    [&playbooks.default].into_iter().chain(playbooks.by_opponent.values()).for_each(marshal::policy::warm);
+     let cfg = Config {
+         bot: args.bot.clone(),
+         version: args.version.clone(),
+diff --git a/field-marshal/crates/bot/src/policy.rs b/field-marshal/crates/bot/src/policy.rs
+index 32fe3412e..d8e04a2be 100644
+--- a/field-marshal/crates/bot/src/policy.rs
++++ b/field-marshal/crates/bot/src/policy.rs
+@@ -47,9 +47,6 @@ use victris_engine::Engine;
+ #[derive(Clone, Debug)]
+ pub struct Playbook {
+     pub name: String,
+-    /// `"maps": {"<map>": {...}}`: settings of one map, laid over the others when a match is played there
+-    /// (`Playbook::on_map`); here the whole settings of that map, as JSON.
+-    pub maps: std::collections::HashMap<String, Value>,
+     /// what a ranged shot must be worth before it is fired (it costs the cooldown)
+     pub fire_cost: f64,
+     pub repulsor_cost: f64,
+@@ -272,9 +269,6 @@ pub struct Playbook {
+     /// `Tracker::unseen_deeds`: the opponent's timers and the pads it took while out of sight are
+     /// worked out from what is shown afterwards.
+     pub track_unseen: bool,
+-    /// `Tracker::healing`: a hidden opponent gets what the pads it walks onto give, in every guess for itself, and a pad seen
+-    /// empty that we did not take tells what it got. Without it, it keeps the hp it was last seen with. Needs `track_unseen`.
+-    pub track_healing: bool,
+     /// With `tree_pv_fog_ticks`: the maps it applies on; empty (the default): every map. On
+     /// arena-21 the fixed window lost its real-bot gate (10-21-5) while it won on columns-21
+     /// (27-8-1) and pillars-21 (35-13-4): guesses at a hidden opponent are much worse on the
+@@ -422,10 +416,6 @@ pub struct Playbook {
+     /// The searches over guesses at a hidden opponent have the shots ahead of a moving target too
+     /// (`tree_pv_lead`), as the search at an opponent in sight has.
+     pub tree_pv_unseen_lead: bool,
+-    /// While the opponent is out of sight and we can't act ourselves (a dash under way, stunned), a short search (an
+-    /// eighth of the time or lines) still moves the guesses at it on. Without it every dash of ours makes the bot
+-    /// forget them: the next guess starts again from where the opponent was last seen.
+-    pub tree_pv_carry: bool,
+     /// The maps the shots past a corner and off a wall are played on; empty (the default): every
+     /// map. On a map left out both fighters in the tree attack only what they see, as with the
+     /// two switches off.
+@@ -607,9 +597,6 @@ pub struct Playbook {
+     /// to be on, and a turn is refused when what it gives up on each, by the tiles' weights, comes to `store_guide_hp` more than for
+     /// the best turn (`guide::start_round`).
+     pub store_guide_hidden: bool,
+-    /// only up to this many ticks after it was last in sight (0: always). Later the true tile is among the likely ones on 22 to 40% of the turns,
+-    /// and what it refused there was right to play
+-    pub store_guide_fog: u32,
+     /// a turn is refused only when it costs `store_guide_hp` or more over both of the last two numbers of ticks solved, each asked
+     /// anew (`guide::How::twice`). Without it what was refused over 3 ticks stays refused, though a tick more often shows it free.
+     pub store_guide_twice: bool,
+@@ -620,15 +607,6 @@ pub struct Playbook {
+     pub store_guide_end: f64,
+     /// the solver beside the search with the opponent in sight too; false: only while it is out of sight (`store_guide_hidden`)
+     pub store_guide_seen: bool,
+-    /// `store_guide_hidden`: on how many of the likely tiles the solver weighs our turns (0: on those the search goes to,
+-    /// `tree_pv_fog_guesses`). On the ones past the search's it finds the opponent's answers by itself.
+-    pub store_guide_tiles: u32,
+-    /// `guide::How::fine` in hp
+-    pub store_guide_fine: f64,
+-    /// `guide::How::alone`
+-    pub store_guide_alone: u32,
+-    /// from that many on every number of ticks counts by itself
+-    pub store_guide_alone_on: bool,
+     /// where the solver's answers of a move and the positions the search spent most lines on are
+     /// written, a line each ("": nowhere; `gather`)
+     pub store_found: String,
+@@ -746,7 +724,6 @@ impl Default for Playbook {
+     fn default() -> Self {
+         Playbook {
+             name: "matrix-5".into(),
+-            maps: Default::default(),
+             fire_cost: 3.0,
+             repulsor_cost: 1.0,
+             frost_cost: 0.5,
+@@ -840,7 +817,6 @@ impl Default for Playbook {
+             tree_pv_fog_fire: false,
+             track_shot_origin: false,
+             track_unseen: false,
+-            track_healing: false,
+             tree_pv_fog_maps: Vec::new(),
+             tree_pv_fog_guesses: 3,
+             tree_pv_fog_timers: false,
+@@ -868,7 +844,6 @@ impl Default for Playbook {
+             tree_pv_wall_shots: false,
+             tree_pv_unseen_frost: false,
+             tree_pv_unseen_lead: false,
+-            tree_pv_carry: false,
+             tree_pv_corner_maps: Vec::new(),
+             tree_pv_known: false,
+             tree_pv_blind_spread: false,
+@@ -924,7 +899,6 @@ impl Default for Playbook {
+             store_guide_ahead: false,
+             store_guide_busy: false,
+             store_guide_hidden: false,
+-            store_guide_fog: 0,
+             store_guide_twice: false,
+             store_guide_own: false,
+             store_guide_end: 0.0,
+@@ -936,10 +910,6 @@ impl Default for Playbook {
+             store_worked_least: 0,
+             store_worked_gb: 5.0,
+             store_bits: 0,
+-            store_guide_tiles: 0,
+-            store_guide_fine: 0.0,
+-            store_guide_alone: 0,
+-            store_guide_alone_on: false,
+             store_ties: "store".to_string(),
+             book: std::collections::HashMap::new(),
+             tree_quiet_buff: 0,
+@@ -1000,26 +970,9 @@ impl Playbook {
+         b
+     }
+ 
+-    /// Does the solver go beside the search with the opponent out of sight for `ticks` (None: never seen yet)?
+-    pub fn guided_unseen(&self, ticks: Option<i32>) -> bool {
+-        self.store_guide_hidden && self.store_guide > 0 && (self.store_guide_fog == 0 || ticks.is_some_and(|n| n <= self.store_guide_fog as i32))
+-    }
+-
+-    /// The settings for a match on `map`: these, or with the map's own laid over them.
+-    pub fn on_map(&self, map: &str) -> Playbook {
+-        self.maps.get(map).map_or_else(|| self.clone(), |v| Playbook::from_json(&self.name, v))
+-    }
+-
+     /// The default playbook with any fields in `v` replaced.
+     pub fn from_json(name: &str, v: &Value) -> Playbook {
+         let mut p = Playbook { name: name.to_string(), ..Playbook::default() };
+-        for (map, over) in v.get("maps").and_then(Value::as_object).into_iter().flatten() {
+-            let (Some(all), Some(over)) = (v.as_object(), over.as_object()) else { continue };
+-            let mut all = all.clone();
+-            all.remove("maps");
+-            all.extend(over.clone());
+-            p.maps.insert(map.clone(), Value::Object(all));
+-        }
+         // "book": {"<map>/<seat>": {"book": [{"tick", "pos", "turn"}, ...]} or [...] }
+         if let Some(books) = v.get("book").and_then(Value::as_object) {
+             for (key, b) in books {
+@@ -1181,7 +1134,7 @@ impl Playbook {
+         if let Some(x) = v.get("store_check_ticks").and_then(Value::as_u64) {
+             p.store_check_ticks = x.min(7) as u32;
+         }
+-        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_fog", &mut p.store_guide_fog), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits), ("store_guide_tiles", &mut p.store_guide_tiles), ("store_guide_alone", &mut p.store_guide_alone)] {
++        for (name, to) in [("store_guide", &mut p.store_guide), ("store_guide_ticks", &mut p.store_guide_ticks), ("store_guide_further", &mut p.store_guide_further), ("store_guide_lines", &mut p.store_guide_lines), ("store_worked_least", &mut p.store_worked_least), ("store_bits", &mut p.store_bits)] {
+             if let Some(x) = v.get(name).and_then(Value::as_u64) {
+                 *to = x as u32;
+             }
+@@ -1189,14 +1142,11 @@ impl Playbook {
+         if let Some(x) = v.get("store_guide_line").and_then(|x| x.as_u64().or(x.as_bool().map(u64::from))) {
+             p.store_guide_line = x as u32;
+         }
+-        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden), ("store_guide_twice", &mut p.store_guide_twice), ("store_guide_alone_on", &mut p.store_guide_alone_on), ("store_guide_own", &mut p.store_guide_own), ("store_guide_seen", &mut p.store_guide_seen)] {
++        for (name, to) in [("store_guide_ahead", &mut p.store_guide_ahead), ("store_guide_busy", &mut p.store_guide_busy), ("store_guide_hidden", &mut p.store_guide_hidden), ("store_guide_twice", &mut p.store_guide_twice), ("store_guide_own", &mut p.store_guide_own), ("store_guide_seen", &mut p.store_guide_seen)] {
+             if let Some(x) = v.get(name).and_then(Value::as_bool) {
+                 *to = x;
+             }
+         }
+-        if let Some(x) = v.get("store_guide_fine").and_then(Value::as_f64) {
+-            p.store_guide_fine = x.max(0.0);
+-        }
+         if let Some(x) = v.get("store_guide_end").and_then(Value::as_f64) {
+             p.store_guide_end = x.max(0.0);
+         }
+@@ -1230,9 +1180,6 @@ impl Playbook {
+         if let Some(x) = v.get("track_unseen").and_then(Value::as_bool) {
+             p.track_unseen = x;
+         }
+-        if let Some(x) = v.get("track_healing").and_then(Value::as_bool) {
+-            p.track_healing = x;
+-        }
+         if let Some(x) = v.get("track_shot_origin").and_then(Value::as_bool) {
+             p.track_shot_origin = x;
+         }
+@@ -1319,9 +1266,6 @@ impl Playbook {
+         if let Some(x) = v.get("tree_pv_unseen_lead").and_then(Value::as_bool) {
+             p.tree_pv_unseen_lead = x;
+         }
+-        if let Some(x) = v.get("tree_pv_carry").and_then(Value::as_bool) {
+-            p.tree_pv_carry = x;
+-        }
+         if let Some(a) = v.get("tree_pv_corner_maps").and_then(Value::as_array) {
+             p.tree_pv_corner_maps = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+         }
+@@ -2458,7 +2402,7 @@ impl Guided {
+ 
+ /// The same in short, for the log of a match: the last word (ticks, ms since the move began, worth in hp for us, and our and their turns
+ /// asked about and left), and whether it ruled out the turn of ours that had the most lines by then.
+-#[derive(Clone, Debug)]
++#[derive(Clone, Copy, Debug)]
+ pub struct SolverSaid {
+     pub last: Option<(u32, f64, f64, [usize; 4])>,
+     pub changed: bool,
+@@ -2468,10 +2412,6 @@ pub struct SolverSaid {
+     pub answer: bool,
+     /// the turn played joined the search's list after the solver's last question
+     pub unasked: bool,
+-    /// out of sight, where the turn was changed: hp the search's own one gives up more than the best over the guesses, at least
+-    pub gives: Option<f64>,
+-    /// and how many ticks each guess was solved for
+-    pub depths: Vec<u32>,
+ }
+ 
+ thread_local! {
+@@ -2481,8 +2421,6 @@ thread_local! {
+ 
+ thread_local! {
+     /// The guesses the last search out of sight was made at, whole and with their weights (offline tools take it).
+-    /// `Hidden` of the last such turn, once something is there (for measuring; None: nobody asks).
+-    pub static LAST_HIDDEN: std::cell::RefCell<Option<Hidden>> = const { std::cell::RefCell::new(None) };
+     pub static LAST_PLACES: std::cell::RefCell<Vec<(State, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+     pub static LAST_ROOT: std::cell::RefCell<Option<RootSeen>> = const { std::cell::RefCell::new(None) };
+     /// For measuring only (set when the arena or `rehunt` hands over the true state): how the
+@@ -2580,50 +2518,6 @@ fn store_decide(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
+     Decision { turn, sims: usual.sims.max(sims), score, note }
+ }
+ 
+-/// Reads the networks the playbook's searches use on the processor, every map's, on a thread of its own, before the
+-/// first match: a big one is 10 MB of text, which at the first decision on its map would cost ticks. Then it works
+-/// out the aims of the shots past corners and off walls (`MapData::work_out_shots`), some seconds a map: the searches
+-/// of the first match met them one tile after the other, and a turn could take 1.3 s in place of 450 ms.
+-pub fn read_ahead(pb: &Playbook) {
+-    let pb = pb.clone();
+-    std::thread::spawn(move || {
+-        read_networks(&pb);
+-        // (a thread a map: the first match can be seconds away)
+-        std::thread::scope(|sc| {
+-            for map in victris_engine::shipped::MAP_NAMES {
+-                sc.spawn(|| work_out_shots(&pb, map));
+-            }
+-        });
+-    });
+-}
+-
+-fn read_networks(pb: &Playbook) {
+-    for map in victris_engine::shipped::MAP_NAMES {
+-        let dir = pb.on_map(map).tree_pv_dir;
+-        if !dir.is_empty() {
+-            pv_net(&format!("{dir}/{map}.json"));
+-        }
+-    }
+-}
+-
+-/// The aims past corners and off walls that the playbook's searches on `map` ask for, all of them.
+-fn work_out_shots(pb: &Playbook, map: &str) {
+-    let on = pb.on_map(map);
+-    let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
+-    if level > 0 && !on.tree_pv_dir.is_empty() {
+-        Engine::shipped(map).map.work_out_shots(level > 1);
+-    }
+-}
+-
+-/// `read_ahead`'s work on the maps named, done when it returns: for matches between playbooks, whose
+-/// moves are to take what they take in a bot that has been up for a minute.
+-pub fn ready(pb: &Playbook, maps: &[String]) {
+-    read_networks(pb);
+-    for map in maps {
+-        work_out_shots(pb, map);
+-    }
+-}
+-
+ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> Decision {
+     let idle = Decision { turn: RawTurn::IDLE, sims: 0, score: 0.0, note: "cannot act" };
+     let Some(s) = t.belief else { return idle };
+@@ -2639,14 +2533,6 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
+     // standing in the opponent's frostburst before it goes off
+     let frosted = s.areas().iter().any(|b| b.owner as usize != me && t.engine.map.in_blast(b.pos, b.radius, my.pos));
+     if my.state != FState::Idle {
+-        let near = t.enemy_last_seen.map_or(pb.tree_pv_open && t.from_spawn, |(tick, _)| s.tick - tick <= pb.tree_pv_fog_ticks as i32);
+-        let map = pb.tree_pv_fog_maps.is_empty() || pb.tree_pv_fog_maps.iter().any(|m| *m == e.map.name);
+-        if pb.tree_pv_carry && pb.search && view.enemy.is_none() && near && map && !pb.tree_pv_dir.is_empty() {
+-            if let Some(net) = pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)) {
+-                let short = Playbook { store_guide_hidden: false, tree_iters: (pb.tree_iters / 8).max((pb.tree_iters > 0) as u32), ..pb.clone() };
+-                let _ = pv_guess_decide(t, &short, net, &s, started, t.think_cap_ms(pb.tree_ms) / 8);
+-            }
+-        }
+         return idle;
+     }
+     // The opening book, while we are on its line and the opponent is out of sight (it only
+@@ -2856,7 +2742,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
+                     let Some((turn, q)) = pv_turn(t, pb, &s, &standing(&f.root, me, f.settled[me].as_deref(), &only)) else { return idle };
+                     if let Some(b) = &beside {
+                         let last = b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]));
+-                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me].is_some(), was: f.turned[me].map(|i| f.root[me][i].0), answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)), unasked: f.settled[me].is_some() && f.root[me].iter().position(|a| a.0 == turn).is_some_and(|i| i >= f.asked[me]), gives: None, depths: Vec::new() })));
++                        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: f.turned[me].is_some(), was: f.turned[me].map(|i| f.root[me][i].0), answer: f.settled[me].is_some() && standing(&f.root, me, f.settled[me].as_deref(), &[])[me].iter().max_by_key(|a| a.1).is_some_and(|a| only.contains(&a.0)), unasked: f.settled[me].is_some() && f.root[me].iter().position(|a| a.0 == turn).is_some_and(|i| i >= f.asked[me]) })));
+                         LAST_GUIDED.with(|l| *l.borrow_mut() = Some(Guided { said: Some(b.said()), lengths: vec![f.lines as u64], reused: f.reused, held: [0; 2], passed: Default::default(), found: Default::default(), recalled: Default::default() }));
+                     }
+                     if let Some(stamp) = f.stamp {
+@@ -2933,17 +2819,14 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
+                 let count = if pb.tree_iters > 0 { plain_iters.max(1) } else { u32::MAX };
+                 done += search.iterate_threads(&s, count, threads, Some(started + std::time::Duration::from_millis(plain_until)));
+             } else {
+-                while pb.tree_iters > 0 {
+-                    let chunk = plain_iters.max(1).saturating_sub(done).min(500);
++                loop {
++                    let chunk = if pb.tree_iters > 0 { (plain_iters.max(1).saturating_sub(done)).min(500) } else if note == "pv-gpu-late" { 50 } else { 500 };
+                     search.iterate(&s, chunk);
+                     done += chunk;
+-                    if done >= plain_iters || started.elapsed().as_millis() as u64 >= plain_until {
++                    if (pb.tree_iters > 0 && done >= plain_iters) || started.elapsed().as_millis() as u64 >= plain_until {
+                         break;
+                     }
+                 }
+-                if pb.tree_iters == 0 {
+-                    done += lines_by(&mut search, &s, started + std::time::Duration::from_millis(plain_until));
+-                }
+             }
+             let root = search.root();
+             // (a turn that joined the list after the solver's last word is not one it has settled)
+@@ -4094,28 +3977,6 @@ fn heard_since(g: &victris_engine::pvsearch::Guide, me: usize, list: &[(RawTurn,
+     }
+ }
+ 
+-/// A turn with the opponent out of sight, for weighing solvers on it later: the positions the board may be in with their weights, likeliest
+-/// first, the move's time in ms, and for each that was searched when that began (ms since the turn came) and what the root's turns came to.
+-pub struct Hidden {
+-    pub places: Vec<(State, f32)>,
+-    pub until: u64,
+-    #[allow(clippy::type_complexity)]
+-    pub searched: Vec<(u64, [Vec<(RawTurn, u32, f32)>; 2])>,
+-}
+-
+-/// `standing_somewhere` by what the solvers at the guesses came to, each beside a search in the same order.
+-#[allow(clippy::type_complexity)]
+-pub fn left_by(beside: &[crate::guide::Beside], me: usize, stood: &mut [(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)]) -> Option<Vec<(RawTurn, f32, f32)>> {
+-    for (b, (_, list, settled)) in beside.iter().zip(stood.iter_mut()) {
+-        heard_since(&b.guide, me, list, settled);
+-        let only = b.said().only;
+-        if let Some(l) = settled {
+-            list.iter().zip(l.iter_mut()).for_each(|(a, ok)| *ok &= !only.contains(&a.0));
+-        }
+-    }
+-    standing_somewhere(stood)
+-}
+-
+ /// Our turns over all guesses at a hidden opponent, with the lines each took by the guesses' weights and their mean result, without
+ /// those the solver refused (it says the same of a turn on every guess it was asked on). None where it left nothing that lines went to.
+ fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)]) -> Option<Vec<(RawTurn, f32, f32)>> {
+@@ -4139,14 +4000,9 @@ fn standing_somewhere(guesses: &[(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool
+     (!out.is_empty()).then_some(out)
+ }
+ 
+-/// `guide_how` for a solver without a store of its own.
+-pub fn solver_as(pb: &Playbook, started: Instant, end: Instant) -> crate::guide::How {
+-    guide_how(pb, None, None, started, end)
+-}
+-
+ /// How the playbook wants the solver beside a search (`store_guide`).
+ fn guide_how(pb: &Playbook, shelf: Option<&'static crate::searched::Searched>, saver: Option<crate::worked::Saver>, started: Instant, end: Instant) -> crate::guide::How {
+-    crate::guide::How { saver, among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, fine: pb.store_guide_fine, alone_on: pb.store_guide_alone_on, alone: pb.store_guide_alone, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_end, shelf, started, end }
++    crate::guide::How { saver, among: crate::solvedplay::among(), threads: pb.store_guide as usize, ticks: pb.store_guide_ticks, further: pb.store_guide_further, margin: pb.store_guide_hp, least: pb.store_guide_lines, line: pb.store_guide_line, ahead: pb.store_guide_ahead, busy: pb.store_guide_busy, twice: pb.store_guide_twice, own: pb.store_guide_own, ends: pb.store_guide_end, shelf, started, end }
+ }
+ 
+ /// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
+@@ -4193,19 +4049,13 @@ fn stake(t: &Tracker, s: &State) -> u16 {
+     near + (50 - (us.hp as i32 - them.hp as i32).clamp(0, 20) * 5 / 2) as u16
+ }
+ 
+-/// The position with the opponent set down as `o`, a guess at it, and with `healing` (`Tracker::healing`) with its hp and the pads as in
+-/// that guess. What is known of it wherever it stands stays: without `healing` its hp, from the hits we saw land, and with `timers` the wait
+-/// of its guns and its power-up as the tracker has them.
+-fn set_down(s: &State, me: usize, (o, pads): (&victris_engine::state::Fighter, &[victris_engine::state::Pad; victris_engine::map::MAX_PADS]), healing: bool, timers: bool) -> State {
++/// The position with the opponent set down as `o`, a guess at it. What is known of it wherever it stands stays: its hp, from the hits we
++/// saw land, and with `timers` the wait of its guns and its power-up as the tracker has them.
++fn set_down(s: &State, me: usize, o: &victris_engine::state::Fighter, timers: bool) -> State {
+     let known = s.fighters[1 - me];
+     let mut root = *s;
+     let there = &mut root.fighters[1 - me];
+-    *there = *o;
+-    if healing {
+-        root.pads = *pads;
+-    } else {
+-        there.hp = known.hp;
+-    }
++    *there = victris_engine::state::Fighter { hp: known.hp, ..*o };
+     if timers {
+         there.cd_attack.iter_mut().zip(&known.cd_attack).for_each(|(a, k)| *a = (*a).max(*k));
+         there.power_until = there.power_until.max(known.power_until);
+@@ -4213,27 +4063,6 @@ fn set_down(s: &State, me: usize, (o, pads): (&victris_engine::state::Fighter, &
+     root
+ }
+ 
+-/// Lines from `root` on one thread until `by`, the clock looked at before each of them; the first 2 are played whatever
+-/// it says, and up to 500 in 3 ms more, for a search that begins with no time left. Returns how many. (In blocks of 500
+-/// with a look at the clock after each, a block of the first moves of a bot just started took a second.)
+-fn lines_by(search: &mut victris_engine::pvsearch::Search<'_>, root: &State, by: Instant) -> u32 {
+-    let least = by.max(Instant::now() + std::time::Duration::from_millis(3));
+-    search.iterate(root, 2);
+-    let lines = 2 + search.iterate_threads(root, 498, 1, Some(least));
+-    lines + if lines == 500 { search.iterate_threads(root, u32::MAX, 1, Some(by)) } else { 0 }
+-}
+-
+-/// The damage fighter `x` took from the other in these events: all that the other is told of it when it cannot see it.
+-fn hits_on(events: &[victris_engine::events::Event], x: usize) -> i32 {
+-    use victris_engine::events::Event;
+-    let no = x as u8 + 1;
+-    events.iter().map(|v| match v {
+-        Event::Hit { target, damage, .. } | Event::WallSlam { target, damage, .. } if *target == no => *damage,
+-        Event::Collision { damage, .. } => *damage,
+-        _ => 0,
+-    }).sum()
+-}
+-
+ /// The learned search's decision on a tick with the opponent out of sight (`tree_pv_fog_ticks`).
+ ///
+ /// A guess is the position with the opponent's fighter set down somewhere it could be. The
+@@ -4277,9 +4106,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+         }
+     }
+     // where that leaves the opponent now: (its fighter, weight)
+-    // (with `Tracker::healing` each with the pads as it left them)
+-    let mut places: Vec<(victris_engine::state::Fighter, f32, [victris_engine::state::Pad; victris_engine::map::MAX_PADS])> = Vec::new();
+-    let mut happened = Vec::new();
++    let mut places: Vec<(victris_engine::state::Fighter, f32)> = Vec::new();
+     for (from, weight, theirs, ours) in sources.iter() {
+         let total: f32 = theirs.iter().map(|a| a.1 as f32).sum();
+         if total <= 0.0 {
+@@ -4290,34 +4117,8 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+             turns[me] = *ours;
+             turns[1 - me] = RawTurn { attack: victris_engine::turn::AttackIn::None, ..*turn };
+             let mut next = *from;
+-            e.step_events(&mut next, &turns, &mut happened);
+-            let mut o = next.fighters[1 - me];
+-            let mut fits = 1.0;
+-            let mut pads = s.pads;
+-            if t.healing {
+-                // Its hp and the pads are this guess's own: healed where it walked onto a pad, less what the zone took.
+-                // Of our hits we are told, so those of the guess do not count, and one that differs there is hardly right.
+-                let hurt = hits_on(&happened, 1 - me);
+-                o.hp = (o.hp + hurt - t.told_hurt).max(1);
+-                o.alive = true;
+-                if hurt != t.told_hurt {
+-                    fits = 0.01;
+-                }
+-                for (i, d) in e.map.pads.iter().enumerate() {
+-                    if !can_see(&e.rules, &e.map, mine.pos, d.pos) {
+-                        pads[i] = next.pads[i];
+-                    } else if s.pads[i].available != next.pads[i].available {
+-                        // the pad is in view and says otherwise
+-                        fits *= 0.01;
+-                        if next.pads[i].available {
+-                            match d.kind {
+-                                victris_engine::map::PadKind::Health => o.hp = (o.hp + e.rules.pickups.as_ref().and_then(|p| p.health.as_ref()).map_or(0, |h| h.amount)).min(e.rules.max_hp),
+-                                victris_engine::map::PadKind::Power => o.power_until = s.fighters[1 - me].power_until,
+-                            }
+-                        }
+-                    }
+-                }
+-            }
++            e.step(&mut next, &turns);
++            let o = next.fighters[1 - me];
+             let on_map = o.pos[0] >= 0 && o.pos[1] >= 0 && o.pos[0] < e.map.w && o.pos[1] < e.map.h;
+             if !o.alive || !on_map || o.pos == mine.pos || can_see(&e.rules, &e.map, mine.pos, o.pos) {
+                 continue;
+@@ -4325,30 +4126,23 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+             if !t.possible.get((o.pos[1] * e.map.w + o.pos[0]) as usize).copied().unwrap_or(false) {
+                 continue;
+             }
+-            let w = fits * weight * *n as f32 / total;
+-            match places.iter_mut().find(|p| p.0 == o && p.2 == pads) {
++            let w = weight * *n as f32 / total;
++            match places.iter_mut().find(|p| p.0 == o) {
+                 Some(p) => p.1 += w,
+-                None => places.push((o, w, pads)),
++                None => places.push((o, w)),
+             }
+         }
+     }
+     // For measuring only: the arena's true state (`ARENA_ORACLE`) in place of the guesses.
+     if let Some(truth) = PV_ORACLE.with(|o| *o.borrow()) {
+-        places = vec![(truth.fighters[1 - me], 1.0, if t.healing { truth.pads } else { s.pads })];
++        places = vec![(truth.fighters[1 - me], 1.0)];
+     }
+     if places.is_empty() {
+         // nothing the search expected fits what we see: the tracker's own guess
+-        places.push((s.fighters[1 - me], 1.0, s.pads));
++        places.push((s.fighters[1 - me], 1.0));
+     }
+     places.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+-    LAST_HIDDEN.with(|l| {
+-        if let Some(h) = l.borrow_mut().as_mut() {
+-            *h = Hidden { places: places.iter().take(24).map(|(o, w, pads)| (set_down(s, me, (o, pads), t.healing, pb.tree_pv_fog_timers), *w)).collect(), until: deadline, searched: Vec::new() };
+-        }
+-    });
+-    let searched = pb.tree_pv_fog_guesses.clamp(1, 8) as usize;
+-    let wide: Vec<(victris_engine::state::Fighter, f32, [victris_engine::state::Pad; victris_engine::map::MAX_PADS])> = places.iter().take(searched.max(pb.store_guide_tiles.min(24) as usize)).copied().collect();
+-    places.truncate(searched);
++    places.truncate(pb.tree_pv_fog_guesses.clamp(1, 8) as usize);
+     let sum: f32 = places.iter().map(|p| p.1).sum::<f32>().max(1e-9);
+     if let Some(truth) = PV_TRUTH.with(|o| *o.borrow()) {
+         use std::sync::atomic::Ordering::Relaxed;
+@@ -4394,12 +4188,12 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+             blind_tiles[me][i] = Some(p.0.pos);
+         }
+     }
+-    LAST_PLACES.with(|l| *l.borrow_mut() = places.iter().map(|(o, w, pads)| (set_down(s, me, (o, pads), t.healing, pb.tree_pv_fog_timers), *w / sum)).collect());
+-    // `store_guide_hidden`: the exact solver goes round the same positions meanwhile, `store_guide_fog` ticks long
+-    let beside: Vec<crate::guide::Beside> = if pb.guided_unseen(t.enemy_last_seen.map(|l| s.tick - l.0)) && flow.is_some() {
+-        let at: Vec<(State, f32)> = wide
++    LAST_PLACES.with(|l| *l.borrow_mut() = places.iter().map(|(o, w)| (set_down(s, me, o, pb.tree_pv_fog_timers), *w / sum)).collect());
++    // `store_guide_hidden`: the exact solver goes round the same positions meanwhile
++    let beside: Vec<crate::guide::Beside> = if pb.store_guide_hidden && pb.store_guide > 0 && flow.is_some() {
++        let at: Vec<(State, f32)> = places
+             .iter()
+-            .map(|(o, w, pads)| (set_down(s, me, (o, pads), t.healing, pb.tree_pv_fog_timers), *w))
++            .map(|(o, w)| (set_down(s, me, o, pb.tree_pv_fog_timers), *w))
+             .collect();
+         crate::guide::start_round(e, &at, me, guide_how(pb, None, crate::worked::Saver::by(e, pb, t.seed, me), started, started + std::time::Duration::from_millis(deadline)))
+     } else {
+@@ -4409,7 +4203,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+     let mut stood: Vec<(f32, Vec<(RawTurn, u32, f32)>, Option<Vec<bool>>)> = Vec::new();
+     // for each search on the GPU: ms since the turn came at its start, its end, and when it ended
+     let mut times: Vec<[u64; 3]> = Vec::new();
+-    for (o, w, pads) in places.iter() {
++    for (o, w) in places.iter() {
+         // A search on the GPU may end some ms after its time, waiting for the last answers. When that has used up
+         // the move's time, the guesses left, which have the smallest weights, are not searched: each would take its
+         // first batch, 3 ms and such a wait on top.
+@@ -4417,7 +4211,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+             break;
+         }
+         let weight = w / sum;
+-        let root = set_down(s, me, (o, pads), t.healing, pb.tree_pv_fog_timers);
++        let root = set_down(s, me, o, pb.tree_pv_fog_timers);
+         spent += weight;
+         let until = begun + (deadline.saturating_sub(begun) as f32 * spent) as u64;
+         let share = if pb.tree_iters > 0 { ((pb.tree_iters as f32 * weight) as u32).max(1) } else { 0 };
+@@ -4492,27 +4286,20 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+                     lines = 0;
+                 }
+             }
+-            while !on_gpu && share > 0 {
+-                let chunk = share.saturating_sub(lines).min(500);
++            while !on_gpu {
++                // (with no time left a few lines are enough)
++                let chunk = if share > 0 { share.saturating_sub(lines).min(500) } else if seat.is_some() { 50 } else { 500 };
+                 search.iterate(&root, chunk);
+                 lines += chunk;
+-                if lines >= share {
++                if (share > 0 && lines >= share) || (share == 0 && started.elapsed().as_millis() as u64 >= until) {
+                     break;
+                 }
+             }
+-            if !on_gpu && share == 0 {
+-                lines += lines_by(&mut search, &root, started + std::time::Duration::from_millis(until));
+-            }
+             let found = (search.root(), search.root_earned(), search.value(), lines);
+             search.end();
+             found
+         };
+         done += lines;
+-        LAST_HIDDEN.with(|l| {
+-            if let Some(h) = l.borrow_mut().as_mut() {
+-                h.searched.push((times.last().map_or(0, |t| t[0]), r.clone()));
+-            }
+-        });
+         if !beside.is_empty() {
+             stood.push((weight, r[me].clone(), settled));
+         }
+@@ -4542,17 +4329,20 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+         guesses.push(PvGuess { state: root, weight, theirs: r[1 - me].iter().map(|a| (a.0, a.1)).collect() });
+     }
+     if !beside.is_empty() {
++        for (b, (_, list, settled)) in beside.iter().zip(&mut stood) {
++            heard_since(&b.guide, me, list, settled);
++            let only = b.said().only;
++            if let Some(l) = settled {
++                list.iter().zip(l.iter_mut()).for_each(|(a, ok)| *ok &= !only.contains(&a.0));
++            }
++        }
+         let most = |l: &[(RawTurn, f32, f32)]| l.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|a| a.0);
+         let was = most(&pooled);
+-        if let Some(l) = left_by(&beside, me, &mut stood) {
++        if let Some(l) = standing_somewhere(&stood) {
+             pooled = l;
+         }
+         // (the solver got as far as this on all of them)
+         let words: Vec<_> = beside.iter().take(stood.len()).map(|b| b.said().root.last().map(|g| (g.ticks, g.at, g.worth, [g.of[0], g.of[1], g.left[0], g.left[1]]))).collect();
+-        let depths = words.iter().map(|w| w.map_or(0, |w| w.0)).collect();
+-        let changed = most(&pooled) != was;
+-        // (the same on every guess that had a word)
+-        let gives = was.filter(|_| changed).and_then(|t| beside.iter().flat_map(|b| b.said().gives).filter(|g| g.0 == t).map(|g| g.1).reduce(f64::max));
+         let last = words.iter().copied().min_by_key(|w| w.map_or(0, |w| w.0)).flatten();
+         // GUIDE_ROUND=1, for looking into it: each guess with its weight, lines and the solver's words, and our turns before and after
+         if std::env::var_os("GUIDE_ROUND").is_some() {
+@@ -4563,7 +4353,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+             }).collect();
+             eprintln!("ROUND tick {} me {:?}: {each:?} was {was:?} now {:?}", s.tick, mine.pos, most(&pooled));
+         }
+-        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed, was, answer: false, unasked: false, gives, depths })));
++        SOLVER_SAID.with(|l| l.set(Some(SolverSaid { last, changed: most(&pooled) != was, was, answer: false, unasked: false })));
+         note = if note == "pv-gpu-flow-guess" { "pv-gpu-flow-guess-guided" } else { note };
+     }
+     let took = started.elapsed().as_millis() as u64;
+@@ -4794,18 +4584,12 @@ mod set_down_tests {
+         s.fighters[1].hp = 40;
+         s.fighters[1].cd_attack[0] = 3;
+         s.fighters[1].power_until = 17;
+-        let [off, on] = [false, true].map(|t| set_down(&s, 0, (&guess, &s.pads), false, t).fighters[1]);
++        let [off, on] = [false, true].map(|t| set_down(&s, 0, &guess, t).fighters[1]);
+         assert_eq!((off.pos, off.hp, off.cd_attack[0], off.power_until), ([5, 5], 40, 0, guess.power_until));
+         assert_eq!((on.pos, on.hp, on.cd_attack[0], on.power_until), ([5, 5], 40, 3, 17));
+         // a guess that has fired itself since then keeps its own, longer wait
+         let mut fired = guess;
+         fired.cd_attack[0] = 4;
+-        assert_eq!(set_down(&s, 0, (&fired, &s.pads), false, true).fighters[1].cd_attack[0], 4);
+-        // `track_healing`: the guess's own hp, and the pads as it left them
+-        let mut taken = s.pads;
+-        taken[0].available = false;
+-        let healed = set_down(&s, 0, (&guess, &taken), true, true);
+-        assert_eq!((healed.fighters[1].hp, healed.pads[0].available, healed.fighters[1].cd_attack[0]), (100, false, 3));
+-        assert_eq!(set_down(&s, 0, (&guess, &taken), false, true).pads, s.pads);
++        assert_eq!(set_down(&s, 0, &fired, true).fighters[1].cd_attack[0], 4);
+     }
+ }
+diff --git a/field-marshal/crates/bot/src/session.rs b/field-marshal/crates/bot/src/session.rs
+index 42e4c49f3..e7958a05e 100644
+--- a/field-marshal/crates/bot/src/session.rs
++++ b/field-marshal/crates/bot/src/session.rs
+@@ -431,13 +431,11 @@ impl Session {
+             let playbook = match assigned {
+                 Some((name, settings)) => self.cfg.playbooks.pick_with(&opponent, &name, &settings),
+                 None => base,
+-            }
+-            .on_map(&map);
++            };
+             let tracker = match Tracker::new(msg) {
+                 Ok(mut t) => {
+                     t.shot_origin |= playbook.track_shot_origin;
+                     t.unseen_deeds |= playbook.track_unseen;
+-                    t.healing |= playbook.track_healing;
+                     Some(t)
+                 }
+                 Err(e) => {
+@@ -674,8 +672,8 @@ impl Session {
+         // `store_guide`: what the exact solver beside the search came to
+         if let Some(b) = crate::policy::SOLVER_SAID.with(|l| l.take()) {
+             line["solver"] = match b.last {
+-                Some((ticks, ms, worth, [ours, theirs, left, left_theirs])) => json!({ "ticks": ticks, "ms": ms.round(), "worth": (worth * 100.0).round() / 100.0, "turns": [ours, theirs], "left": [left, left_theirs], "changed": b.changed, "answer": b.answer, "unasked": b.unasked, "gives": b.gives.map(|g| (g * 100.0).round() / 100.0), "depths": b.depths }),
+-                None => json!({ "ticks": 0, "changed": b.changed, "gives": b.gives.map(|g| (g * 100.0).round() / 100.0), "depths": b.depths }),
++                Some((ticks, ms, worth, [ours, theirs, left, left_theirs])) => json!({ "ticks": ticks, "ms": ms.round(), "worth": (worth * 100.0).round() / 100.0, "turns": [ours, theirs], "left": [left, left_theirs], "changed": b.changed, "answer": b.answer, "unasked": b.unasked }),
++                None => json!({ "ticks": 0 }),
+             };
+         }
+         let net_cap = tracker.net_cap_ms.get();
+diff --git a/field-marshal/crates/bot/src/tracker.rs b/field-marshal/crates/bot/src/tracker.rs
+index ed55fc9f8..3bc5035f2 100644
+--- a/field-marshal/crates/bot/src/tracker.rs
++++ b/field-marshal/crates/bot/src/tracker.rs
+@@ -16,7 +16,7 @@ use serde_json::{json, Value};
+ use victris_engine::geom::{add, chebyshev, DIR_VEC, P};
+ use victris_engine::observe::{as_tile, can_see, View};
+ use victris_engine::rules::AttackKind;
+-use victris_engine::state::{Area, FState, Pad, Projectile, Since, State, EMPTY_AREA, EMPTY_PROJECTILE, MAX_AREAS, MAX_PROJECTILES, NO_BUFF};
++use victris_engine::state::{Area, FState, Pad, Projectile, State, EMPTY_AREA, EMPTY_PROJECTILE, MAX_AREAS, MAX_PROJECTILES, NO_BUFF};
+ use victris_engine::step::UNLIMITED_TRAVEL;
+ use victris_engine::turn::RawTurn;
+ use victris_engine::{shipped, Engine, MapData, Rules};
+@@ -115,12 +115,6 @@ pub struct Tracker {
+     /// (`work_out`): its weapons' and its step's timers, and the pads it took. For a bot that
+     /// looks positions up, which has to have them right. Playbook `track_unseen` (off by default).
+     pub unseen_deeds: bool,
+-    /// What an opponent out of sight can have taken: a pad we see empty and did not take was its doing, and tells what
+-    /// it got; every guess of the search carries its own hp and pads (`policy::pv_guess_decide`). Without it a hidden
+-    /// opponent has the hp it was last seen with, whatever pad it walks onto. With `unseen_deeds`. Playbook `track_healing`.
+-    pub healing: bool,
+-    /// (`healing`) the damage of ours it was told to have taken this tick
+-    pub told_hurt: i32,
+     /// (`unseen_deeds`) the opponent's hp when last seen (full until it has been), less the damage we were told of since
+     known_hp: i32,
+     /// (`unseen_deeds`) it came into view this tick and nothing shows whether by a step of its own
+@@ -253,8 +247,6 @@ impl Tracker {
+             shots_seen: Vec::new(),
+             shot_origin: shot_fix(),
+             unseen_deeds: false,
+-            healing: false,
+-            told_hurt: 0,
+             known_hp: full_hp,
+             maybe_stepped: false,
+             stats: TrackStats::default(),
+@@ -285,8 +277,6 @@ impl Tracker {
+             shots_seen: Vec::new(),
+             shot_origin: shot_fix(),
+             unseen_deeds: false,
+-            healing: false,
+-            told_hurt: 0,
+             known_hp: full_hp,
+             maybe_stepped: false,
+             stats: TrackStats::default(),
+@@ -379,12 +369,6 @@ impl Tracker {
+         if self.unseen_deeds {
+             self.work_out(view, events, before);
+         }
+-        // when it last saw the other and each pad, for the network's inputs
+-        let mut since = before.0.map_or(Since::new(self.me), |b| b.since);
+-        since.look(&self.engine.rules, &self.engine.map, view.tick, view.me.pos, view.enemy.as_ref().map(|x| x.pos));
+-        if let Some(b) = self.belief.as_mut() {
+-            b.since = Since { who: self.me as u8, ..since };
+-        }
+         self.stats.count(&sync);
+         let their_id = self.enemy_id();
+         self.enemy_dashes += events
+@@ -656,8 +640,7 @@ impl Tracker {
+         let (e, enemy_no) = (&self.engine, (2 - me) as u8);
+         // Out of sight it is moved on by a guess of its turns. A pad that only the guess has taken
+         // is still there: what it took shows when it is seen again (below).
+-        // (`healing`: from the very tick it goes out of sight on, else the pad was gone and what it gave was too)
+-        if let (Some(was), true) = (before.0, !before.1 || self.healing && view.enemy.is_none()) {
++        if let (Some(was), false) = (before.0, before.1) {
+             for (i, d) in e.map.pads.iter().enumerate() {
+                 if !was.pads[i].available || s.pads[i].available || d.pos == s.fighters[me].pos || view.pickups.iter().any(|p| p.id as usize == i + 1 && p.ready_in > 0) {
+                     continue;
+@@ -679,40 +662,11 @@ impl Tracker {
+             self.known_hp = was.fighters[1 - me].hp;
+         }
+         self.known_hp -= hurt as i32;
+-        self.told_hurt = hurt as i32;
+-        // A pad that was there as far as we knew, now seen empty, and we did not take it: it did, and we see how long ago.
+-        let mut powered = None;
+-        if let (true, Some(was), None, Some(pr)) = (self.healing, before.0, &view.enemy, e.rules.pickups.as_ref()) {
+-            for p in view.pickups.iter().filter(|p| p.ready_in > 0 && was.pads[(p.id - 1) as usize].available) {
+-                let ours = events.iter().any(|v| {
+-                    v.get("kind").and_then(Value::as_str) == Some("pickup") && v.get("pad").and_then(Value::as_i64) == Some(p.id as i64) && v.get("fighter").and_then(Value::as_i64) != Some(enemy_no as i64)
+-                });
+-                if ours {
+-                    continue;
+-                }
+-                match p.kind {
+-                    victris_engine::map::PadKind::Health => {
+-                        if let Some(h) = pr.health {
+-                            self.known_hp = (self.known_hp + h.amount).min(e.rules.max_hp);
+-                        }
+-                    }
+-                    victris_engine::map::PadKind::Power => {
+-                        if let Some(q) = pr.power {
+-                            let left = q.duration - (q.respawn - p.ready_in as i32);
+-                            powered = (left > 0).then_some(view.tick + left - 1);
+-                        }
+-                    }
+-                }
+-            }
+-        }
+         let known = self.known_hp;
+         let o = &mut s.fighters[1 - me];
+         if view.enemy.is_none() && before.0.is_some() && known > 0 {
+             o.hp = known;
+         }
+-        if let Some(until) = powered {
+-            o.power_until = until;
+-        }
+         // What we are told it did this tick.
+         for v in events.iter().filter(|v| of(v, "fighter") || of(v, "owner")) {
+             // The zone hurts by how long it has been outside: the damage shown says which step it is on.
+diff --git a/field-marshal/crates/bot/tests/hidden.rs b/field-marshal/crates/bot/tests/hidden.rs
+index 2a553f9c6..056e26be9 100644
+--- a/field-marshal/crates/bot/tests/hidden.rs
++++ b/field-marshal/crates/bot/tests/hidden.rs
+@@ -25,7 +25,7 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
+             })
+             .collect();
+         let (from, d, margin) = (Instant::now(), 3, 2.0);
+-        let how = How { saver: None, threads: 1, ticks: d, further: 0, margin, fine: 0.0, alone: 0, alone_on: false, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
++        let how = How { saver: None, threads: 1, ticks: d, further: 0, margin, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(20) };
+         let round = start_round(e, &at, me, how);
+         let lists: Vec<[Vec<RawTurn>; 2]> = at.iter().map(|(s, _)| shares(e, &net, &PvConfig::default(), s).map(|l| l.iter().map(|a| a.0).collect())).collect();
+         // (the second search begins when the first has been told something)
+@@ -89,18 +89,15 @@ fn a_turn_is_refused_for_what_it_costs_over_all_likely_tiles() {
+ #[test]
+ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    // made up: pillars-21 at tick 40, both with all hp and every move ready, corner to corner. Standing still is refused, but it is the answer to
+-    // one of their turns
++    // tick 32 of a game lost on pillars: standing still walks into a dash with a slam, 40 hp, but is the answer to one of their turns
+     let e = lasting(&Engine::shipped("pillars-21"));
+-    let (mut s, me) = (e.new_match(7), 0);
+-    s.tick = 40;
+-    (s.fighters[me].pos, s.fighters[1 - me].pos) = ([8, 3], [9, 4]);
+-    s.pads.iter_mut().take(e.map.pads.len()).for_each(|p| p.available = true);
++    let v: serde_json::Value = serde_json::from_str(include_str!("tick32.json")).unwrap();
++    let (s, me) = (marshal::situation::from_json(e, &v["state"]).unwrap(), v["x"].as_u64().unwrap() as usize);
+     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/pillars-21.json")).unwrap().widened();
+     let lists: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+     let idle = lists[me].iter().position(|t| *t == RawTurn::IDLE).unwrap();
+     let from = Instant::now();
+-    let how = |end: u64| How { saver: None, threads: 1, ticks: 3, further: 0, margin: 2.0, fine: 0.0, alone: 0, alone_on: false, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
++    let how = |end: u64| How { saver: None, threads: 1, ticks: 3, further: 0, margin: 2.0, least: 32, line: 0, ahead: false, busy: false, twice: false, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(end) };
+     let one = marshal::guide::start(e, &s, me, None, Box::leak(Box::new(net)), PvConfig::default(), how(20));
+     let round = start_round(e, &[(s, 1.0)], me, how(20)).remove(0);
+     for (b, name) in [(one, "in sight"), (round, "hidden")] {
+@@ -120,24 +117,15 @@ fn a_refused_turn_that_answers_one_of_theirs_is_searched_but_not_played() {
+     }
+ }
+ 
+-/// A made-up position: arena-21 at tick 40, all pads there, the second fighter with 60 hp three tiles from the lower health pad and the
+-/// first six tiles north of it, both a few ticks from their next shot. Over 3 ticks a step south costs 8 hp and more, over 4 and 5 nothing;
+-/// other turns cost 8 hp over 3 and over 4 ticks; and one costs nothing over 3 and 4 hp or more over 4.
+-fn by_the_pad(e: &Engine) -> State {
+-    let mut s = e.new_match(7);
+-    s.tick = 40;
+-    (s.fighters[0].pos, s.fighters[0].hp, s.fighters[0].cd_attack[0]) = ([11, 9], 90, 3);
+-    (s.fighters[1].pos, s.fighters[1].hp, s.fighters[1].cd_attack[0]) = ([11, 15], 60, 6);
+-    s.pads.iter_mut().take(e.map.pads.len()).for_each(|p| p.available = true);
+-    s
+-}
+-
+-/// `by_the_pad`: what a step south costs over 3 ticks is gone a tick later.
++/// Tick 40 of a ladder game (`pad40.jsonl`): over 3 ticks a step south costs 24 hp, over 4 and more nothing.
+ #[test]
+ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    let e = lasting(&Engine::shipped("arena-21"));
+-    let s = by_the_pad(e);
++    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
++    let e = lasting(&r.engine);
++    let mut s = e.new_match(r.seed);
++    r.ticks.iter().for_each(|t| { e.step(&mut s, &t.turns); });
++    assert_eq!((s.tick, s.fighters[1].pos), (40, [13, 15]));
+     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+     let me = 1;
+     let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+@@ -149,7 +137,7 @@ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
+     let net: &'static PvNet = Box::leak(Box::new(net));
+     for (twice, round) in [(false, false), (true, false), (false, true), (true, true)] {
+         let from = Instant::now();
+-        let how = How { saver: None, threads: 1, ticks: 5, further: 0, margin: 8.0, fine: 0.0, alone: 0, alone_on: false, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
++        let how = How { saver: None, threads: 1, ticks: 5, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice, own: false, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
+         b.guide.show(list.clone());
+         // what was said over 3, 4 and 5 ticks (on a busy machine a word may be gone before it is read: the next one stands in its place)
+@@ -180,8 +168,10 @@ fn a_turn_whose_cost_is_gone_a_tick_later_is_not_refused() {
+ #[test]
+ fn a_turn_that_comes_up_late_is_refused_too() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    let e = lasting(&Engine::shipped("arena-21"));
+-    let s = by_the_pad(e);
++    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
++    let e = lasting(&r.engine);
++    let mut s = e.new_match(r.seed);
++    r.ticks.iter().for_each(|t| { e.step(&mut s, &t.turns); });
+     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+     let me = 1;
+     let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+@@ -191,7 +181,7 @@ fn a_turn_that_comes_up_late_is_refused_too() {
+     let net: &'static PvNet = Box::leak(Box::new(net));
+     for round in [false, true] {
+         let from = Instant::now();
+-        let how = How { saver: None, threads: 1, ticks: 4, further: 0, margin: 8.0, fine: 0.0, alone: 0, alone_on: false, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
++        let how = How { saver: None, threads: 1, ticks: 4, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
+         let mut l = list.clone();
+         l[me].remove(bad);
+@@ -211,43 +201,6 @@ fn a_turn_that_comes_up_late_is_refused_too() {
+     }
+ }
+ 
+-/// A loss that only shows over 4 ticks: the rule of two depths lets the turn through where no fifth is reached, with `alone` 4 it is refused, by
+-/// one thread or by more, on one likely position or two; and one that costs a little less than twice the limit is refused with finer steps.
+-#[test]
+-fn four_ticks_count_by_themselves() {
+-    std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    let e = lasting(&Engine::shipped("arena-21"));
+-    let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/arena-21.json")).unwrap().widened();
+-    let (s, me) = (by_the_pad(e), 1);
+-    let list: [Vec<RawTurn>; 2] = shares(e, &net, &PvConfig::default(), &s).map(|l| l.iter().map(|a| a.0).collect());
+-    let mut live = Live::new(e, &s, me, 60.0, None, false);
+-    let by: Vec<Vec<f64>> = (3..=4).map(|d| { let v = live.worth(d).unwrap(); live.at_least(d, v, &list[me], &[0.5, 4.0], false).unwrap() }).collect();
+-    assert_eq!(by[1].iter().copied().fold(f64::MAX, f64::min), 0.0);
+-    let bad = (0..list[me].len()).find(|i| by[0][*i] == 0.0 && by[1][*i] >= 4.0).expect("a turn that costs nothing over 3 ticks and 4 hp or more over 4");
+-    for (alone, threads, places) in [(0, 1, 1), (4, 1, 1), (4, 2, 2), (4, 3, 2), (0, 2, 2)] {
+-        let from = Instant::now();
+-        let how = How { saver: None, threads, ticks: 4, further: 0, margin: 2.0, fine: 0.5, alone, alone_on: false, least: u32::MAX, line: 0, ahead: false, busy: false, twice: true, own: true, ends: 0.0, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+-        let at = vec![(s, 1.0); places];
+-        let all = start_round(e, &at, me, how);
+-        all.iter().for_each(|b| b.guide.show(list.clone()));
+-        // the last word: said when each position was asked about over 4 ticks
+-        let mut stands = None;
+-        while all.iter().any(|b| b.said().root.last().is_none_or(|r| r.ticks < 4)) {
+-            assert!(from.elapsed() < Duration::from_secs(50), "nothing said over 4 ticks");
+-            std::thread::sleep(Duration::from_millis(1));
+-        }
+-        std::thread::sleep(Duration::from_millis(300));
+-        for t in all[0].guide.heard() {
+-            let Keep::Open(open, _) = &t.keep[me] else { panic!("nothing said of our turns") };
+-            stands = Some(open[bad] && !all[0].said().only.contains(&list[me][bad]));
+-        }
+-        // what it gives up is in the log as it was reckoned: 2 hp and more where that refused it
+-        let gives = all[0].said().gives.iter().find(|g| g.0 == list[me][bad]).expect("asked about").1;
+-        assert_eq!(gives >= 2.0 - 1e-6, alone == 4, "alone {alone}: gives up {gives}");
+-        assert_eq!(stands, Some(alone == 0), "alone {alone}, {threads} threads, {places} positions, tick {}: {:?}", s.tick, list[me][bad]);
+-    }
+-}
+-
+ /// A shot that joined the search's list after the solver's last question can be played, a refused turn cannot.
+ #[test]
+ fn a_turn_nobody_asked_about_stands() {
+@@ -270,8 +223,10 @@ fn a_turn_nobody_asked_about_stands() {
+ #[test]
+ fn the_way_to_a_pad_counts_for_a_turn() {
+     std::env::set_var("VICTRIS_STORE_BITS", "18");
+-    let e = lasting(&Engine::shipped("arena-21"));
+-    let s = by_the_pad(e);
++    let r = victris_engine::replay::parse_replay(include_str!("pad40.jsonl")).unwrap();
++    let e = lasting(&r.engine);
++    let mut s = e.new_match(r.seed);
++    r.ticks.iter().for_each(|t| { e.step(&mut s, &t.turns); });
+     let me = 1;
+     let mut live = Live::new(e, &s, me, 60.0, None, false);
+     live.worth(3).unwrap();
+@@ -289,7 +244,7 @@ fn the_way_to_a_pad_counts_for_a_turn() {
+     // turns left standing for us after 3 ticks, without and with what the ticks do not count
+     let left = |own: bool, ends: f64, round: bool| -> usize {
+         let from = Instant::now();
+-        let how = How { saver: None, threads: 1, ticks: 3, further: 0, margin: 8.0, fine: 0.0, alone: 0, alone_on: false, least: u32::MAX, line: 0, ahead: false, busy: false, twice: false, own, ends, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
++        let how = How { saver: None, threads: 1, ticks: 3, further: 0, margin: 8.0, least: u32::MAX, line: 0, ahead: false, busy: false, twice: false, own, ends, among: None, shelf: None, started: from, end: from + Duration::from_secs(60) };
+         let b = if round { start_round(e, &[(s, 1.0)], me, how).pop().unwrap() } else { marshal::guide::start(e, &s, me, None, net, PvConfig::default(), how) };
+         b.guide.show(list.clone());
+         loop {
+@@ -309,13 +264,3 @@ fn the_way_to_a_pad_counts_for_a_turn() {
+         assert!(plain == own && ends >= own && own < list[me].len());
+     }
+ }
+-
+-/// `store_guide_fog`: the solver keeps to the first ticks after the opponent was last seen; without it, to none.
+-#[test]
+-fn the_solver_is_quiet_long_after_the_opponent_was_seen() {
+-    let book = |more: &str| marshal::policy::Playbook::from_json("t", &serde_json::from_str(&format!(r#"{{ "store_guide": 1, "store_guide_hidden": true{more} }}"#)).unwrap());
+-    let says = |more: &str| [Some(1), Some(10), Some(11), None].map(|n| book(more).guided_unseen(n));
+-    assert_eq!(says(""), [true; 4]);
+-    assert_eq!(says(r#", "store_guide_fog": 10"#), [true, true, false, false]);
+-    assert_eq!(says(r#", "store_guide_fog": 10, "store_guide_hidden": false"#), [false; 4]);
+-}
+diff --git a/field-marshal/crates/bot/tests/onmap.rs b/field-marshal/crates/bot/tests/onmap.rs
+deleted file mode 100644
+index 082a21b18..000000000
+--- a/field-marshal/crates/bot/tests/onmap.rs
++++ /dev/null
+@@ -1,39 +0,0 @@
+-//! `"maps"` in a playbook: one map's own settings, laid over the others when a match is played there. And
+-//! `tree_pv_carry`: the guesses at a hidden opponent go on while we can't act.
+-
+-use marshal::arena::play;
+-use marshal::policy::{Playbook, PV_GUESS_STATS};
+-use serde_json::json;
+-use std::sync::atomic::Ordering::Relaxed;
+-use victris_engine::Engine;
+-
+-#[test]
+-fn a_map_has_settings_of_its_own() {
+-    let v = json!({ "tree_ms": 450, "tree_pv_fog_ticks": 10, "tree_pv_dir": "all", "maps": { "columns-21": { "tree_pv_fog_ticks": 1000, "tree_pv_dir": "one", "tree_pv_open": true } } });
+-    let all = Playbook::from_json("test", &v);
+-    let (one, other) = (all.on_map("columns-21"), all.on_map("pillars-21"));
+-    assert_eq!((one.name.as_str(), one.tree_ms, one.tree_pv_fog_ticks, one.tree_pv_dir.as_str(), one.tree_pv_open), ("test", 450, 1000, "one", true));
+-    for p in [&all, &other] {
+-        assert_eq!((p.tree_ms, p.tree_pv_fog_ticks, p.tree_pv_dir.as_str(), p.tree_pv_open), (450, 10, "all", false));
+-    }
+-    // (asked for a second time, as the arena does with a match's own playbook, nothing changes)
+-    assert_eq!(one.on_map("columns-21").tree_pv_fog_ticks, 1000);
+-}
+-
+-#[test]
+-fn guesses_go_on_while_we_cannot_act() {
+-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv");
+-    let book = |carry: bool| Playbook::from_json("test", &json!({ "tree_ms": 5000, "tree_iters": 400, "tree_pv_dir": dir.to_str().unwrap(), "tree_pv_fog_ticks": 1000, "tree_pv_open": true, "tree_pv_lead": 64, "tree_pv_unseen_lead": true, "tree_pv_carry": carry, "track_unseen": true }));
+-    assert!(!Playbook::from_json("test", &json!({})).tree_pv_carry, "the switch must be off unless asked for");
+-    let e = Engine::shipped("columns-21");
+-    let guesses = |carry: bool| {
+-        let before = PV_GUESS_STATS[0].load(Relaxed);
+-        let b = book(carry);
+-        let g = play(&e, 5, [&b, &b]);
+-        assert_eq!(g.mismatches, 0, "the tracker lost the game");
+-        (PV_GUESS_STATS[0].load(Relaxed) - before) as f64 / g.ticks as f64
+-    };
+-    let (with, without) = (guesses(true), guesses(false));
+-    println!("decisions over guesses a tick: {with:.2} with the switch, {without:.2} without");
+-    assert!(with > without, "no guess was searched on the ticks we cannot act");
+-}
+diff --git a/field-marshal/crates/bot/tests/pvflow.rs b/field-marshal/crates/bot/tests/pvflow.rs
+index f7b8049d4..08bb7bce9 100644
+--- a/field-marshal/crates/bot/tests/pvflow.rs
++++ b/field-marshal/crates/bot/tests/pvflow.rs
+@@ -106,14 +106,6 @@ fn whole_games_with_the_tree_on_the_processor_and_the_rest_on_the_gpu() {
+     std::thread::sleep(std::time::Duration::from_millis(2100));
+     let g = play(&Engine::shipped("columns-21"), 14, [&with, &with]);
+     assert!(g.mismatches == 0 && counts()[0] > after[0] + 20 && counts()[4] == after[4], "it was not used again after the silence");
+-
+-    // a network that decides every tick out of sight: from the first one on, with all the shots, and while we can't act too
+-    let before = counts();
+-    let own = Playbook { tree_pv_open: true, tree_pv_carry: true, tree_pv_unseen_lead: true, tree_pv_fog_ticks: 1000, tree_pv_corner_shots: true, tree_pv_wall_shots: true, track_unseen: true, tree_pv_flow_out: 1, ..with.clone() };
+-    let g = play(&Engine::shipped("columns-21"), 15, [&own, &own]);
+-    let searches = counts()[0] - before[0];
+-    println!("every tick: {} ticks, {searches} searches", g.ticks);
+-    assert!(g.mismatches == 0 && counts()[4] == before[4] && searches as i32 > 2 * g.ticks, "not every tick was decided by this search");
+     pv_forget();
+     assert_eq!(pv_kept(), (0, 0));
+ }
+diff --git a/field-marshal/crates/bot/tests/unseen.rs b/field-marshal/crates/bot/tests/unseen.rs
+index 69257427d..f6f4b7995 100644
+--- a/field-marshal/crates/bot/tests/unseen.rs
++++ b/field-marshal/crates/bot/tests/unseen.rs
+@@ -95,48 +95,3 @@ fn the_zone_damage_shown_says_how_long_it_has_been_outside() {
+     }
+     assert!(steps[0] == 20 && steps[1] > 0, "{steps:?}");
+ }
+-
+-/// `healing`: the other, hurt, steps onto a health pad and out of our sight with the same step. The pad must not be believed
+-/// used up with nothing gained from it; and when we see the pad empty, it has healed.
+-#[test]
+-fn what_a_pad_gives_out_of_sight_is_not_lost() {
+-    use victris_engine::geom::{add, DIR_VEC};
+-    use victris_engine::observe::can_see;
+-    for map in ["columns-21", "pillars-21", "arena-21"] {
+-        let e = Engine::shipped(map);
+-        let sees = |a, b| can_see(&e.rules, &e.map, a, b);
+-        let floor: Vec<_> = e.map.floor_tiles().collect();
+-        let (n, pad) = e.map.pads.iter().enumerate().find(|(_, p)| p.kind == PadKind::Health).map(|(n, p)| (n, p.pos)).unwrap();
+-        // a tile next to the pad, and one of ours that sees it but not the pad
+-        let Some((from, me)) = (0..8).map(|d| add(pad, DIR_VEC[d])).filter(|f| floor.contains(f))
+-            .find_map(|f| floor.iter().find(|m| sees(**m, f) && !sees(**m, pad)).map(|m| (f, *m))) else { continue };
+-        let onto = (0..8u8).find(|d| add(from, DIR_VEC[*d as usize]) == pad).unwrap();
+-        let mut t = Tracker::for_engine(e.clone(), 0, 3);
+-        (t.unseen_deeds, t.healing) = (true, true);
+-        let mut s = e.new_match(3);
+-        while s.tick < 40 {
+-            t.observe(&View::from_state(&e, &s, 0), &[], Some(RawTurn::IDLE));
+-            e.step(&mut s, &[RawTurn::IDLE; 2]);
+-        }
+-        (s.fighters[0].pos, s.fighters[1].pos, s.fighters[1].hp) = (me, from, 59);
+-        t.observe(&View::from_state(&e, &s, 0), &[], Some(RawTurn::IDLE));
+-        assert_eq!(t.belief.unwrap().fighters[1].hp, 59, "{map}");
+-        let mut events = Vec::new();
+-        e.step_events(&mut s, &[RawTurn::IDLE, RawTurn { mv: DirIn::Dir(onto), ..RawTurn::IDLE }], &mut events);
+-        assert_eq!((s.fighters[1].hp, s.pads[n].available), (91, false), "{map}: it did not take the pad");
+-        let view = View::from_state(&e, &s, 0);
+-        assert!(view.enemy.is_none(), "{map}");
+-        let told: Vec<Value> = visible_events(&e, &s, 0, &events).iter().map(|v| v.to_json(&e)).collect();
+-        t.observe(&view, &told, Some(RawTurn::IDLE));
+-        let b = t.belief.unwrap();
+-        assert!(b.pads[n].available || b.fighters[1].hp == 91, "{map}: the pad is gone and it has {} hp", b.fighters[1].hp);
+-        // we come to where the pad is in view and the other is not
+-        e.step(&mut s, &[RawTurn::IDLE; 2]);
+-        let look = floor.iter().find(|m| sees(**m, pad) && !sees(**m, s.fighters[1].pos)).copied();
+-        s.fighters[1].pos = floor.iter().copied().find(|p| look.is_none() && !sees(pad, *p) && *p != me).unwrap_or(s.fighters[1].pos);
+-        s.fighters[0].pos = look.unwrap_or(add(pad, DIR_VEC[(0..8).find(|d| floor.contains(&add(pad, DIR_VEC[*d])) && !sees(add(pad, DIR_VEC[*d]), s.fighters[1].pos)).unwrap()]));
+-        t.observe(&View::from_state(&e, &s, 0), &[], Some(RawTurn::IDLE));
+-        let b = t.belief.unwrap();
+-        assert_eq!((b.fighters[1].hp, b.pads[n].available), (91, false), "{map}: a pad seen empty");
+-    }
+-}
+diff --git a/field-marshal/crates/engine/src/lib.rs b/field-marshal/crates/engine/src/lib.rs
+index 310538aef..cce6b37a2 100644
+--- a/field-marshal/crates/engine/src/lib.rs
++++ b/field-marshal/crates/engine/src/lib.rs
+@@ -164,7 +164,6 @@ impl Engine {
+             result: None,
+             seed,
+             rng,
+-            since: Since::NOBODY,
+         }
+     }
+ 
+diff --git a/field-marshal/crates/engine/src/map.rs b/field-marshal/crates/engine/src/map.rs
+index 2f9ffc0a2..ad3df23b0 100644
+--- a/field-marshal/crates/engine/src/map.rs
++++ b/field-marshal/crates/engine/src/map.rs
+@@ -336,23 +336,6 @@ impl MapData {
+         }
+     }
+ 
+-    /// Works out the aims of `shot_aim`, and with `walls` those of `shot_aim_off_wall`, from every
+-    /// tile now: some 8 ms a tile and kind, 3 to 5 s a map in all, which a search that meets the
+-    /// tiles for the first time would otherwise pay in the middle of a turn. They are kept for the
+-    /// process, so once is enough for every match on a map with these walls.
+-    pub fn work_out_shots(&self, walls: bool) {
+-        for i in 0..self.w * self.h {
+-            let from = [i % self.w, i / self.w];
+-            if self.is_wall(from) {
+-                continue;
+-            }
+-            self.reach[i as usize].get_or_init(|| self.reach_from(from));
+-            if walls {
+-                self.bounce[i as usize].get_or_init(|| self.bounce_from(from));
+-            }
+-        }
+-    }
+-
+     fn bounce_from(&self, from: P) -> Box<[[i8; 2]]> {
+         let n = (self.w * self.h) as usize;
+         let mut aim = vec![[0i8; 2]; n];
+diff --git a/field-marshal/crates/engine/src/pvnet.rs b/field-marshal/crates/engine/src/pvnet.rs
+index 7d9884ac2..ace32a612 100644
+--- a/field-marshal/crates/engine/src/pvnet.rs
++++ b/field-marshal/crates/engine/src/pvnet.rs
+@@ -76,14 +76,7 @@ pub const IN_RING: usize = B_RING_T + N_RING_T;
+ const B_SOON: usize = IN_RING;
+ const N_SOON: usize = 2 * PADS;
+ /// Number of inputs of one view.
+-pub const IN_SOON: usize = B_SOON + N_SOON;
+-// how long ago the side whose knowledge the position is (`State::since`) last saw the other fighter and each pad that may have been taken
+-// since: two numbers each, up to 10 and up to 40 ticks. First for the view of that side itself, then the same for the other fighter's view.
+-// Nobody's knowledge, or seen now: none of them.
+-const B_SINCE: usize = IN_SOON;
+-const N_SINCE: usize = 2 * (1 + PADS);
+-/// Inputs in all. Networks made before the ones above read the first `IN_SOON`.
+-pub const IN: usize = B_SINCE + 2 * N_SINCE;
++pub const IN: usize = B_SOON + N_SOON;
+ /// The most inputs that can be other than zero at once.
+ pub const CAP: usize = 192;
+ 
+@@ -95,15 +88,13 @@ pub struct Inputs {
+     pub n0: usize,
+     /// how many of them, the first, are inputs an `IN_RING` network has
+     pub n1: usize,
+-    /// how many of them, the first, are inputs an `IN_SOON` network has
+-    pub n2: usize,
+     pub idx: [u16; CAP],
+     pub val: [f32; CAP],
+ }
+ 
+ impl Default for Inputs {
+     fn default() -> Inputs {
+-        Inputs { n: 0, n0: 0, n1: 0, n2: 0, idx: [0; CAP], val: [0.0; CAP] }
++        Inputs { n: 0, n0: 0, n1: 0, idx: [0; CAP], val: [0.0; CAP] }
+     }
+ }
+ 
+@@ -400,18 +391,6 @@ fn encode_as(e: &Engine, s: &State, x: usize, see: Option<f32>, out: &mut Inputs
+         out.put(B_SOON + 2 * i, (10 - left).max(0) as f32 / 10.0);
+         out.put(B_SOON + 2 * i + 1, (40 - left).max(0) as f32 / 40.0);
+     }
+-    out.n2 = out.n;
+-    if s.since.who < 2 {
+-        let b = B_SINCE + if s.since.who as usize == x { 0 } else { N_SINCE };
+-        let mut ago = |k: usize, seen: i16| {
+-            let n = (s.tick - seen as i32).max(0);
+-            out.put(b + 2 * k, n.min(10) as f32 / 10.0);
+-            out.put(b + 2 * k + 1, n.min(40) as f32 / 40.0);
+-        };
+-        ago(0, s.since.other);
+-        // (an empty pad can't be taken)
+-        (0..PADS.min(e.map.pads.len())).filter(|i| s.pads[*i].available).for_each(|i| ago(1 + i, s.since.pads[i]));
+-    }
+ }
+ 
+ pub const MOVES: usize = 17;
+@@ -957,8 +936,6 @@ impl PvNet {
+     fn count(&self, x: &Inputs) -> usize {
+         if self.n_in == IN {
+             x.n
+-        } else if self.n_in == IN_SOON {
+-            x.n2
+         } else if self.n_in == IN_RING {
+             x.n1
+         } else {
+@@ -980,11 +957,6 @@ impl PvNet {
+         PvNet { map: self.map.clone(), n_in: IN, h1: self.h1, h2: self.h2, w, pack: Default::default(), first: Default::default() }
+     }
+ 
+-    /// Whether it has learned anything from how long ago things were seen (`State::since`).
+-    pub fn reads_since(&self) -> bool {
+-        self.n_in == IN && self.w[B_SINCE * self.h1..IN * self.h1].iter().any(|w| *w != 0.0)
+-    }
+-
+     /// One pass over one view's inputs.
+     pub fn forward(&self, x: &Inputs, p: &mut Pass) {
+         self.hidden(x, p);
+@@ -1239,7 +1211,7 @@ impl PvNet {
+         let h1 = v.get("h1")?.as_u64()? as usize;
+         let h2 = v.get("h2")?.as_u64()? as usize;
+         let n_in = v.get("in")?.as_u64()? as usize;
+-        if (n_in != IN && n_in != IN_SOON && n_in != IN_RING && n_in != IN_OLD) || v.get("classes")?.as_u64()? as usize != CLASSES || h1 > MAX_H || h2 > MAX_H {
++        if (n_in != IN && n_in != IN_RING && n_in != IN_OLD) || v.get("classes")?.as_u64()? as usize != CLASSES || h1 > MAX_H || h2 > MAX_H {
+             return None;
+         }
+         let w: Vec<f32> = v.get("w")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+@@ -1481,7 +1453,6 @@ impl Sym {
+         }
+         for (i, j) in self.pad[k].iter().enumerate() {
+             t.pads[i] = s.pads[*j];
+-            t.since.pads[i] = s.since.pads[*j];
+         }
+         t
+     }
+diff --git a/field-marshal/crates/engine/src/pvsearch.rs b/field-marshal/crates/engine/src/pvsearch.rs
+index ba44e6129..8e7ac5b70 100644
+--- a/field-marshal/crates/engine/src/pvsearch.rs
++++ b/field-marshal/crates/engine/src/pvsearch.rs
+@@ -2313,8 +2313,7 @@ impl<'a> Search<'a> {
+         use std::collections::VecDeque;
+         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+         use std::sync::Mutex;
+-        // (before every line: one that meets tiles for the first time can take 50 ms, `MapData::work_out_shots`)
+-        let late = |_: u32| until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
++        let late = |n: u32| n % 32 == 0 && until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
+         let mut first = first;
+         self.show_root();
+         if threads <= 1 {
+diff --git a/field-marshal/crates/engine/src/state.rs b/field-marshal/crates/engine/src/state.rs
+index 4198b1cca..c1d0c1a5e 100644
+--- a/field-marshal/crates/engine/src/state.rs
++++ b/field-marshal/crates/engine/src/state.rs
+@@ -120,44 +120,6 @@ pub struct MatchResult {
+     pub final_tick: i32,
+ }
+ 
+-/// When one of the two fighters last saw what can change behind its back: the other fighter and each pad. It is
+-/// knowledge about a position and no part of it, so two positions that differ in nothing else are the same one.
+-#[derive(Clone, Copy, Debug)]
+-pub struct Since {
+-    /// whose knowledge this is (0 or 1); 2: nobody's, the network is then told nothing of it
+-    pub who: u8,
+-    /// the last tick it saw the other fighter, -1 before it has
+-    pub other: i16,
+-    /// the last tick it saw each pad, -1 before it has
+-    pub pads: [i16; MAX_PADS],
+-}
+-
+-impl PartialEq for Since {
+-    fn eq(&self, _: &Since) -> bool {
+-        true
+-    }
+-}
+-impl Eq for Since {}
+-
+-impl Since {
+-    pub const NOBODY: Since = Since { who: 2, other: -1, pads: [-1; MAX_PADS] };
+-    /// Fighter `who` at the start of a match, before it has looked.
+-    pub fn new(who: usize) -> Since {
+-        Since { who: who as u8, ..Since::NOBODY }
+-    }
+-    /// What it sees from tile `from` at `tick`, with the other fighter at `other` (None: not in sight, as far as it is told).
+-    pub fn look(&mut self, rules: &crate::rules::Rules, map: &crate::map::MapData, tick: i32, from: P, other: Option<P>) {
+-        if other.is_some_and(|p| crate::observe::can_see(rules, map, from, p)) {
+-            self.other = tick as i16;
+-        }
+-        for (i, d) in map.pads.iter().enumerate() {
+-            if crate::observe::can_see(rules, map, from, d.pos) {
+-                self.pads[i] = tick as i16;
+-            }
+-        }
+-    }
+-}
+-
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct State {
+     pub tick: i32,
+@@ -173,8 +135,6 @@ pub struct State {
+     /// kept only so the state hash matches the official one; the engine never draws again
+     pub seed: i64,
+     pub rng: u64,
+-    /// what one of the fighters has not looked at for how long; the engine keeps it up to date where it is somebody's
+-    pub since: Since,
+ }
+ 
+ impl State {
+diff --git a/field-marshal/crates/engine/src/step.rs b/field-marshal/crates/engine/src/step.rs
+index 60f652d7d..7b50af145 100644
+--- a/field-marshal/crates/engine/src/step.rs
++++ b/field-marshal/crates/engine/src/step.rs
+@@ -848,10 +848,6 @@ fn step_impl(rules: &Rules, map: &MapData, s: &mut State, turns: &[RawTurn; 2],
+     }
+     s.result = check_end(rules, s, tick);
+     s.tick += 1;
+-    if let Some(from) = s.fighters.get(s.since.who as usize).map(|f| f.pos) {
+-        let other = s.fighters[1 - s.since.who as usize];
+-        s.since.look(rules, map, s.tick, from, other.alive.then_some(other.pos));
+-    }
+     rec.sum
+ }
+ 
+diff --git a/field-marshal/crates/engine/tests/known.rs b/field-marshal/crates/engine/tests/known.rs
+index accf8c6cb..37415a9b7 100644
+--- a/field-marshal/crates/engine/tests/known.rs
++++ b/field-marshal/crates/engine/tests/known.rs
+@@ -73,7 +73,7 @@ fn a_hidden_opponent_changes_nothing() {
+             let mut x = Inputs::default();
+             encode_known(&e, &s, 0, &k, &mut x);
+             if tried == 0 {
+-                first = Inputs { n: x.n, n0: x.n0, n1: x.n1, n2: x.n2, idx: x.idx, val: x.val };
++                first = Inputs { n: x.n, n0: x.n0, n1: x.n1, idx: x.idx, val: x.val };
+             }
+             assert!(same(&first, &x), "{map}: the inputs changed with the hidden opponent on {b:?}");
+             tried += 1;
+diff --git a/field-marshal/crates/engine/tests/pvnet.rs b/field-marshal/crates/engine/tests/pvnet.rs
+index 16de6e200..4d8a2e938 100644
+--- a/field-marshal/crates/engine/tests/pvnet.rs
++++ b/field-marshal/crates/engine/tests/pvnet.rs
+@@ -446,10 +446,7 @@ fn weighing_compares_our_turns_against_what_is_expected_and_their_best_answer()
+             let top = before[0].iter().max_by_key(|a| a.1).unwrap().0;
+             assert!(w.iter().any(|a| a.turn == top));
+             // the turn to play is the search's own choice, unless another did better against the mix
+-            // (turns with equally many visits: any of them can be its choice)
+-            let most = before[0].iter().map(|a| a.1).max().unwrap();
+-            let chosen = before[0].iter().any(|a| a.0 == w[0].turn && a.1 == most);
+-            assert!(chosen || w[0].worth > w.iter().find(|a| a.turn == top).unwrap().worth);
++            assert!(w[0].turn == top || w[0].worth > w.iter().find(|a| a.turn == top).unwrap().worth);
+             // it spent lines, and no more than it was given
+             let after: u32 = search.root()[0].iter().map(|a| a.1).sum();
+             assert!(after > total && after <= total + 400, "{} lines spent of 400", after - total);
+@@ -608,13 +605,9 @@ fn a_position_no_line_was_played_on_from_is_searched_like_a_fresh_one() {
+     let net = random_net(23);
+     let mut s = e.new_match(11);
+     let mut tried = 0;
+-    // (how often such a position turns up hangs on the made-up network: as many ticks as it takes, 30 at least)
+-    for n in 0..200 {
+-        if n >= 30 && tried >= 5 {
+-            break;
+-        }
++    for _ in 0..30 {
+         if s.result.is_some() {
+-            s = e.new_match(11 + n);
++            break;
+         }
+         let mut kept = Search::new(&e, &net, PvConfig::default());
+         kept.iterate(&s, 400);
+diff --git a/field-marshal/crates/gpu/src/lib.rs b/field-marshal/crates/gpu/src/lib.rs
+index c330f0cdf..735564cd0 100644
+--- a/field-marshal/crates/gpu/src/lib.rs
++++ b/field-marshal/crates/gpu/src/lib.rs
+@@ -361,7 +361,6 @@ pub fn from_g(g: &GState) -> State {
+         result: None,
+         seed: g.seed,
+         rng: g.rng,
+-        since: Since::NOBODY,
+     };
+     if g.res_set != 0 {
+         s.result = Some(MatchResult {
+diff --git a/field-marshal/crates/gpunet/src/lib.rs b/field-marshal/crates/gpunet/src/lib.rs
+index 3f5110624..434bc2eae 100644
+--- a/field-marshal/crates/gpunet/src/lib.rs
++++ b/field-marshal/crates/gpunet/src/lib.rs
+@@ -111,7 +111,7 @@ impl GpuNet {
+                     x.idx[i] = (i * step + rng.below(step)) as u16;
+                     x.val[i] = rng.unit() as f32;
+                 }
+-                (x.n, x.n0, x.n1, x.n2) = (60, 60, 60, 60);
++                (x.n, x.n0, x.n1) = (60, 60, 60);
+                 self.put(k, v, &x);
+                 net.forward(&x, &mut pass);
+                 want.push((pass.g, pass.logits));
+diff --git a/field-marshal/crates/gpusearch/src/flow.rs b/field-marshal/crates/gpusearch/src/flow.rs
+index 33102ea5a..d918d378d 100644
+--- a/field-marshal/crates/gpusearch/src/flow.rs
++++ b/field-marshal/crates/gpusearch/src/flow.rs
+@@ -947,8 +947,7 @@ pub struct Slow<'a> {
+ }
+ 
+ impl<'a> Slow<'a> {
+-    pub fn new(mut maps: Vec<(&'a PvNet, Tables)>, how: &FlowHow, size: usize, lag: usize) -> Slow<'a> {
+-        maps.iter_mut().for_each(|m| m.1.told = m.0.reads_since());
++    pub fn new(maps: Vec<(&'a PvNet, Tables)>, how: &FlowHow, size: usize, lag: usize) -> Slow<'a> {
+         let (n, views) = (how.max_nodes as usize, 2 * size);
+         assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
+         Slow {
+diff --git a/field-marshal/crates/gpusearch/src/gpu.rs b/field-marshal/crates/gpusearch/src/gpu.rs
+index 8e2c0b590..d65c4c0d5 100644
+--- a/field-marshal/crates/gpusearch/src/gpu.rs
++++ b/field-marshal/crates/gpusearch/src/gpu.rs
+@@ -158,10 +158,9 @@ struct Map {
+ }
+ 
+ impl Map {
+-    fn open(net: &PvNet, mut t: Tables, how: &FlowHow, size: usize, side: bool, number: usize) -> Result<Map, String> {
++    fn open(net: &PvNet, t: Tables, how: &FlowHow, size: usize, side: bool, number: usize) -> Result<Map, String> {
+         let views = 2 * size;
+         let net = net.widened();
+-        t.told = net.reads_since();
+         if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
+             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
+         }
+diff --git a/field-marshal/crates/gpusearch/src/gs.h b/field-marshal/crates/gpusearch/src/gs.h
+index 4b468b26e..7e6d28391 100644
+--- a/field-marshal/crates/gpusearch/src/gs.h
++++ b/field-marshal/crates/gpusearch/src/gs.h
+@@ -56,7 +56,7 @@ typedef char schar;
+ #define DIR_EXTRA (DIRW * DIRW)
+ #define TURNS_MAX 160  /* room for the turns of one list: at most 10 for staying and each step, 8 for each dash, and a few */
+ #define KINDS 68       /* kinds of turn the network has a number for */
+-#define NET_IN 663
++#define NET_IN 643
+ #define CAPIN 192
+ 
+ #define ST_IDLE 0
+@@ -94,10 +94,7 @@ struct GPos {
+     GF f[2];
+     GShot s[GSHOTS];
+     GArea a[GAREAS];
+-    uchar who;                          // whose knowledge the position is (`State::since`): 0, 1, or 2 for nobody's
+-    uchar other, seen[GPADS], spare[2]; // for how many ticks it has not seen the other fighter and each pad, `AGES` at most
+ };
+-#define AGES 40
+ 
+ // one tick of a shot's flight, all from the tile it is on before. A tile, never more than 2 away, is 6 bits: 8 * (dy + 3) + dx + 3
+ struct GSweep {
+@@ -629,15 +626,6 @@ inline uint step(thread const World& c, device const GPos& from, device GPos& to
+     EACH for (int p = 0; p < GPADS; p++) to.respawn[p] = respawn[p];
+     to.f[0] = f[0];
+     to.f[1] = f[1];
+-    int who = from.who, on = who & 1;
+-    bool in_sight = who < 2 && sees(c, f[on].px, f[on].py, f[1 - on].px, f[1 - on].py, c.R->sight);
+-    to.who = (uchar)who;
+-    to.other = (uchar)(who < 2 && !in_sight ? imin_((int)from.other + 1, AGES) : 0);
+-    EACH for (int p = 0; p < GPADS; p++) {
+-        bool seen = who >= 2 || p >= c.R->n_pads || sees(c, f[on].px, f[on].py, c.R->pad_x[p], c.R->pad_y[p], c.R->sight);
+-        to.seen[p] = (uchar)(seen ? 0 : imin_((int)from.seen[p] + 1, AGES));
+-    }
+-    to.spare[0] = to.spare[1] = 0;
+     return (uint)result | (flags != 0 ? 256u : 0u);
+ }
+ 
+@@ -679,13 +667,6 @@ inline GName name_of(thread const GPos& s) {
+         name_more(k, (uint)b.owner | (uint)b.attack << 8 | (uint)b.px << 16 | (uint)b.py << 24);
+         name_more(k, (uint)(ushort)b.launched | (uint)(ushort)b.explodes << 16);
+     }
+-    if (s.who < 2) {
+-        // (a stocked pad's age is all the network reads)
+-        name_more(k, (uint)s.who | (uint)s.other << 8);
+-        uint x = 0;
+-        for (int i = 0; i < GPADS; i++) x |= (s.avail >> i & 1) != 0 ? (uint)s.seen[i] << (8 * i) : 0u;
+-        name_more(k, x);
+-    }
+     k.a ^= k.b >> 16;
+     k.b ^= k.a << 7;
+     return k;
+@@ -709,7 +690,6 @@ inline GName name_of(thread const GPos& s) {
+ #define B_CTX_ (B_PADS_ + 32)
+ #define B_RING_ (B_CTX_ + 3)
+ #define B_SOON_ (B_RING_ + 24)
+-#define B_SINCE_ (B_SOON_ + 2 * GPADS)
+ 
+ // The inputs that are not zero, as they are found. With `named` they get a name on the way.
+ struct Out {
+@@ -764,11 +744,9 @@ inline void fighter_inputs(thread const World& c, thread const GF& f, int tick,
+ // one; three inputs past the network's own stand for them (`Tables::rows` has the weights of each such group added up).
+ // Memory is read in two rounds: the position; then the lines of sight, the shots' directions and how far they have flown.
+ inline int encode(thread const World& c, device const GPos& s, int x, thread Out& o) {
+-    int tick = s.tick, zone = s.zone, n_shot = s.n_shot, n_area = s.n_area, who = s.who;
++    int tick = s.tick, zone = s.zone, n_shot = s.n_shot, n_area = s.n_area;
+     uint avail = s.avail;
+-    int respawn[GPADS], ages[1 + GPADS];
+-    ages[0] = s.other;
+-    EACH for (int p = 0; p < GPADS; p++) ages[1 + p] = s.seen[p];
++    int respawn[GPADS];
+     EACH for (int p = 0; p < GPADS; p++) respawn[p] = s.respawn[p];
+     GF f = s.f[x], q = s.f[1 - x];
+     uint sa[GSHOTS], sb[GSHOTS], ba[GAREAS], bb[GAREAS];
+@@ -905,16 +883,6 @@ inline int encode(thread const World& c, device const GPos& s, int x, thread Out
+     put(o, B_CTX_, (float)tick / 600.0f);
+     put(o, B_CTX_ + 1, (float)iclamp_(zone, 0, 15) / 15.0f);
+     if (!c.sums) on(o, B_CTX_ + 2);
+-    if (who < 2) {
+-        int b = B_SINCE_ + (who == x ? 0 : 2 * (1 + GPADS));
+-        put(o, b, (float)imin_(ages[0], 10) / 10.0f);
+-        put(o, b + 1, (float)imin_(ages[0], 40) / 40.0f);
+-        EACH for (int i = 0; i < GPADS; i++) {
+-            if (i >= c.R->n_pads || ((avail >> i) & 1) == 0) continue;
+-            put(o, b + 2 + 2 * i, (float)imin_(ages[1 + i], 10) / 10.0f);
+-            put(o, b + 3 + 2 * i, (float)imin_(ages[1 + i], 40) / 40.0f);
+-        }
+-    }
+     return o.n;
+ }
+ inline Out inputs_at(device ushort* idx, device float* val, bool named) {
+diff --git a/field-marshal/crates/gpusearch/src/lib.rs b/field-marshal/crates/gpusearch/src/lib.rs
+index 0432b1d0f..4428b22e1 100644
+--- a/field-marshal/crates/gpusearch/src/lib.rs
++++ b/field-marshal/crates/gpusearch/src/lib.rs
+@@ -31,8 +31,6 @@ pub const DIR_EXTRA: usize = DIRW * DIRW;
+ pub const EXTRA: usize = 32;
+ pub const LISTS: usize = 160;
+ pub const CAPIN: usize = 192;
+-/// ticks since a thing was seen that are told apart
+-const AGES: i32 = 40;
+ /// numbers of a view: its score, 68 kinds of turn, 3 spare
+ pub const OUT: usize = 72;
+ 
+@@ -47,9 +45,7 @@ pub struct GShot { pub meta: u8, pub k: u8, pub px: u8, pub py: u8, pub ox: u8,
+ pub struct GArea { pub owner: u8, pub attack: u8, pub px: u8, pub py: u8, pub launched: i16, pub explodes: i16 }
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+-pub struct GPos { pub tick: i16, pub zone: u8, pub n_shot: u8, pub n_area: u8, pub avail: u8, pub result: u8, pub flags: u8, pub respawn: [i16; PADS], pub f: [GF; 2], pub s: [GShot; SHOTS], pub a: [GArea; AREAS],
+-    /// whose knowledge it is (2: nobody's) and for how many ticks that one has not seen the other fighter and each pad, 40 at most
+-    pub who: u8, pub other: u8, pub seen: [u8; PADS], pub spare: [u8; 2] }
++pub struct GPos { pub tick: i16, pub zone: u8, pub n_shot: u8, pub n_area: u8, pub avail: u8, pub result: u8, pub flags: u8, pub respawn: [i16; PADS], pub f: [GF; 2], pub s: [GShot; SHOTS], pub a: [GArea; AREAS] }
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct GSweep { pub a: u32, pub b: u32, pub fx: u16, pub fy: u16 }
+@@ -90,10 +86,7 @@ impl GAims {
+ #[derive(Clone)]
+ pub struct Tables { pub rules: GRules, pub walls: Vec<u8>, pub free: Vec<u32>, pub los: Vec<u8>, pub near: Vec<u64>, pub sweeps: Vec<GSweep>, pub dirs: Vec<GDir>, pub reach: Vec<i8>, pub bounce: Vec<i8>, speed: i32,
+     /// whether `encode` lists three groups (`rows`) for the inputs that hang on tiles alone; the graphics chip always does
+-    pub sums: bool,
+-    /// whether positions carry how long ago each thing was seen (`State::since`): only for a network that has learned from it, since
+-    /// positions that differ in that alone are different ones then
+-    pub told: bool }
++    pub sums: bool }
+ 
+ impl Tables {
+     /// Err: rules or a map the kernels do not cover (they are the shipped ones today), said in words. `corners`: fill the
+@@ -155,7 +148,7 @@ impl Tables {
+             }
+         }
+         let near = (0..w * h).map(|i| m.walls_near(at(i))).collect();
+-        let mut t = Tables { rules: g, walls, free, los, near, sweeps: vec![], dirs: vec![GDir::default(); DIR_EXTRA + EXTRA], reach: vec![0; 2 * w * h * w * h], bounce: vec![0; 2 * w * h * w * h], speed, told: false, sums: false };
++        let mut t = Tables { rules: g, walls, free, los, near, sweeps: vec![], dirs: vec![GDir::default(); DIR_EXTRA + EXTRA], reach: vec![0; 2 * w * h * w * h], bounce: vec![0; 2 * w * h * w * h], speed, sums: false };
+         t.sweeps = vec![GSweep::default(); t.dirs.len() * g.kmax as usize];
+         for dy in -REACH..=REACH { for dx in -REACH..=REACH { t.direction((dy + REACH) as usize * DIRW + (dx + REACH) as usize, dx, dy)?; } }
+         if corners {
+@@ -253,8 +246,6 @@ impl Tables {
+         g.n_shot = s.n_projectiles;
+         for (i, a) in s.areas().iter().enumerate() { g.a[i] = GArea { owner: a.owner, attack: a.attack, px: a.pos[0] as u8, py: a.pos[1] as u8, launched: a.launched_tick as i16, explodes: a.explodes_tick as i16 }; }
+         g.n_area = s.n_areas;
+-        let ago = |seen: i16| (s.tick - seen as i32).clamp(0, AGES) as u8;
+-        (g.who, g.other, g.seen) = if self.told && s.since.who < 2 { (s.since.who, ago(s.since.other), std::array::from_fn(|i| if i < self.rules.n_pads as usize { ago(s.since.pads[i]) } else { 0 })) } else { (2, 0, [0; PADS]) };
+         Ok(g)
+     }
+ 
+@@ -286,14 +277,6 @@ impl Tables {
+         Ok(())
+     }
+ 
+-    /// `same`, and what is told of how long ago each thing was seen as well.
+-    pub fn told_same(&mut self, g: &GPos, s: &State) -> Result<(), String> {
+-        self.same(g, s)?;
+-        let want = self.pack(s)?;
+-        // (once it is over nobody reads it)
+-        if s.result.is_some() || (g.who, g.other, g.seen) == (want.who, want.other, want.seen) { Ok(()) } else { Err(format!("seen how long ago: kernel {:?}, engine {:?}", (g.who, g.other, g.seen), (want.who, want.other, want.seen))) }
+-    }
+-
+     pub fn raw(&self) -> RawTables { RawTables { rules: &self.rules, walls: self.walls.as_ptr(), free: self.free.as_ptr(), los: self.los.as_ptr(), near: self.near.as_ptr(), sweeps: self.sweeps.as_ptr(), dirs: self.dirs.as_ptr(), reach: self.reach.as_ptr(), bounce: self.bounce.as_ptr(), sums: self.sums as i32 } }
+ 
+     /// Rows of the first layer with the groups of `rows`.
+diff --git a/field-marshal/crates/gpusearch/src/net.metal b/field-marshal/crates/gpusearch/src/net.metal
+index 92c0ad9f1..bdf15f47c 100644
+--- a/field-marshal/crates/gpusearch/src/net.metal
++++ b/field-marshal/crates/gpusearch/src/net.metal
+@@ -1,4 +1,4 @@
+-// The network (as gpunet's kernels): 663 inputs, H1 and H2 hidden, OUT numbers. Weights in half floats, all
++// The network (as gpunet's kernels): 643 inputs, H1 and H2 hidden, OUT numbers. Weights in half floats, all
+ // three layers in one buffer, the biases in another. NV: the most views of a batch, a multiple of 32. ROWS: the first
+ // layer's inputs, with the groups of `Tables::rows` after the network's own.
+ #define ACT(z) ((z) / (1.0f + abs(z)))
+diff --git a/field-marshal/crates/gpusearch/src/tree.rs b/field-marshal/crates/gpusearch/src/tree.rs
+index c4536c4f9..8268e9106 100644
+--- a/field-marshal/crates/gpusearch/src/tree.rs
++++ b/field-marshal/crates/gpusearch/src/tree.rs
+@@ -157,8 +157,6 @@ fn alike(p: &GPos) -> String {
+     for i in 0..p.respawn.len() {
+         if p.avail >> i & 1 != 0 {
+             p.respawn[i] = 0;
+-        } else {
+-            p.seen[i] = 0;
+         }
+     }
+     for f in &mut p.f {
+diff --git a/field-marshal/crates/gpusearch/tests/flow.rs b/field-marshal/crates/gpusearch/tests/flow.rs
+index a459fabcd..bd63af491 100644
+--- a/field-marshal/crates/gpusearch/tests/flow.rs
++++ b/field-marshal/crates/gpusearch/tests/flow.rs
+@@ -5,9 +5,9 @@
+ 
+ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+ use std::time::{Duration, Instant};
+-use victris_engine::pvnet::{PvNet, IN, IN_SOON};
++use victris_engine::pvnet::PvNet;
+ use victris_engine::pvsearch::{pick, Guide, Keep, PvConfig, Rng, Search, Told};
+-use victris_engine::state::{Since, State};
++use victris_engine::state::State;
+ use victris_engine::{Engine, RawTurn};
+ use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, GGot, Kid, Lead, Lost, Not, Slow, SLOTS};
+ use victris_gpusearch::game::game as recorded;
+@@ -17,14 +17,6 @@ use victris_gpusearch::{GAims, GPos, Tables};
+ fn net(map: &str) -> PvNet {
+     PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened()
+ }
+-/// One that has learned from how long ago things were seen, as far as the search can tell: those inputs weigh something.
+-fn net_told(map: &str) -> PvNet {
+-    let (mut net, mut rng) = (net(map), Rng::new(3));
+-    let h1 = net.h1;
+-    net.w[IN_SOON * h1..IN * h1].iter_mut().for_each(|w| *w = rng.unit() as f32 * 0.6 - 0.3);
+-    assert!(net.reads_since());
+-    net
+-}
+ /// The turns of a root by their code, with their lines.
+ fn counts(l: &[(RawTurn, u32, f32)]) -> Vec<(u32, u32)> {
+     let mut v: Vec<_> = l.iter().map(|a| (a.0.pack().unwrap(), a.1)).collect();
+@@ -48,9 +40,9 @@ fn apart(a: &[Vec<(RawTurn, u32, f32)>; 2], b: &[Vec<(RawTurn, u32, f32)>; 2]) -
+ /// One game of 10 ticks from tick `from` on, `lines` a tick and a quarter of that while waiting. Returns
+ /// for each way of running the flow: the ticks with every count at the root the live search's, the
+ /// part of the lines that went elsewhere, on average, the ticks its tree was kept, and how often
+-/// its store was moved together. `since`: the positions are one fighter's knowledge, with how long ago it saw each thing.
+-fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since: bool) -> Vec<(u32, f64, u32, u32)> {
+-    let (e, net) = (Engine::shipped(map), if since { net_told(map) } else { net(map) });
++/// its store was moved together.
++fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow]) -> Vec<(u32, f64, u32, u32)> {
++    let (e, net) = (Engine::shipped(map), net(map));
+     let mut rng = Rng::new(seed);
+     let mut by: Vec<Flow<Slow>> = ways.iter().map(|how| Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], how, 256, 3), how)).collect();
+     let mut told = vec![(0, 0.0, 0, 0); ways.len()];
+@@ -65,9 +57,6 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
+             s = e.new_match(rng.below(100_000) as i64);
+         }
+     }
+-    if since {
+-        s.since = Since { other: s.tick as i16 - 7, ..Since::new((seed % 2) as usize) };
+-    }
+     let mut live = Search::new(&e, &net, cfg);
+     let mut last: Option<(State, [RawTurn; 2])> = None;
+     let ticks = 10;
+@@ -111,7 +100,7 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow], since
+     told
+ }
+ 
+-fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
++fn as_the_live_search(map: &str, seeds: [u64; 2]) {
+     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
+     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
+     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
+@@ -120,11 +109,11 @@ fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
+     for (g, seed) in seeds.into_iter().enumerate() {
+         // the settings the live bots use, and some they do not
+         let cfg = PvConfig { lead_at: [256, 100][g], corner: [[2, 2], [1, 0]][g], blind: [[false, false], [true, false]][g], even_root: [0.05, 0.25][g], ..PvConfig::default() };
+-        for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways, since)) {
++        for (a, t) in all.iter_mut().zip(game(map, seed, 400, cfg, &ways)) {
+             *a = (a.0 + t.0, a.1 + t.1 / 2.0, a.2 + t.2, a.3 + t.3);
+         }
+     }
+-    println!("{map}, 20 ticks, told how long ago things were seen {since}: {all:?}");
++    println!("{map}, 20 ticks: {all:?}");
+     // One line at a time is the live search, but where two turns score the same: which of them it takes
+     // hangs on the order they stand in. From there on the kept trees differ a little.
+     assert!(all[..2].iter().all(|a| a.0 >= 8 && a.1 < 0.03), "{map}: one line at a time is not the live search: {all:?}");
+@@ -134,22 +123,17 @@ fn as_the_live_search(map: &str, seeds: [u64; 2], since: bool) {
+ 
+ #[test]
+ fn whole_games_as_the_live_search_on_arena() {
+-    as_the_live_search("arena-21", [100, 101], false);
++    as_the_live_search("arena-21", [100, 101]);
+ }
+ #[test]
+ fn whole_games_as_the_live_search_on_columns() {
+-    as_the_live_search("columns-21", [100, 101], false);
++    as_the_live_search("columns-21", [100, 101]);
+ }
+ #[test]
+ fn whole_games_as_the_live_search_on_pillars() {
+-    as_the_live_search("pillars-21", [100, 101], false);
++    as_the_live_search("pillars-21", [100, 101]);
+ }
+ 
+-#[test]
+-fn whole_games_with_how_long_ago_things_were_seen() {
+-    as_the_live_search("columns-21", [102, 103], true);
+-    as_the_live_search("pillars-21", [102, 103], true);
+-}
+ #[test]
+ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
+     let maps = ["columns-21", "pillars-21"];
+diff --git a/field-marshal/crates/gpusearch/tests/kernels.rs b/field-marshal/crates/gpusearch/tests/kernels.rs
+index be41071e2..176faba03 100644
+--- a/field-marshal/crates/gpusearch/tests/kernels.rs
++++ b/field-marshal/crates/gpusearch/tests/kernels.rs
+@@ -12,17 +12,12 @@ fn as_the_engine(map: &str) {
+     let net = PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened();
+     assert!(cpu::sizes_agree(), "a struct is laid out otherwise in C++");
+     let mut t = Tables::new(&e, true).unwrap();
+-    t.told = true;
+     let (rows, first) = (t.rows(&net), &net.w[net.layout().t1..]);
+     let mut rng = Rng::new(77);
+     let (mut buf, mut p, mut x) = (Vec::new(), Pass::default(), Inputs::default());
+     let (mut ticks, mut shots, mut blasts, mut thrown, mut fewer) = (0, 0, 0, 0, Vec::new());
+     for g in 0..60 {
+         let mut s = e.new_match(g as i64);
+-        // whose knowledge the game is (two games in three): what it has not seen for how long goes with every position
+-        if g % 9 < 6 {
+-            s.since = victris_engine::state::Since::new(g % 2);
+-        }
+         // most games start in the middle: any tiles, hp and tick
+         if g % 3 > 0 {
+             let floor: Vec<_> = e.map.floor_tiles().collect();
+@@ -107,7 +102,7 @@ fn as_the_engine(map: &str) {
+             }
+             let next = cpu::step(&t, &[from], &[pair.map(|t| t.pack().unwrap())])[0];
+             e.step(&mut s, &pair);
+-            if let Err(why) = t.told_same(&next, &s) {
++            if let Err(why) = t.same(&next, &s) {
+                 panic!("{map} game {g} tick {}: {why}\n turns {pair:?}", s.tick);
+             }
+             shots = shots.max(s.n_projectiles);
+diff --git a/field-marshal/crates/gpusearch/tests/metal.rs b/field-marshal/crates/gpusearch/tests/metal.rs
+index 03f917007..e72db8c2e 100644
+--- a/field-marshal/crates/gpusearch/tests/metal.rs
++++ b/field-marshal/crates/gpusearch/tests/metal.rs
+@@ -4,9 +4,8 @@
+ 
+ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+ use std::time::{Duration, Instant};
+-use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES, IN_SOON};
++use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
+ use victris_engine::pvsearch::PvConfig;
+-use victris_engine::state::Since;
+ use victris_engine::{Engine, RawTurn};
+ use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lost};
+ use victris_gpusearch::tree::{adds_up, adds_up_joined, list, once, NONE};
+@@ -42,16 +41,7 @@ fn check(side: bool) {
+         // (from the start of a match, and from ticks on, where its own search has led it)
+         let mut s = e.new_match(5);
+         let (mut looked, mut ends, mut worst) = (0, 0, [0f32; 2]);
+-        // positions with those inputs, and the most that they change a value
+-        let (mut told_since, mut moved) = (0, 0f32);
+         for turn in 0..6 {
+-            // (half of the searches begin with one fighter's knowledge, by turns, so the network is told how long ago it saw things)
+-            if turn % 2 == 1 {
+-                s.since = Since { other: s.tick as i16 - 7, ..Since::new(turn / 2 % 2) };
+-                s.since.pads[turn / 2] = s.tick as i16 - 23;
+-            } else {
+-                s.since = Since::NOBODY;
+-            }
+             let cfg = PvConfig { corner: [3, 1], blind: [true, false], ..PvConfig::default() };
+             f.joining(0);
+             f.plant(m, &s, &cfg).unwrap();
+@@ -79,29 +69,17 @@ fn check(side: bool) {
+                 }
+                 let (idx, val, cnt) = cpu::encode(&check, &[pos[i]]);
+                 let mut out = vec![0f32; 2 * OUT];
+-                let mut without = [0f32; 2];
+                 for v in 0..2 {
+                     let k = cnt[v] as usize;
+-                    (x.n, x.n0, x.n1, x.n2) = (k, k, k, k);
++                    (x.n, x.n0, x.n1) = (k, k, k);
+                     x.idx[..k].copy_from_slice(&idx[v * CAPIN..][..k]);
+                     x.val[..k].copy_from_slice(&val[v * CAPIN..][..k]);
+                     net.forward(&x, &mut p);
+                     out[v * OUT] = p.g;
+                     out[v * OUT + 1..][..CLASSES].copy_from_slice(&p.logits);
+-                    without[v] = p.g;
+-                    let old = (0..k).filter(|i| (x.idx[*i] as usize) < IN_SOON).count();
+-                    if old < k {
+-                        // (those inputs come last)
+-                        assert!(x.idx[old..k].iter().all(|i| *i as usize >= IN_SOON));
+-                        (x.n, x.n0, x.n1, x.n2) = (old, old, old, old);
+-                        net.hidden(&x, &mut p);
+-                        without[v] = p.g;
+-                        told_since += v;
+-                    }
+                 }
+                 // half floats on the GPU, whole ones here
+                 worst[0] = worst[0].max((((out[0] - out[OUT]) * 0.5).tanh() - d.v).abs());
+-                moved = moved.max((((out[0] - out[OUT]) * 0.5).tanh() - ((without[0] - without[1]) * 0.5).tanh()).abs());
+                 if i == 0 {
+                     continue; // (the root's shares are made more even)
+                 }
+@@ -129,8 +107,6 @@ fn check(side: bool) {
+         println!("{}: {:.0}% of the boards were known to the network", maps[m], 100.0 * spared);
+         assert!(spared > 0.02, "{}: next to no board skipped the network", maps[m]);
+         println!("{}: {looked} positions as the processor has them, {ends} of them the end of a game; values off by at most {:.4}, shares by {:.4}", maps[m], worst[0], worst[1]);
+-        println!("{}: {told_since} of them with how long ago things were seen, which changes a value by up to {moved:.4}", maps[m]);
+-        assert_eq!(told_since > 0, net.reads_since());
+         assert!(worst[0] < 0.01 && worst[1] < 0.01, "{}: values off by up to {}, shares by {}", maps[m], worst[0], worst[1]);
+         // all ways to a position share it, by the names that the GPU gives them
+         for join in [1, 2, 0] {
+diff --git a/field-marshal/playbooks/flagship.json b/field-marshal/playbooks/flagship.json
+index dbfae23e0..d0dbde4ae 100644
+--- a/field-marshal/playbooks/flagship.json
++++ b/field-marshal/playbooks/flagship.json
+@@ -18,6 +18,12 @@
+     "tree_pv_fog_maps": [
+       "columns-21",
+       "pillars-21"
++    ],
++    "tree_pv_corner_shots": true,
++    "tree_pv_wall_shots": true,
++    "tree_pv_corner_maps": [
++      "columns-21",
++      "pillars-21"
+     ]
+   },
+   "opponents": {}
+diff --git a/fleet/playbooks/foot-soldier-blind.json b/fleet/playbooks/foot-soldier-blind.json
+deleted file mode 100644
+index 5490a8b22..000000000
+--- a/fleet/playbooks/foot-soldier-blind.json
++++ /dev/null
+@@ -1,44 +0,0 @@
+-{
+-  "default": {
+-    "name": "learned/wide+blind-columns",
+-    "tree_ms": 450,
+-    "tree_value": 1.0,
+-    "tree_gen": 13,
+-    "tree_dash_burst": true,
+-    "tree_depth_buff": 24,
+-    "tree_quiet_buff": 10,
+-    "tree_threads": 1,
+-    "tree_reuse": true,
+-    "tree_slam_prior": 0.228,
+-    "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/wide",
+-    "tree_pv_weigh": 0.0,
+-    "tree_pv_nodes": 150000,
+-    "tree_pv_fog_ticks": 10,
+-    "tree_pv_lead": 256,
+-    "tree_pv_fog_maps": [
+-      "columns-21",
+-      "pillars-21"
+-    ],
+-    "tree_pv_corner_shots": true,
+-    "tree_pv_wall_shots": true,
+-    "tree_pv_corner_maps": [
+-      "columns-21",
+-      "pillars-21"
+-    ],
+-    "maps": {
+-      "columns-21": {
+-        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/blind-small-a",
+-        "tree_pv_open": true,
+-        "tree_pv_unseen_lead": true,
+-        "tree_pv_fog_ticks": 1000,
+-        "tree_pv_carry": true,
+-        "track_unseen": true,
+-        "track_healing": true,
+-        "tree_pv_fog_timers": true,
+-        "track_shot_origin": true
+-      }
+-    }
+-  },
+-  "opponents": {},
+-  "_note": "foot-soldier, Dec 22 2026: columns with a 128x64 network taught from the isolation self-play's lessons (each side saw only its own view), which decides every tick, also out of sight; the other maps as before. Way back and checks: foot-soldier-blind.md beside this file."
+-}
+diff --git a/fleet/playbooks/foot-soldier-blind.md b/fleet/playbooks/foot-soldier-blind.md
+deleted file mode 100644
+index bb2e3bc75..000000000
+--- a/fleet/playbooks/foot-soldier-blind.md
++++ /dev/null
+@@ -1,32 +0,0 @@
+-# foot-soldier with a small network of the isolation self-play on columns
+-
+-For a bot that searches on the processor alone. The program is the scout's of `isolation.md` with one mend, `09d62aa83` (no long first moves, see
+-below); with this playbook nothing of it runs on the GPU. Only columns changes: a 128x64 network, the size of the one it replaces, taught from lesson games in which each side saw only its own
+-view, and the settings it was taught under. The search decides every tick there, before the first sight (`tree_pv_open`) and however long the
+-opponent stays hidden (`tree_pv_fog_ticks` 1000), its guesses go on through our own dashes (`tree_pv_carry`), and hp, timers and pads of a hidden
+-opponent are worked out from what is shown (`track_unseen`), and what the pads it walks onto give it (`track_healing`), its guns' reload times and the tile it fired from (`tree_pv_fog_timers`, `track_shot_origin`). Pillars and the open map play as before.
+-
+-**Network**, in a folder of its own on the mini, `/Volumes/Projects/victris/data/scout-nets/blind-small-a/`:
+-
+-- `columns-21.json`: `isolation/small/small-a.json` of the shared folder, sha256
+-  `15730b4e21f5dcd0ca64c63cbea7b68f0f933c1b57697b9af53a2c5c6b013ef1`
+-
+-`scout-nets/wide` stays the folder for the other two maps.
+-
+-**Build** (on the Mac): `fleet release build --ref 09d62aa83`. Not the release the scout runs: it lacks the mend.
+-**Install**: the network, then `foot-soldier-blind.json` in place of foot-soldier's playbook, then `fleet deploy foot-soldier <release>`.
+-**Way back**: `fleet deploy foot-soldier r60-560bb83` with the playbook it had before. Nothing else is touched.
+-
+-**Checked in the cloud:**
+-
+-- With the new keys off, 6 whole games at 2,500 lines (two on each map) are turn for turn those of `cad296c2e`, the program quarter-master's branch
+-  has, which itself is `560bb8380` with switches that are off here.
+-- At 10,000 lines a move against foot-soldier as it is, each side from its own view: 135 won, 3 drawn, 62 lost, 68.3% +-6.7.
+-- At live size, 450 ms a move on one core of a cloud machine, against foot-soldier as it is: 37 won, 6 drawn, 21 lost, 62.5% +-10.1. That was with
+-  the program before the mend, whose first moves ran long; no game was lost on the clock, since the clock was only measured there.
+-- The clock, with the mend: a start whose longest hidden move took 1,316 ms before (seed 961003, two games, on a busy machine) now has none over 466 ms
+-  out of sight and 456 ms in sight; the 99% marks are 462 and 454 ms, as today's bot beside it (461 and 453). At 1,500 lines a move the program plays
+-  the same games with the mend as without.
+-- A match that begins within the first seconds after the bot starts can still have a few long moves (up to 0.8 s on the busy cloud machine): the aims
+-  are worked out on threads of their own from the start on, about 8 ms a tile and kind here, 7 s a map on one core. So start it a minute before it queues, or
+-  accept the first moves of that one match.
+diff --git a/fleet/playbooks/foot-soldier.json b/fleet/playbooks/foot-soldier.json
+index f5fd4a038..41f1fbbae 100644
+--- a/fleet/playbooks/foot-soldier.json
++++ b/fleet/playbooks/foot-soldier.json
+@@ -18,8 +18,14 @@
+     "tree_pv_fog_maps": [
+       "columns-21",
+       "pillars-21"
++    ],
++    "tree_pv_corner_shots": true,
++    "tree_pv_wall_shots": true,
++    "tree_pv_corner_maps": [
++      "columns-21",
++      "pillars-21"
+     ]
+   },
+   "opponents": {},
+-  "_note": "foot-soldier's own playbook (the fleet's canary): field-marshal's flagship.json, with only the settings the search thread has cleared. Keep in step with flagship.json otherwise. Since 2026-11-22 ~22:30Z (the owner approved) it thinks 450 ms (tree_ms) against field-marshal's 300, for a ladder comparison; back to 300 if turns are lost."
+-}
+\ No newline at end of file
++  "_note": "foot-soldier's own playbook (the fleet's canary): field-marshal's flagship.json, with only the settings the search thread has cleared. Keep in step with flagship.json otherwise. Since 2026-11-22 ~22:30Z (the owner approved) it thinks 450 ms (tree_ms) against field-marshal's 300, for a ladder comparison; back to 300 if turns are lost. Since 2026-12-18 (the owner approved): shots from cover on columns-21 and pillars-21 (PR 11 switches tree_pv_corner_shots, tree_pv_wall_shots, tree_pv_corner_maps)."
++}
+diff --git a/fleet/playbooks/isolation.json b/fleet/playbooks/isolation.json
+deleted file mode 100644
+index 2dc9dd6d8..000000000
+--- a/fleet/playbooks/isolation.json
++++ /dev/null
+@@ -1,59 +0,0 @@
+-{
+-  "default": {
+-    "name": "learned/isolation-columns",
+-    "tree_ms": 450,
+-    "tree_value": 1.0,
+-    "tree_gen": 13,
+-    "tree_dash_burst": true,
+-    "tree_depth_buff": 24,
+-    "tree_quiet_buff": 10,
+-    "tree_threads": 1,
+-    "tree_reuse": true,
+-    "tree_slam_prior": 0.228,
+-    "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/wide",
+-    "tree_pv_weigh": 0.0,
+-    "tree_pv_nodes": 150000,
+-    "tree_pv_fog_ticks": 10,
+-    "tree_pv_lead": 256,
+-    "tree_pv_fog_maps": [
+-      "columns-21",
+-      "pillars-21"
+-    ],
+-    "tree_pv_corner_shots": true,
+-    "tree_pv_wall_shots": true,
+-    "tree_pv_corner_maps": [
+-      "columns-21",
+-      "pillars-21"
+-    ],
+-    "tree_pv_gpu_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c100",
+-    "tree_pv_flight": 1024,
+-    "tree_pv_flight_loss": 0.0,
+-    "tree_pv_gpu_nodes": 300000,
+-    "tree_pv_gpu_threads": 1,
+-    "tree_pv_flight_batch": 256,
+-    "tree_pv_flight_out": 2,
+-    "tree_pv_flight_pairs": true,
+-    "tree_pv_flow": true,
+-    "tree_pv_flow_out": 1,
+-    "tree_pv_flow_side": false,
+-    "tree_pv_flow_nodes": 800000,
+-    "tree_pv_flow_least": 0.0,
+-    "tree_pv_flow_waiting": 512,
+-    "tree_pv_flow_known": 524288,
+-    "tree_pv_carry": true,
+-    "track_unseen": true,
+-    "track_healing": true,
+-    "tree_pv_fog_timers": true,
+-    "track_shot_origin": true,
+-    "maps": {
+-      "columns-21": {
+-        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/isolation-c100",
+-        "tree_pv_open": true,
+-        "tree_pv_unseen_lead": true,
+-        "tree_pv_fog_ticks": 1000
+-      }
+-    }
+-  },
+-  "opponents": {},
+-  "_note": "A scout, Dec 22 2026: columns with the network of the isolation self-play (each side taught from its own view only), which decides every tick, also out of sight; the other maps as spy-master v11, with its networks. Way back and checks: isolation.md beside this file."
+-}
+diff --git a/fleet/playbooks/isolation.md b/fleet/playbooks/isolation.md
+deleted file mode 100644
+index 413d9181d..000000000
+--- a/fleet/playbooks/isolation.md
++++ /dev/null
+@@ -1,50 +0,0 @@
+-# The scout with the isolation network on columns
+-
+-spy-master's version 11 (`eb086ebae`, live since Dec 22) with these additions, each off unless the playbook turns it on. The crate of the GPU
+-search is version 11's, byte for byte, so nothing new runs on the chip but shots ahead of a moving target in the searches over guesses, which
+-the search at an opponent in sight has had since version 10.
+-
+-| playbook key | what it does |
+-|---|---|
+-| `maps` | settings of one map, laid over the others when a match is played there |
+-| `track_unseen` | hp, timers and pads of an opponent out of sight are worked out from what is shown (da53bdfc0), and how long it has stood in the zone |
+-| `track_healing` | a hidden opponent gets what the pads it walks onto give (hp, power-up), in every guess for itself, and a pad seen empty that we did not take tells what it got. Without it an opponent that healed out of sight kept its old hp |
+-| `tree_pv_fog_timers` | every guess at a hidden opponent keeps what is known of its guns' reload times and its power-up, from shots and blasts in view; without it its guns count as ready |
+-| `track_shot_origin` | a shot that comes into view tells the tile its hidden shooter stood on |
+-| `tree_pv_carry` | the guesses at a hidden opponent go on while we can't act (our own dashes); without it each dash makes the bot forget them |
+-| `tree_pv_unseen_lead` | shots ahead of a moving target in the searches over guesses too |
+-
+-`isolation.json`: columns with the network that taught itself in isolation (each side sees only its own view, 512x256 from blank). There the
+-search decides every tick: before the first sight (`tree_pv_open`) and however long the opponent stays hidden (`tree_pv_fog_ticks` 1000), as in
+-its lessons. The other two maps as spy-master, with its networks, plus `track_unseen`, `track_healing`, `tree_pv_fog_timers`, `track_shot_origin` and `tree_pv_carry`.
+-
+-**Beside spy-master on one GPU:** a search gets GPU time by the lines it has waiting. This one has `tree_pv_flow_out` 1 and
+-`tree_pv_flow_waiting` 512 to spy-master's 2 and 2,048. Its store is 800,000 positions, about 0.9 GB.
+-
+-**Networks**, in a folder of their own on the mini, `/Volumes/Projects/victris/data/scout-nets/isolation-c100/`:
+-
+-- `columns-21.json`: `isolation/scout/columns-21-g100.json` of the shared folder, generation 100 of the self-play, sha256
+-  `412e6ec969034c71eac765ae023313056daf1d11d534b5a470827288013d1679`. Against generation 80, which the scout has played since Dec 22
+-  (`isolation/scout/columns-21-g80.json`, sha256 `0a1dc75f7e97ad3f96e5a2bad7960a88be1db95ddd1a87b0833a73faf8b29ebc`), both from their own view
+-  at 800 lines: 114 won, 16 drawn, 70 lost, 61.0% +-6.3. At 10,000 lines against the live columns network: 72.8% +-6.4 over 200 games
+-  (generation 80: 65.8% +-6.4)
+-- `arena-21.json` and `pillars-21.json`: copies out of `scout-nets/big-gpu-v11d` (pillars: sha256
+-  `3abe12815f2fd4fbc463b7d6935169be4304ab44293ab0d921ed3ddcf9dccb75`)
+-
+-`scout-nets/wide` stays the folder for the processor on the other two maps.
+-
+-**Build** (on the Mac): `fleet release build --ref 74027c25b`, which runs the workspace's tests. A later commit of this branch that only
+-changes this file is the same program.
+-**Install**: the networks, then this playbook in place of the scout's, then `fleet deploy <scout> <release>`.
+-**Change of network only**: the new folder, this playbook, a restart of the scout; the program stays 74027c25b.
+-**Way back**: the scout's own release and playbook from before (or the folder `isolation-c80` in `tree_pv_dir` and `tree_pv_gpu_dir`); nothing else is touched.
+-
+-**Checked in the cloud, on the processor (no Mac at hand):**
+-
+-- With the new keys off, 8 whole games at 600 lines (columns and pillars) are turn for turn those of version 11.
+-- The search on the GPU, with the processor in its place, decides every tick of a columns game under these settings (`tests/pvflow.rs`).
+-- By the ladder's clock, one second a turn, frames held up to 700 ms, 2.5 s stalls and repeated hellos: every game ended by the rules, no
+-  output that is not JSON, middle think time 458 to 470 ms on a busy machine. Turns were lost where the frame was held for about 500 ms or more
+-  or in a stall, and three at the start of the first columns game while the network was read; since 74027c25b it is read before the first match.
+-**Look at on the Mac after the start:** `gpu search: ... ready` in the log, the note `pv-gpu-flow-guess` on ticks out of sight on columns with
+-the lines they had, and spy-master's own lines a move while both play.

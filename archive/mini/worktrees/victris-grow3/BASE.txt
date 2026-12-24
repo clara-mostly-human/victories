@@ -1,0 +1,1 @@
+c4fbdf63763a07e61ac3adf8917bac712fa06ebd 2026-12-22 grow3: every frost throw that can matter from 4 ticks on; each outcome solved once; bounds two ticks from the end read off the tiles shots cross

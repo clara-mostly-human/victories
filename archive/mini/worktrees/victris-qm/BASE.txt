@@ -1,0 +1,1 @@
+c152080dadc7aa584b3da869a8dbc6c46f1d2d21 2026-12-22 Tracker: hp, pads and weapon timers of an opponent out of sight from what is told and shown (track_unseen, off by default); quarter-master's playbook with it on

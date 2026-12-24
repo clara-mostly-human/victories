@@ -1,0 +1,19 @@
+diff --git a/field-marshal/crates/bot/src/policy.rs b/field-marshal/crates/bot/src/policy.rs
+index 61ac136b2..609bdefca 100644
+--- a/field-marshal/crates/bot/src/policy.rs
++++ b/field-marshal/crates/bot/src/policy.rs
+@@ -2098,6 +2098,14 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
+                 (turn, q) = (root[me][i].0, root[me][i].2);
+             }
+             let value = search.value() as f64;
++            if let Some(path) = std::env::var_os("ARENA_PVLOG") {
++                use std::io::Write;
++                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++                    let mut v: Vec<u32> = root[me].iter().map(|a| a.1).collect();
++                    v.sort_by(|a, b| b.cmp(a));
++                    let _ = writeln!(f, "{} {} {} {:08x} {:?} {:08x} {:?} n{} {:?} {:?}", t.seed, s.tick, me, search.value().to_bits(), search.value(), (q as f32).to_bits(), q, root[me].len(), &v[..v.len().min(4)], turn);
++                }
++            }
+             let mut weighed: Vec<victris_engine::pvsearch::WeighedTurn> = Vec::new();
+             if hold > 0.0 {
+                 // by time, the weighing (one thread) gets the lines one thread does in its share of the tick

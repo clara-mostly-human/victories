@@ -1,0 +1,186 @@
+diff --git a/field-marshal/tools/live.sh b/field-marshal/tools/live.sh
+index 3967ca39c..473e88e3d 100755
+--- a/field-marshal/tools/live.sh
++++ b/field-marshal/tools/live.sh
+@@ -1,56 +1,6 @@
+ #!/bin/zsh
+-# What launchd runs for field-marshal. The search thread owns this bot: nothing else
+-# starts, stops or restarts it.
+-#
+-# Two sources of builds:
+-#  * fleet releases (the normal case once switched on): data/releases/live, promoted by the
+-#    fleet pipeline, with the release id in data/releases/live.env. Used when the switch
+-#    file data/releases/field-marshal-use-fleet exists.
+-#  * this thread's own frozen builds: data/releases/field-marshal-current, moved by
+-#    tools/release.sh. Used otherwise, and as the fallback if the fleet release is missing.
+-# The ladder version label always comes from field-marshal/versions/field-marshal when the
+-# fleet release is used, and from the frozen build's VERSION file otherwise.
++# field-marshal is run by the fleet since 2026-12-23, like the other bots: this only starts its supervisor.
++# What ran before is in data/launchd-agents/before-fleet.
+ cd "$(dirname "$0")/../.."
+-ours="field-marshal,foot-soldier,shock-trooper,quarter-master,spy-master"
+-# No address preference is set here. On 2026-11-18 one connection to 172.67.157.96 was slow
+-# for its whole life (230 to 290 ms a tick, timed-out ticks) while 104.21.89.84 was fast;
+-# hours later a connection to 172.67.157.96 ran at 66 ms a tick and 104.21.89.84 at 110.
+-# So it is the connection, not the address: the client's reconnect after a slow match is
+-# the remedy. Set ARENA_PREFER_ADDRESS in the environment to force one for a test.
+-if [ -f data/releases/field-marshal-use-fleet ] && [ -x data/releases/live/marshal ]; then
+-  rel="data/releases/live"
+-  RELEASE="$(readlink "$rel" 2>/dev/null | xargs basename 2>/dev/null)"
+-  [ -f data/releases/live.env ] && source data/releases/live.env
+-  version="$(tr -d '[:space:]' < field-marshal/versions/field-marshal)"
+-  echo "$(date '+%F %T') starting field-marshal $version from fleet release ${RELEASE:-?}"
+-  # The flagship's own playbook: what the scouts' ladder games have earned it. The scouts'
+-  # control arm stays on the release's default.json, so an experiment's baseline never
+-  # moves when the flagship is promoted.
+-  book="$rel/playbooks/default.json"
+-  [ -f field-marshal/playbooks/flagship.json ] && book="field-marshal/playbooks/flagship.json"
+-  # Behind the fleet gateway since 2026-11-18 16:20Z: the gateway process holds the ladder
+-  # socket (and the token), this process attaches to it over a local socket and talks to
+-  # it on stdin and stdout, so restarting the bot no longer closes its connection. With
+-  # --provisional the bot also hands over a quick answer that the gateway plays if the
+-  # search is late. To roll back: remove "gateway": true for field-marshal in
+-  # fleet/bots.json and run the marshal directly again with --token-file bots/field-marshal
+-  # in place of --stdio --provisional.
+-  exec /usr/bin/caffeinate -i data/bin/fleet attach field-marshal --proto 2 -- "$rel/marshal" --bot field-marshal \
+-    --version "$version" --playbooks "$book" --log-dir logs/field-marshal \
+-    --fleet-db data/fleet.db --release "${RELEASE:-unknown}" --ours "$ours" --stdio --provisional
+-fi
+-rel="data/releases/field-marshal-current"
+-if [ ! -x "$rel/marshal" ]; then
+-  echo "$(date '+%F %T') no release at $rel; run field-marshal/tools/release.sh first" >&2
+-  sleep 60
+-  exit 1
+-fi
+-version="$(tr -d '[:space:]' < "$rel/VERSION")"
+-name="$(basename "$(readlink "$rel" || echo "$rel")")"
+-# Builds made since the fleet store existed carry a `fleet` marker: they report results
+-# to the shared store (report only: no experiments, playbooks stay ours).
+-extra=()
+-[ -f "$rel/fleet" ] && extra=(--fleet-db data/fleet.db --release "$name" --ours "$ours")
+-echo "$(date '+%F %T') starting field-marshal $version from $name"
+-exec /usr/bin/caffeinate -i "$rel/marshal" --bot field-marshal --version "$version" \
+-  --playbooks "$rel/playbooks/default.json" --log-dir logs/field-marshal --token-file bots/field-marshal "${extra[@]}"
++export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin VICTRIS_ROOT=$HOME/Projects/victris
++exec $HOME/Projects/victris/data/bin/fleet run field-marshal
+diff --git a/fleet/bots.json b/fleet/bots.json
+index d033bdd92..d6af054c2 100644
+--- a/fleet/bots.json
++++ b/fleet/bots.json
+@@ -3,12 +3,13 @@
+     "field-marshal": {
+       "gateway": true,
+       "role": "flagship",
+-      "managed": false,
++      "managed": true,
+       "experiments": false,
+-      "note": "Run by the search thread from its own launchd agent. The fleet only reads its logs.",
++      "note": "Run by the fleet since 2026-12-23 (the owner: put marshal on fleet). Before that by the search thread's own agent, kept in data/launchd-agents/before-fleet.",
+       "expect_online": true,
+       "think_p99_ms": 510,
+-      "owner": "the search thread (Build the main bot engine and client)"
++      "owner": "the fleet (infrastructure thread)",
++      "playbooks": "$HOME/Projects/victris/fleet/playbooks/field-marshal.json"
+     },
+     "foot-soldier": {
+       "gateway": true,
+@@ -25,35 +26,43 @@
+       "gateway": true,
+       "role": "scout",
+       "managed": true,
+-      "experiments": true,
+-      "note": "Scout: runs the current release and takes arms from the experiment plan.",
++      "experiments": false,
++      "note": "Ladder scout for candidate nets since 2026-12-19 (one net folder per candidate, named by the playbook's name; swap with fleet/tools/scout-net.sh). Capped at 32 lines a tick, no pondering.",
+       "expect_online": false,
+-      "owner": "the fleet (infrastructure thread)"
++      "owner": "the fleet (infrastructure thread)",
++      "playbooks": "$HOME/Projects/victris/fleet/playbooks/shock-trooper.json",
++      "think_p99_ms": 510
+     },
+     "quarter-master": {
+       "role": "scout",
+       "managed": true,
+-      "experiments": true,
+-      "note": "Scout, and the first bot behind the gateway (trial since 2026-11-18): the gateway holds its connection, its engine runs as a child.",
++      "experiments": false,
++      "note": "Ladder scout for candidate nets since 2026-12-19 (one net folder per candidate, named by the playbook's name; swap with fleet/tools/scout-net.sh).",
+       "expect_online": false,
+       "owner": "the fleet (infrastructure thread)",
+-      "gateway": true
++      "gateway": true,
++      "playbooks": "$HOME/Projects/victris/fleet/playbooks/quarter-master.json",
++      "think_p99_ms": 510
+     },
+     "spy-master": {
+       "gateway": true,
+       "role": "scout",
+       "managed": true,
+-      "experiments": true,
+-      "note": "Scout: runs the current release and takes arms from the experiment plan.",
++      "experiments": false,
++      "note": "Ladder scout for candidate nets since 2026-12-19 (one net folder per candidate, named by the playbook's name; swap with fleet/tools/scout-net.sh).",
+       "expect_online": false,
+-      "owner": "the fleet (infrastructure thread)"
++      "owner": "the fleet (infrastructure thread)",
++      "playbooks": "$HOME/Projects/victris/fleet/playbooks/spy-master.json",
++      "think_p99_ms": 510
+     }
+   },
+   "guard": {
+     "load": 12,
+     "think_p99_ms": 360
+   },
+-  "prefer_addresses": ["172.67.157.96"],
++  "prefer_addresses": [
++    "172.67.157.96"
++  ],
+   "queue_gap_ms": 1000,
+   "comms": {
+     "connects_per_minute": 20,
+@@ -61,7 +70,10 @@
+     "matches_per_day": 15000
+   },
+   "ladder_refresh_minutes": 5,
+-  "baseline_playbooks": ["matrix-5", "matrix-6"],
++  "baseline_playbooks": [
++    "matrix-5",
++    "matrix-6"
++  ],
+   "corpus_branch": true,
+   "autopilot_moves_bots": false,
+   "gateway": {
+diff --git a/fleet/playbooks/foot-soldier.json b/fleet/playbooks/foot-soldier.json
+index 41f1fbbae..e3f43568d 100644
+--- a/fleet/playbooks/foot-soldier.json
++++ b/fleet/playbooks/foot-soldier.json
+@@ -1,6 +1,10 @@
+ {
++  "link": {
++    "address": "127.0.0.1:8796",
++    "wait_ms": 620
++  },
+   "default": {
+-    "name": "learned",
++    "name": "learned/wide",
+     "tree_ms": 450,
+     "tree_value": 1.0,
+     "tree_gen": 13,
+@@ -10,7 +14,7 @@
+     "tree_threads": 1,
+     "tree_reuse": true,
+     "tree_slam_prior": 0.228,
+-    "tree_pv_dir": "$HOME/Projects/victris/field-marshal/models/pv",
++    "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/wide",
+     "tree_pv_weigh": 0.0,
+     "tree_pv_nodes": 150000,
+     "tree_pv_fog_ticks": 10,
+@@ -27,5 +31,5 @@
+     ]
+   },
+   "opponents": {},
+-  "_note": "foot-soldier's own playbook (the fleet's canary): field-marshal's flagship.json, with only the settings the search thread has cleared. Keep in step with flagship.json otherwise. Since 2026-11-22 ~22:30Z (the owner approved) it thinks 450 ms (tree_ms) against field-marshal's 300, for a ladder comparison; back to 300 if turns are lost. Since 2026-12-18 (the owner approved): shots from cover on columns-21 and pillars-21 (PR 11 switches tree_pv_corner_shots, tree_pv_wall_shots, tree_pv_corner_maps)."
+-}
++  "_note": "READY BUT NOT LIVE (waits for the owner's yes): foot-soldier v31 = v30's program (r76-09d62aa) with v29's settings and networks on all three maps, columns too. The blind-taught small columns network of v30 stands still and loses hp to the closing zone (2-4 on columns). Way back: foot-soldier.v30.json, same release."
++}
+\ No newline at end of file

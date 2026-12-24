@@ -1,0 +1,192 @@
+diff --git a/field-marshal/crates/bot/src/arena.rs b/field-marshal/crates/bot/src/arena.rs
+index a7a643213..11cc46919 100644
+--- a/field-marshal/crates/bot/src/arena.rs
++++ b/field-marshal/crates/bot/src/arena.rs
+@@ -68,11 +68,33 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+     let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+     // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
+     let h = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29).wrapping_mul(0xbf58476d1ce4e5b9);
++    let mut start_index: Option<usize> = None;
+     let from = from.or_else(|| {
+-        pool.as_ref().filter(|p| !p.is_empty() && ((h >> 11) as f64 / (1u64 << 53) as f64) < share).map(|p| &p[((h >> 3) % p.len() as u64) as usize])
++        pool.as_ref().filter(|p| !p.is_empty() && ((h >> 11) as f64 / (1u64 << 53) as f64) < share).map(|p| {
++            let k = ((h >> 3) % p.len() as u64) as usize;
++            start_index = Some(k);
++            &p[k]
++        })
+     });
+     let prefix: Vec<[RawTurn; 2]> = from.map(|g| g.ticks.iter().map(|t| t.turns).collect()).unwrap_or_default();
++    let game_seed = seed;
+     let seed = from.map(|g| g.seed).unwrap_or(seed);
++    // ARENA_SETUP_LOG=1: one line on stderr for every game started from a saved position:
++    // "setup seed S prefix P start K game G", S the saved game's seed (also the replay's), P the
++    // saved ticks the game was replayed through, K the position's index in the ARENA_SETUP file
++    // (- when given by the caller), G the arena's own seed for the game.
++    if from.is_some() && std::env::var_os("ARENA_SETUP_LOG").is_some() {
++        let k = start_index.map(|k| k.to_string()).unwrap_or_else(|| "-".to_string());
++        eprintln!("setup seed {seed} prefix {} start {k} game {game_seed}", prefix.len());
++    }
++    // ARENA_SETUP_STOP=N: a game started from a saved position ends N ticks after the saved ones
++    // (a draw by the clock, reason "setup_stop" in the replay), for measuring what the bots make of
++    // the next N ticks from real positions. Unset: games are played to their end.
++    let stop_at: Option<i32> = if from.is_some() {
++        std::env::var("ARENA_SETUP_STOP").ok().and_then(|v| v.trim().parse::<i32>().ok()).map(|n| prefix.len() as i32 + n)
++    } else {
++        None
++    };
+     // ARENA_SETUP_DEEP=TICKS,LINES: in a game started from a saved position, every playbook's search
+     // thinks LINES lines a decision for the first TICKS ticks after the start and its own size after.
+     // The start was cut for what happens in those ticks (a pad about to come back, a slam about to
+@@ -140,6 +162,9 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
+     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
+     while s.result.is_none() {
++        if stop_at.map(|t| s.tick >= t).unwrap_or(false) {
++            break;
++        }
+         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
+         // where each teaching fighter's search put the other when it could not see it
+         let mut guess: [Option<[i32; 2]>; 2] = [None; 2];
+@@ -271,6 +296,21 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+             }
+             trace.push((f, r));
+         }
++        // ARENA_SNIPELOG=1: one stderr line per projectile hit whose shooter dashed in the same tick
++        // ("snipe game SEED tick T by NAME damage D"), the dash shot `tree_pv_snipe` forces.
++        if std::env::var_os("ARENA_SNIPELOG").is_some() {
++            for ev in &events {
++                if let victris_engine::events::Event::Hit { attacker, attack, damage, .. } = ev {
++                    let a = *attacker as usize - 1;
++                    if matches!(engine.rules.attacks[*attack as usize].kind, victris_engine::rules::AttackKind::Projectile { .. })
++                        && matches!(turns[a].dash, victris_engine::turn::DirIn::Dir(_))
++                    {
++                        let name = books[a].map(|b| b.name.clone()).unwrap_or_else(|| "clone".to_string());
++                        eprintln!("snipe game {seed} tick {} by {name} damage {damage}", s.tick - 1);
++                    }
++                }
++            }
++        }
+         for ev in &events {
+             use victris_engine::events::Event;
+             use victris_engine::rules::AttackKind;
+@@ -313,7 +353,13 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+             }
+         }
+     }
+-    let r = s.result.unwrap();
++    // stopped by ARENA_SETUP_STOP: no result of the engine's; a draw at the last tick played
++    let stopped = s.result.is_none();
++    let r = s.result.unwrap_or(victris_engine::state::MatchResult {
++        winner: None,
++        reason: victris_engine::state::EndReason::TimeoutDraw,
++        final_tick: s.tick - 1,
++    });
+     if let Some(path) = az {
+         // saved only when the saved game replays to the same end (the format must carry every turn exactly)
+         if let Some(z) = victris_engine::pvsearch::outcome(&s) {
+@@ -344,7 +390,7 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
+     if let (Some(mut text), Some(dir)) = (replay, std::env::var_os("ARENA_REPLAYS")) {
+         static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+         let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-        text.push_str(&format!("{}\n", serde_json::json!({ "type": "result", "winner": r.winner, "reason": format!("{:?}", r.reason).to_lowercase(), "final_tick": r.final_tick })));
++        text.push_str(&format!("{}\n", serde_json::json!({ "type": "result", "winner": r.winner, "reason": if stopped { "setup_stop".to_string() } else { format!("{:?}", r.reason).to_lowercase() }, "final_tick": r.final_tick })));
+         let path = std::path::Path::new(&dir).join(format!("{}-{:04}-{}-{}.jsonl", std::process::id(), n, engine.map.name, seed));
+         let _ = std::fs::create_dir_all(&dir);
+         let _ = std::fs::write(path, text);
+diff --git a/field-marshal/crates/bot/src/policy.rs b/field-marshal/crates/bot/src/policy.rs
+index 76f24c1c0..d59949f1f 100644
+--- a/field-marshal/crates/bot/src/policy.rs
++++ b/field-marshal/crates/bot/src/policy.rs
+@@ -338,6 +338,14 @@ pub struct Playbook {
+     /// and was on the tile a tick early in 12% of them.
+     pub tree_pv_roam_reach: i32,
+     pub tree_pv_roam_early: i32,
++    /// For lesson and yardstick games only, a forced style (as `tree_pv_roam_timed` is one for
++    /// the pads): the dash shot songbirdx_com makes its whole open-map damage lead with (a dash
++    /// of 3 tiles and a ranged shot in the same tick lands in that tick from 4 or 5 tiles, and
++    /// a fighter whose move is on cooldown cannot step out of it). On a tick where the opponent
++    /// cannot step, stands 3 to 6 tiles off and this fighter's dash and ranged attack are both
++    /// ready, it sends the dash with a shot at the opponent's tile that takes hp off an opponent
++    /// standing still, with this chance (1 = every time; 0 = off). See `pv_snipe`.
++    pub tree_pv_snipe: f64,
+     /// For the arena only: after each decision of the learned search, this many more lines
+     /// under the turn it sent (`pv_ponder`), standing in for the live bot's wait for the next
+     /// tick. 0 (the default): none. A live session ponders by time instead.
+@@ -634,6 +642,7 @@ impl Default for Playbook {
+             tree_pv_roam_pads: None,
+             tree_pv_roam_reach: 6,
+             tree_pv_roam_early: 2,
++            tree_pv_snipe: 0.0,
+             tree_pv_ponder: 0,
+             tree_pv_weigh: 0.0,
+             tree_pv_trust: 1.0,
+@@ -891,6 +900,9 @@ impl Playbook {
+         if let Some(x) = v.get("tree_pv_roam_reach").and_then(Value::as_i64) {
+             p.tree_pv_roam_reach = x.clamp(1, 40) as i32;
+         }
++        if let Some(x) = v.get("tree_pv_snipe").and_then(Value::as_f64) {
++            p.tree_pv_snipe = x.clamp(0.0, 1.0);
++        }
+         if let Some(x) = v.get("tree_pv_roam_early").and_then(Value::as_i64) {
+             p.tree_pv_roam_early = x.clamp(0, 40) as i32;
+         }
+@@ -2192,6 +2204,13 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
+                     (turn, q) = (root[me][i].0, root[me][i].2);
+                 }
+             }
++            // `tree_pv_snipe`: a lesson game's forced dash shot
++            if pb.tree_pv_snipe > 0.0 {
++                let offered: Vec<(RawTurn, f32, f32)> = root[me].iter().map(|a| (a.0, a.1 as f32, a.2)).collect();
++                if let Some(forced) = pv_snipe(t, pb, &s, &offered) {
++                    turn = forced;
++                }
++            }
+             let value = search.value() as f64;
+             let mut weighed: Vec<victris_engine::pvsearch::WeighedTurn> = Vec::new();
+             if hold > 0.0 {
+@@ -3019,6 +3038,45 @@ impl PvDice {
+     }
+ }
+ 
++/// `tree_pv_snipe`: the forced dash shot of this tick, if there is one: the opponent cannot step
++/// (its move is on cooldown), stands 3 to 6 tiles off, this fighter's dash and ranged attack are
++/// ready, and a dash in one of the 8 directions with a ranged shot at the opponent's tile takes hp
++/// off an opponent that stands still, in this very tick. Of several such dashes: the one the
++/// search gave the most lines (the first when it offered none of them).
++fn pv_snipe(t: &Tracker, pb: &Playbook, s: &State, offered: &[(RawTurn, f32, f32)]) -> Option<RawTurn> {
++    let e = &t.engine;
++    let (me, ot) = (t.me, 1 - t.me);
++    let (f, o) = (&s.fighters[me], &s.fighters[ot]);
++    let shot = e.rules.attacks.iter().position(|k| matches!(k.kind, AttackKind::Projectile { .. }))?;
++    let far = chebyshev(f.pos, o.pos);
++    if o.cd_move <= 0 || f.cd_dash > 0 || f.cd_attack[shot] > 0 || !(3..=6).contains(&far) || f.hp <= 0 || o.hp <= 0 {
++        return None;
++    }
++    let mut dice = PvDice::new(t.seed, s.tick, pb, me, 0xbb67_ae85_84ca_a73b);
++    if dice.next() >= pb.tree_pv_snipe {
++        return None;
++    }
++    let mut ev = Vec::new();
++    let mut base = *s;
++    e.step_events(&mut base, &[RawTurn::IDLE; 2], &mut ev);
++    let mut best: Option<(RawTurn, f32)> = None;
++    for dir in 0..8u8 {
++        let turn = RawTurn::dash(dir).with_attack(shot as u8, o.pos);
++        let mut both = [RawTurn::IDLE; 2];
++        both[me] = turn;
++        let mut s1 = *s;
++        e.step_events(&mut s1, &both, &mut ev);
++        if s1.fighters[ot].hp >= base.fighters[ot].hp || s1.fighters[me].hp < base.fighters[me].hp {
++            continue;
++        }
++        let lines = offered.iter().find(|a| a.0 == turn).map(|a| a.1).unwrap_or(0.0);
++        if best.is_none_or(|b| lines > b.1) {
++            best = Some((turn, lines));
++        }
++    }
++    best.map(|b| b.0)
++}
++
+ /// `tree_pv_roam`: on a tick with the opponent out of sight (with `tree_pv_roam_seen`: on any
+ /// tick the learned search decides; `seen` says the opponent is in sight), which of the
+ /// offered turns the fighter sends for the walk it is on (or sets out on this tick); `None`

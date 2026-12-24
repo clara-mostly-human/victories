@@ -1,0 +1,10 @@
+--- ../../sim/arena-sim.mjs	2026-12-23 15:35:00
++++ worktrees/victris/new/analysis/sim-x.mjs	2026-12-24 11:01:57
+@@ -9739,4 +9739,5 @@
+ };
+ export { BASIC_ACTIONS, BASIC_ATTACKS, BASIC_CHANNELS, BASIC_DANGER_CODE_MAX, BASIC_FEATURES, BasicEncoder, Batch, ENGINE_VERSION, EXTERNAL, Game, HOUSE_BOTS, MatchCore, PROTOCOL_VERSION, RELEASE, REPLAY_API_VERSION, SHIPPED_MAPS, SHIPPED_RULES, VectorBatch, basicAction, basicEncoder, basicTurn, botNames, botReplies, checkEncoder, cleanShout, decodeBasicGrid, encodeReplay, frameOf, frameOutcome, gridLength, malformedOutcome, parseReplay, recordedOutcome, registerBot, registerEncoder, replayDataset, replayHelpers, replayRuntime, replayTrajectories, replyOutcome, resolveBot, resolveEncoder, rulesHash, setUpMatch, shippedMap, timeoutOutcome, trusted, verifyReplay };
+ 
+-//# sourceMappingURL=arena-sim.mjs.map
+\ No newline at end of file
++//# sourceMappingURL=arena-sim.mjs.map
++export { step as __step, createMatch as __createMatch, cloneState as __cloneState, observe as __observe, stateHash as __stateHash };

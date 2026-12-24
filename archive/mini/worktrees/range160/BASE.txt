@@ -1,0 +1,1 @@
+e6b2ca5d0b9f3650d46b7138eb38193253a8d509 2026-12-22 storeaudit --each: what every move gives up at chosen ticks; the bot's solver plays every shot, as the fills do

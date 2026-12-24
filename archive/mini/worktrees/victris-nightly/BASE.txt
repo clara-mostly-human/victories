@@ -1,0 +1,1 @@
+d74632615c5597f82e815e511f7e43788777ec3e 2026-12-20 fogloop: an opponents.txt line may name the learner itself and carry an environment

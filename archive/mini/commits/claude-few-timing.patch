@@ -1,0 +1,58 @@
+From 527aab56faa8c7f836554996d3b697e6f7a04c4f Mon Sep 17 00:00:00 2001
+From: Clara Lumis <clara@mostlyhuman.co>
+Date: Wed, 23 Dec 2026 20:29:17 -0500
+Subject: [PATCH] speed: how many positions a batch waits for (f)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ field-marshal/crates/gpusearch/examples/speed.rs | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/field-marshal/crates/gpusearch/examples/speed.rs b/field-marshal/crates/gpusearch/examples/speed.rs
+index d12692c4c..40a16ac07 100644
+--- a/field-marshal/crates/gpusearch/examples/speed.rs
++++ b/field-marshal/crates/gpusearch/examples/speed.rs
+@@ -9,7 +9,8 @@
+ //! ways), `t` lines at most that go down as one (1), one for every `h` that both turns have had (128; `FlowHow::together`).
+ //! `c` what is on the lists of turns out of sight and after a dash (2; `PvConfig::corner`, and 4 more for `reach`, 8 for `whole`, 16 for `dodge`: 3 without
+ //! them, 15 with the first two, 31 with all). `m` the hundredths of the move held back for the pairs of turns of the last choice (0; `mixturn`, `tree_pv_mix`: how
+-//! many pairs there were, how many got all their lines, and how often the turn is drawn). As in 2,3k3,3x1w2048,3n512,2t8h64, or 2w2048n512c3,2w2048n512c15. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
++//! many pairs there were, how many got all their lines, and how often the turn is drawn). `f` how many positions a batch waits for (0;
++//! `Flow::fewest`, `tree_pv_flow_few`). As in 2,3k3,3x1w2048,3n512,2t8h64, or 2w2048n512c3,2w2048n512c15. GPUSEARCH_SIDE=1 in the environment: batches side by side on the GPU.
+ //! GPUSEARCH_BUSY=1: also how much of the move the GPU was at work, which costs a little time itself.
+ //! GPUSEARCH_AHEAD=12: so many batches wait on the GPU ahead of time (0; `FlowHow::armed`).
+ //! GPUSEARCH_FROM=1766412345: several of these at once, each a process of its own, as bots that think at the same time. Every map
+@@ -41,18 +42,18 @@ fn main() {
+     let a: Vec<String> = std::env::args().skip(1).collect();
+     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
+     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
+-    let ways: Vec<(String, usize, [f32; 10])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
++    let ways: Vec<(String, usize, [f32; 11])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+         if w == "-" {
+-            return (w.to_string(), 0, [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0, 0.0]);
++            return (w.to_string(), 0, [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+         }
+         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
+-        let mut v = [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0, 0.0];
++        let mut v = [1.0, 1024.0, 0.0, 0.0, 1.0, 128.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+         let mut what = None;
+         let mut out = 0;
+         while let Some(p) = parts.next() {
+             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
+             match what { None => out = n as usize, Some(i) => v[i] = n }
+-            what = p.chars().last().and_then(|c| "kwxnthspcm".find(c));
++            what = p.chars().last().and_then(|c| "kwxnthspcmf".find(c));
+         }
+         (w.to_string(), out, v)
+     }).collect();
+@@ -148,6 +149,7 @@ fn main() {
+         f.ahead_of(set[0] as u32);
+         f.under_way(set[1] as u32);
+         f.least = set[2];
++        f.fewest = set[10] as u32;
+         f.together(set[4] as u32, set[5] as u32);
+         let bits = set[8] as u8;
+         let cfg = PvConfig { corner: [bits & 3; 2], reach: bits & 4 != 0, whole: bits & 8 != 0, dodge: bits & 16 != 0, ..cfg };
+-- 
+2.50.1 (Apple Git-155)
+
