@@ -148,8 +148,8 @@ fn it_comes_back_after_a_silence_and_after_a_failure() {
     assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
 }
 
-/// The threads get no core, or the Neural Engine never answers: a move ends on time with the tree it has, and so does the next one, by what the tree knows of the position
-/// after it. What comes in the end is taken in, and nothing is lost by it.
+/// The threads get no core, or the Neural Engine never answers: a move ends on time with the tree it has, and so does the next one. What comes in the end is taken in, and
+/// nothing is lost by it.
 #[test]
 fn a_move_ends_on_time_when_no_answer_comes() {
     static SILENT: AtomicBool = AtomicBool::new(false);
@@ -178,13 +178,13 @@ fn a_move_ends_on_time_when_no_answer_comes() {
         if !long { SILENT.store(false, Relaxed); }
         let begun = Instant::now();
         f.due(Some(begun + ms(250)));
-        assert!(f.advance_to(&e, &s, &next, &offers));
+        // (what was out came after all, or it is given up at the end of the move and the tree with it: another search has to answer)
+        assert_eq!(f.advance_to(&e, &s, &next, &offers), !long);
         let n = f.run(u32::MAX, Some(begun + ms(250)), 4, None);
         let took = begun.elapsed();
         assert!(took < ms(250 + 60), "{took:?}");
-        assert!(f.visits() > 100 && f.root()[0].len() > 1 && f.root()[1].iter().any(|t| t.1 > 0));
-        // (what was out came after all, or the store is of use again once the chip is)
         assert_eq!(n.is_ok(), !long);
+        if !long { assert!(f.visits() > 100 && f.root()[0].len() > 1 && f.root()[1].iter().any(|t| t.1 > 0)); }
         SILENT.store(false, Relaxed);
         assert!(f.recover());
     }
@@ -196,8 +196,8 @@ fn a_move_ends_on_time_when_no_answer_comes() {
     let begun = Instant::now();
     f.due(Some(begun + ms(250)));
     assert!(!f.advance_to(&e, &s, &e.new_match(6), &offers) && begun.elapsed() < ms(120), "{:?}", begun.elapsed());
-    // and without a tree the search says at once that nothing comes, however long the move is
-    assert!(planted_by(&mut f, &s, &offers, Some(begun + ms(2_000))).is_err() && begun.elapsed() < ms(1_000));
+    // and without a tree the search says that nothing comes when its part of the move is over
+    assert!(planted_by(&mut f, &s, &offers, Some(begun + ms(300))).is_err() && begun.elapsed() < ms(300 + 60), "{:?}", begun.elapsed());
     SILENT.store(false, Relaxed);
     assert!(f.recover());
     planted(&mut f, &s, &offers);
