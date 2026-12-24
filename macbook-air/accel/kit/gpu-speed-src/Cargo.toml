@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/gpunet"]
+
+[workspace.package]
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = 1

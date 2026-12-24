@@ -1,0 +1,1 @@
+cd ~/Projects/victris/race/fused/field-marshal; cargo build --release -p victris-fleet > ../build.log 2>&1; cargo build --release --bin marshal >> ../build.log 2>&1; cargo build --release -p victris-gpusearch --example slowfull >> ../build.log 2>&1; echo "BUILT $(date +%T)" >> ../build.log

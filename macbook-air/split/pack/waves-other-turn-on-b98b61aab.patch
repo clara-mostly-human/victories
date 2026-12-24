@@ -1,0 +1,130 @@
+--- a/field-marshal/crates/gpusearch/src/wave.h
++++ b/field-marshal/crates/gpusearch/src/wave.h
+@@ -105,6 +105,7 @@
+     uint max_nodes, max_grown, max_acts, ring;  // ring: boards whose numbers are kept, a power of two
+     uint known_mask, kid_mask, round;
+     float grow;                   // and the position after a pair of turns at most 1 + grow * lines-so-far
++    uint other;                   // a line that finds no room takes the next best turn of one fighter: 0 never, 1 where a board is away, 2 always
+     float odds[TURNS_MAX + 1];    // with `WAsk::first_x`: the other fighter's turns' shares, added up
+ };
+ // what a hand-over says (slot 30)
+@@ -464,27 +465,59 @@
+         for (uint k = 0; k < q; k++) {
+             float c_root = c * sqrt((float)max(n + k, 1u));
+             uint to[2];
++            float best[2];
++            vf u[2 * R];
+             EACH for (uint x = 0; x < 2; x++) {
+                 float top = -1e30f;
+-                vf u[R];
+                 EACH for (uint r = 0; r < R; r++) {
+                     uint a = 2 * r + x;
+                     vf lines = to_f(had[a]);
+-                    u[r] = select(select(vf(un[x]), w[a] / lines, had[a] > vu(0u)) + vf(c_root) * prior[a] / (vf(1.0f) + lines), vf(-1e30f), prior[a] < vf(0.0f));
+-                    top = max(top, simd_max(u[r]));
++                    u[a] = select(select(vf(un[x]), w[a] / lines, had[a] > vu(0u)) + vf(c_root) * prior[a] / (vf(1.0f) + lines), vf(-1e30f), prior[a] < vf(0.0f));
++                    top = max(top, simd_max(u[a]));
+                 }
++                best[x] = top;
+                 to[x] = NONE;
+-                EACH for (uint r = 0; r < R; r++) to[x] = min(to[x], simd_min(select(vu(NONE), me + vu(32 * r), u[r] == vf(top))));
++                EACH for (uint r = 0; r < R; r++) to[x] = min(to[x], simd_min(select(vu(NONE), me + vu(32 * r), u[2 * r + x] == vf(top))));
+             }
+             // (the threads before this one hold the picks before it: one of them has the same pair already, or this one is new)
+             vb same = i == vu(to[0]) && j == vu(to[1]) && many > vu(0u);
+             bool again = lanes_any(same);
++            vb mine = me == vu(k);
++            bool known = false;
++            if (t.C->other != 0) {
++                if (!again) look_up(t, node, vu(to[0]), vu(to[1]), mine, p);
++                known = true;
++                vb full = again ? same && many >= p.room : mine && p.room == vu(0u);
++                if (t.C->other == 1) full = full && p.room == vu(0u);
++                if (lanes_any(full)) {
++                    // the next best turn of the fighter who loses less by it
++                    uint next[2];
++                    float less[2];
++                    EACH for (uint x = 0; x < 2; x++) {
++                        float top = -1e30f;
++                        EACH for (uint r = 0; r < R; r++) {
++                            uint a = 2 * r + x;
++                            u[a] = select(u[a], vf(-1e30f), me + vu(32 * r) == vu(to[x]));
++                            top = max(top, simd_max(u[a]));
++                        }
++                        less[x] = best[x] - top;
++                        next[x] = NONE;
++                        EACH for (uint r = 0; r < R; r++) next[x] = min(next[x], simd_min(select(vu(NONE), me + vu(32 * r), u[2 * r + x] == vf(top))));
++                    }
++                    uint x = less[0] <= less[1] ? 0 : 1;
++                    if (less[x] < 1e20f) {
++                        to[x] = next[x];
++                        same = i == vu(to[0]) && j == vu(to[1]) && many > vu(0u);
++                        again = lanes_any(same);
++                        known = false;
++                    }
++                }
++            }
+             many = select(many, many + vu(1u), same);
+-            vb mine = me == vu(k);
+             i = select(i, vu(to[0]), mine);
+             j = select(j, vu(to[1]), mine);
+             many = select(many, vu(again ? 0u : 1u), mine);
+-            if (!again) look_up(t, node, i, j, mine, p);
++            if (!again && !known) look_up(t, node, i, j, mine, p);
+             if (k + 1 == q) break;
+             WKid kid = find_kid(t, node, to[0], to[1]);
+             bool there = false;
+--- a/field-marshal/crates/gpusearch/src/wave.rs
++++ b/field-marshal/crates/gpusearch/src/wave.rs
+@@ -41,7 +41,7 @@
+ pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+-pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub odds: [f32; LISTS + 1] }
++pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub other: u32, pub odds: [f32; LISTS + 1] }
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+ pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub spare: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
+@@ -83,6 +83,9 @@
+     /// positions with fewer lines than `pair_n`, and any with no more than `seq` of the wave, pick them one after another
+     pub pair_n: u32,
+     pub seq: u32,
++    /// a line that finds no room at a position with few lines takes the next best turn of one fighter: 0 never, 1 where a board
++    /// is with the Neural Engine, 2 always
++    pub other: u32,
+     /// positions, those of them that have lists of turns, and turns (in eights) there is room for
+     pub nodes: u32,
+     pub grown: u32,
+@@ -96,14 +99,14 @@
+     pub fn with_room(nodes: u32) -> WaveHow {
+         let d = PvConfig::default();
+         let grown = nodes / 2;
+-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
++        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, other: std::env::var("GPUSEARCH_OTHER").ok().and_then(|v| v.parse().ok()).unwrap_or(2), nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+     }
+     pub(crate) fn buckets(&self) -> usize {
+         (self.nodes as usize * 2 / KIDS).next_power_of_two()
+     }
+     pub(crate) fn cfg(&self) -> WCfg {
+         assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WMAX);
+-        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, odds: [0.0; LISTS + 1] }
++        WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, odds: [0.0; LISTS + 1] }
+     }
+ }
+ 
+--- a/field-marshal/crates/gpusearch/tests/ocean.rs
++++ b/field-marshal/crates/gpusearch/tests/ocean.rs
+@@ -57,11 +57,13 @@
+         for t in 0..20 {
+             let l = w.run(60_000, None, 2, None).unwrap();
+             assert!(l == 60_000, "{map} {t}: {l} lines");
++            assert!(w.quiet());
+             w.adds_up().unwrap();
+             let r = w.root();
+             let pair = [0, 1].map(|x| pick(&r[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 1.0, &mut rng));
+             let was = w.visits();
+             assert_eq!(w.ponder(0, &pair[0], 20_000, None, 2).unwrap(), Some(20_000));
++            assert!(w.quiet());
+             w.adds_up().unwrap();
+             assert_eq!(w.visits(), was + 20_000);
+             bad += w.told().bad;

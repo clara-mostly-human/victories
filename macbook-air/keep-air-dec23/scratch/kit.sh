@@ -1,0 +1,3 @@
+cd ~/Projects/victris/movement/field-marshal
+target/release/onepass columns-21 /Users/me/Projects/victris/movement-data/setups/columns-5hp.pack /Users/me/Projects/victris/movement-data/still/columns-songbird-dec23.json --aims /Users/me/Projects/victris/movement-data/onepass/columns-shots.u16 --rates /Users/me/Projects/victris/movement-data/onepass/rates-1675.json --same-guns --go-on 0.85 --weights "weapons, now" --powers 0 --forms seesfor:0.1 --ticks 900 --least 0.01 --games ~/Projects/victris/split/join/corpus/sb --games2 /Users/me/Projects/victris/movement-data/kit11/games --them2 B --ready ${1:-3} --judge > /private/tmp/claude-502/s/621602841417/scratchpad/kit${1:-3}.txt 2>&1
+echo over >> /private/tmp/claude-502/s/621602841417/scratchpad/kit${1:-3}.txt

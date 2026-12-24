@@ -1,0 +1,144 @@
+--- a/field-marshal/crates/gpusearch/src/wave.h
++++ b/field-marshal/crates/gpusearch/src/wave.h
+@@ -23,7 +23,7 @@
+ // of the position before it, and what the board is worth more or less than that is added all the way up when it is known
+ // (`wave_late`, `wave_mend`: the first steps of a later wave). Its position is `W_AWAY` until then, and lines that come there meanwhile are dropped.
+ 
+-#define LEVELS 12
++#define LEVELS 24
+ #define TAIL 48          /* positions a line goes by itself, at most */
+ #define ITEMS (1u << ITEM_BITS) /* places for the items of a level: half of WMAX, the most lines of a wave */
+ #define WMAX (2 * ITEMS)
+@@ -104,21 +104,22 @@
+     uint first_turn;
+     uint level;                   // (of `wave_split` and `wave_up`)
+     uint away, late;              // the Neural Engine's places to fill, and to empty
+-    uint x_row, y_row, spare;     // numbers from one board to the next there, in and out
++    uint x_row, y_row;            // numbers from one board to the next there, in and out
++    uint levels;                  // so many of LEVELS are handed over, 0: all
+     uint into[PLACES_MOST], from[PLACES_MOST];
+ };
+ #define A_SPLIT 0                 /* and one for every level more */
+-#define A_WALK 12
+-#define A_GROW 13
+-#define A_LISTS 14
+-#define A_LEAF 15
+-#define A_READ 16
+-#define A_FIRST 17
+-#define A_SECOND 18
+-#define A_THIRD 19
+-#define A_LEARN 20
+-#define A_BACK 21
+-#define A_UP 22                   /* and one for every level more */
++#define A_WALK 24
++#define A_GROW 25
++#define A_LISTS 26
++#define A_LEAF 27
++#define A_READ 28
++#define A_FIRST 29
++#define A_SECOND 30
++#define A_THIRD 31
++#define A_LEARN 32
++#define A_BACK 33
++#define A_UP 34                   /* and one for every level more */
+ #define A_ALL (A_UP + LEVELS)
+ struct WCount {
+     // the store
+@@ -129,6 +130,7 @@
+     uint steps, alone, grows, again;     // steps by lines alone; lines that went alone; positions that got their lists; boards read twice
+     // the wave
+     uint now, wide, lines_now, leaves, growing;
++    uint reach;                          // the deepest level the last waves had lines together at; one less every 16 waves
+     uint away, may, gone;                // boards that would go to the Neural Engine, that may; all that ever went
+     uint items[LEVELS];
+     uint args[A_ALL][3];
+@@ -254,11 +256,14 @@
+     N.lines_now = 0;
+     N.leaves = 0;
+     N.growing = 0;
++    uint reach = 0;
+     EACH for (uint l = 0; l < LEVELS; l++) {
++        if (N.items[l] != 0) reach = l;
+         N.items[l] = 0;
+         args_to(N.args[A_SPLIT + l], 0, 1);
+         args_to(N.args[A_UP + l], 0, 1);
+     }
++    N.reach = max(reach, N.reach - ((N.now & 15) == 0 && N.reach > 0 ? 1u : 0u));
+     args_to(N.args[A_WALK], 0, 1);
+     args_to(N.args[A_GROW], 0, 1);
+     args_to(N.args[A_LISTS], 0, 1);
+@@ -304,7 +309,7 @@
+ // Lines go on: `many` of them by the turns `i` and `j` of position `node`, for every thread a pair of its own.
+ inline void go_on(thread const Wave& t, uint l, uint item, uint way, uint node, uint at0, uint at1, vu i, vu j, vu many, thread const Pairs& p, uint m) {
+     vu id = p.id, k0 = p.k0, k1 = p.k1;
+-    vb some = many > vu(0u), over = k0 == vu(ENDED), down = some && many > vu(1u) && k0 != vu(0u) && !over && vu(l + 1) < vu((uint)LEVELS), line = some && !down;
++    vb some = many > vu(0u), over = k0 == vu(ENDED), down = some && many > vu(1u) && k0 != vu(0u) && !over && vu(l + 1) < vu(t.A->levels == 0 ? (uint)LEVELS : t.A->levels), line = some && !down;
+     vu one = select(vu(0u), vu(1u), down), two = select(vu(0u), vu(1u), line), three = select(vu(0u), many - vu(1u), line && !over);
+     uint n1 = simd_sum(one), n2 = simd_sum(two), n3 = simd_sum(three);
+     if (n1 + n2 == 0) return;
+--- a/field-marshal/crates/gpusearch/src/wave.rs
++++ b/field-marshal/crates/gpusearch/src/wave.rs
+@@ -10,13 +10,13 @@
+ use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, PvConfig};
+ use victris_engine::RawTurn;
+ 
+-pub const LEVELS: usize = 12;
++pub const LEVELS: usize = 24;
+ /// Most lines of a wave.
+ pub const WMAX: usize = 8192;
+ const ACT_STEP: usize = 8;
+ const NODE_BITS: u32 = 23;
+ const KIDS: usize = 4;
+-const STEPS: usize = 22 + LEVELS;
++const STEPS: usize = 10 + 2 * LEVELS;
+ /// The Neural Engine's places, the boards of each, and how many of them a wave fills or empties at most.
+ pub const PLACES: usize = 32;
+ pub const PLACE_VIEWS: usize = 512;
+@@ -40,7 +40,7 @@
+ pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub odds: [f32; LISTS + 1] }
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+-pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub spare: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST] }
++pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST] }
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+ pub struct WCount {
+@@ -48,7 +48,7 @@
+     pub lines: u32, pub waves: u32, pub full: u32, pub bad: u32,
+     pub stopped: u32, pub met: u32, pub capped: u32, pub deep: u32,
+     pub steps: u32, pub alone: u32, pub grows: u32, pub again: u32,
+-    pub now: u32, pub wide: u32, pub lines_now: u32, pub leaves: u32, pub growing: u32, pub away: u32, pub may: u32, pub gone: u32,
++    pub now: u32, pub wide: u32, pub lines_now: u32, pub leaves: u32, pub growing: u32, pub reach: u32, pub away: u32, pub may: u32, pub gone: u32,
+     pub items: [u32; LEVELS], pub args: [[u32; 3]; STEPS],
+ }
+ #[repr(C)]
+@@ -56,7 +56,7 @@
+ pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
+ 
+ impl WAsk {
+-    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, away: 0, late: 0, x_row: 0, y_row: 0, spare: 0, into: [0; PLACES_MOST], from: [0; PLACES_MOST] } }
++    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: 0, into: [0; PLACES_MOST], from: [0; PLACES_MOST] } }
+ }
+ /// A board with the Neural Engine.
+ #[repr(C)]
+@@ -329,6 +329,8 @@
+                 ask.root = self.root;
+                 continue;
+             }
++            // (the levels the last waves needed and some more: an empty one costs time too. The GPU may write there.)
++            ask.levels = (unsafe { std::ptr::read_volatile(&self.sea.store().count.reach) } + 4).clamp(8, LEVELS as u32);
+             self.sea.go(&ask, false);
+             self.out += 1;
+             self.waves += 1;
+--- a/field-marshal/crates/gpusearch/src/ocean.rs
++++ b/field-marshal/crates/gpusearch/src/ocean.rs
+@@ -205,7 +205,8 @@
+     fn aims(&mut self) -> &mut GAims { &mut self.maps[self.now].aim[0] }
+     fn go(&mut self, ask: &WAsk, plant: bool) {
+         if self.handed == self.came { (self.began, self.handed, self.came) = (self.count[0].now, 0, 0); }
+-        let steps: Vec<Step> = if plant { self.plant.clone() } else { self.wave.iter().map(|s| s.1).collect() };
++        let levels = if ask.levels == 0 { LEVELS as u32 } else { ask.levels };
++        let steps: Vec<Step> = if plant { self.plant.clone() } else { self.wave.iter().map(|s| s.1).filter(|s| s.level < levels).collect() };
+         // (each of those out has an event of its own)
+         let place = self.handed as i32 & 7;
+         unsafe { gm_wave(self.maps[self.now].g.0, ask as *const WAsk as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), place) };

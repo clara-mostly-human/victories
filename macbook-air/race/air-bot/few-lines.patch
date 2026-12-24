@@ -1,0 +1,88 @@
+--- a/field-marshal/crates/gpusearch/src/flow.rs
++++ b/field-marshal/crates/gpusearch/src/flow.rs
+@@ -338,6 +338,9 @@
+     /// What comes after a new position is worked out ahead only where it can expect so many more
+     /// lines before the search ends; 0: always.
+     pub least: f32,
++    /// A batch waits until so many positions want to go, or no line can go down before one has its answer; 0: it goes as soon as
++    /// there is room for one. Fewer and fuller batches cost the core fewer hand-overs and the GPU less power.
++    pub few: u32,
+     /// for tests: so many times from now on the store is not moved together, as if the time had run out
+     pub cut: u32,
+ }
+@@ -366,7 +369,7 @@
+         let t = chip.tree();
+         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
+         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
+-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, onward: Default::default(), tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, cut: 0 }
++        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, onward: Default::default(), tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, few: std::env::var("GPUSEARCH_FEW").ok().and_then(|v| v.parse().ok()).unwrap_or(0), cut: 0 }
+     }
+ 
+     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
+@@ -662,7 +665,7 @@
+                 }
+                 continue;
+             }
+-            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 {
++            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } as u32 >= self.few.max(1) {
+                 if self.least > 0.0 {
+                     let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(Instant::now()).as_secs_f64() + more));
+                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
+--- a/field-marshal/crates/bot/src/gpuflow.rs
++++ b/field-marshal/crates/bot/src/gpuflow.rs
+@@ -55,6 +55,7 @@
+     pub side: bool,
+     pub out: u32,
+     pub least: f32,
++    pub few: u32,
+     pub ahead: u32,
+     pub join: u32,
+     pub known: u32,
+@@ -261,6 +262,7 @@
+ fn ready(mut seat: Seat, ways: Ways) -> Option<Seat> {
+     seat.out = ways.out.clamp(1, SLOTS as u32) as usize;
+     seat.store.flow.least = ways.least;
++    seat.store.flow.few = ways.few;
+     seat.store.flow.ahead_of(ways.ahead);
+     seat.store.flow.under_way(ways.waiting);
+     seat.store.flow.joining(ways.join);
+--- a/field-marshal/crates/bot/src/policy.rs
++++ b/field-marshal/crates/bot/src/policy.rs
+@@ -567,6 +567,10 @@
+     /// more lines can be expected before the search ends (0, the default: everywhere). About 1 saves
+     /// a sixth of the GPU's work for the same lines.
+     pub tree_pv_flow_least: f32,
++    /// With `tree_pv_flow`: a batch waits until so many positions want to go, or no line can go down (`Flow::few`). 0 (the default):
++    /// it goes as soon as there is room for one. 512 on a Mac without a fan (Dec 23 2026, one bot, 450 ms, warm): 22 to 29% more
++    /// new lines a move, a quarter of the hand-overs.
++    pub tree_pv_flow_few: u32,
+     /// With `tree_pv_flow`: how many of the likely next positions are worked out ahead of each new one, before any line asks
+     /// for them (1, the default; 0 to 6). About half of them are never used, which costs lines where the GPU is the limit and
+     /// saves the lines a wait where the core is.
+@@ -835,6 +839,7 @@
+             tree_pv_flow_out: 2,
+             tree_pv_flow_side: false,
+             tree_pv_flow_least: 0.0,
++            tree_pv_flow_few: 0,
+             tree_pv_flow_ahead: 1,
+             tree_iters: 0,
+             engine_023: false,
+@@ -876,7 +881,7 @@
+ 
+     /// The settings of `tree_pv_flow`.
+     pub fn flow_ways(&self) -> crate::gpuflow::Ways {
+-        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, pull: self.pull() }
++        crate::gpuflow::Ways { nodes: self.tree_pv_flow_nodes, waiting: self.tree_pv_flow_waiting, side: self.tree_pv_flow_side, out: self.tree_pv_flow_out, least: self.tree_pv_flow_least, few: self.tree_pv_flow_few, ahead: self.tree_pv_flow_ahead, join: self.tree_pv_flow_join, known: self.tree_pv_flow_known, pull: self.pull() }
+     }
+     /// How `tree_pv_mix` weighs the pairs of turns.
+     pub fn mix_how(&self) -> victris_engine::mixturn::How {
+@@ -1272,6 +1277,9 @@
+         if let Some(x) = v.get("tree_pv_flow_side").and_then(Value::as_bool) {
+             p.tree_pv_flow_side = x;
+         }
++        if let Some(x) = v.get("tree_pv_flow_few").and_then(Value::as_u64) {
++            p.tree_pv_flow_few = x.min(1000) as u32;
++        }
+         if let Some(x) = v.get("tree_pv_flow_least").and_then(Value::as_f64) {
+             p.tree_pv_flow_least = (x as f32).clamp(0.0, 100.0);
+         }

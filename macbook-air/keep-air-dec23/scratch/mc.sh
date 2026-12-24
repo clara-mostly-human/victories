@@ -1,0 +1,1 @@
+cd /Users/me/Projects/victris/air-gpu/field-marshal/crates/gpu/src; cat step.metal last.metal cells.metal chain.metal sides.metal ones.metal mixed.metal duo.metal > /private/tmp/claude-502/s/621602841417/scratchpad/all.metal; /private/tmp/claude-502/s/621602841417/scratchpad/mc /private/tmp/claude-502/s/621602841417/scratchpad/all.metal "$@"

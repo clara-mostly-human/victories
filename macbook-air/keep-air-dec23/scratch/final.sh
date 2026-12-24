@@ -1,0 +1,2 @@
+zsh /private/tmp/claude-502/s/621602841417/scratchpad/three.sh final seesfor:0.35 --running /Users/me/Projects/victris/movement-data/onepass/c/columns-5c --fine 16 --out /Users/me/Projects/victris/movement-data/onepass/c/columns-5c-nobody.still
+zsh /private/tmp/claude-502/s/621602841417/scratchpad/three.sh finalkit seesfor:0.35 --games2 /Users/me/Projects/victris/movement-data/kit11/games --them2 B --judge

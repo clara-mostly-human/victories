@@ -1,0 +1,1 @@
+zsh /private/tmp/claude-502/s/621602841417/scratchpad/map2.sh pads-columns columns seesfor:0.35 --pads /Users/me/Projects/victris/movement-data/onepass/e/columns-5e /Users/me/Projects/victris/movement-data/onepass/e/columns-5e-pads

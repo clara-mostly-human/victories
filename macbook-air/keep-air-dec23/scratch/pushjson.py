@@ -1,0 +1,10 @@
+import json,sys
+m=sys.argv[1]
+j={'map':m+'-21','what':'What it changes that a push isn\'t ready, on top of '+m+'-8e-nobody.still (nobody powered). ours-K: our push is ready in K ticks, theirs-K: theirs, K 0 to 11, counted at the place after the move (a push used in this turn: 11). With K = 0 there is a change too: the settled table is the mean over all waits, a push that is ready is worth more than that.',
+ 'files':m+'-8e-push.tar.partNN joined are a tar. '+m+'-push-SIDE-0.add.gz is whole; '+m+'-push-SIDE-K.diff.gz is the change from K-1, byte by byte (wrapping): file K = file K-1 + diff K. The sha256 of the whole files is in the tar.',
+ 'order':'one signed byte (i8) a number, 1/8 hp a step. First what WE GET for all places, then what THEY GET for all places. A place: ((home * 22 + our wait) * 22 + their wait) * tiles + place of their tile, home = which of the homes our tile is mirrored to, their tile mirrored the same way. (This is not the order of the .still files, where the waits come first.)',
+ 'sign':'Add each to its own number. what we get = table + ours-K[we get] + theirs-J[we get]; what they get = table + ours-K[they get] + theirs-J[they get]. The numbers have their sign: if our push waits, the difference (we get - they get) goes down, if theirs waits it goes up; either number alone can go both ways, as the side that\'s better off comes closer and then both get more.',
+ 'both sides':'ours-K and theirs-J are added, both, always (also for waits of 0).',
+ 'alike':'For two that play alike: read everything (table, push changes, pads) for our side at (our tile, their tile, our waits, their waits) and once more for the other side at (their tile, our tile, their waits, our waits) with ours and theirs swapped (ours-K there is their push). Then what we get = (we get here + they get there) / 2, what they get = (they get here + we get there) / 2. Without it the table has us ahead by 2 to 6 hp with everything equal, the more the closer.',
+ 'powered':'worked out for nobody powered; not tested on top of the powered tables.'}
+json.dump(j,open(f'/Users/me/Projects/victris/movement-data/onepass/8/up/{m}-8e-push.json','w'),indent=1)

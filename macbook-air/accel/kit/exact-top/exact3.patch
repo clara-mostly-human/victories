@@ -1,0 +1,98 @@
+diff --git a/field-marshal/crates/bot/src/bin/grow3.rs b/field-marshal/crates/bot/src/bin/grow3.rs
+index 07abcbe08..56f67813d 100644
+--- a/field-marshal/crates/bot/src/bin/grow3.rs
++++ b/field-marshal/crates/bot/src/bin/grow3.rs
+@@ -3286,13 +3286,17 @@ fn gives_up(c: &mut Ctx, s: &State, r: u32, t: RawTurn, v: f64) -> Option<f64> {
+     }
+ }
+ 
++/// `holds` takes any turn, on the lists or not (--nets).
++static ANY_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
+ /// What our mix `mix` holds at `s` over `r` ticks against every turn of theirs: the least of
+ /// its worths against each. `None` when one of its turns cannot be played here.
+ fn holds(c: &mut Ctx, s: &State, r: u32, mix: &[(RawTurn, f32)]) -> Option<f64> {
+     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+     turns(c.e, s, c.x, r, &mut ours);
+     turns(c.e, s, 1 - c.x, r, &mut theirs);
+-    if mix.is_empty() || mix.iter().any(|m| !ours.contains(&m.0)) {
++    // (a turn of our own search that is not on the lists is played all the same, as in `gives_up`)
++    if mix.is_empty() || (!ANY_TURN.load(std::sync::atomic::Ordering::Relaxed) && mix.iter().any(|m| !ours.contains(&m.0))) {
+         return None;
+     }
+     let here = lead(s, c.x);
+@@ -3845,6 +3849,18 @@ fn main() {
+     BEST.store(num("--best", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+     EVERY.store(num("--every", 1.0) > 0.0, std::sync::atomic::Ordering::Relaxed);
+     let grade = num("--grade", 0.0) as i32;
++    // --nets NAME=NET.json:LINES,...: at the deepest, what our learned search would do from this
++    // position (both sides seen, LINES lines, one at a time), priced exactly: `mix_loss`, what
++    // the shares of its lines hold against the best answer, short of the worth; `top_loss`, what
++    // its most searched turn gives up a use (`gives_up`).
++    let nets: Vec<(String, victris_engine::pvnet::PvNet, u32)> = opt("--nets").map(|l| l.split(',').map(|one| {
++        let (name, rest) = one.split_once('=').expect("--nets NAME=NET.json:LINES");
++        let (path, lines) = rest.rsplit_once(':').expect("--nets NAME=NET.json:LINES");
++        (name.to_string(), victris_engine::pvnet::PvNet::load(std::path::Path::new(path)).expect("--nets: cannot read a network"), lines.parse().expect("--nets: lines"))
++    }).collect()).unwrap_or_default();
++    ANY_TURN.store(!nets.is_empty(), std::sync::atomic::Ordering::Relaxed);
++    // --price-top 1: with --nets, only `top_loss` (the whole mix and `pure_loss` cost most of the time)
++    let price_top = num("--price-top", 0.0) > 0.0;
+     let fighters_spec = opt("--fighters");
+     let pads_spec = opt("--pads");
+     // --gpu 1 (built with --features gpu): the move-pair tables are played on the GPU, one
+@@ -4095,6 +4111,42 @@ fn main() {
+                             "ours": node.map(|n| show(&n.xs)), "theirs": node.map(|n| show(&n.ys)), "real_share": played,
+                         }));
+                         last = (now, c.n.clone());
++                        if d == max && !nets.is_empty() {
++                            let show = |l: &[(RawTurn, f32)]| l.iter().map(|k| json!([marshal::session::turn_json(start.tick, &k.0, e), (k.1 * 1000.0).round() / 1000.0])).collect::<Vec<_>>();
++                            let real_loss = if price_top { None } else { c.t0 = Instant::now(); gives_up(&mut c, &start, d, both[x], v) };
++                            let mut got = Vec::new();
++                            let mut before: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
++                            for (name, net, lines) in &nets {
++                                let began = Instant::now();
++                                let mut t = victris_engine::pvsearch::Search::new(e, net, victris_engine::pvsearch::PvConfig::default());
++                                t.iterate(&start, *lines);
++                                let search_secs = began.elapsed().as_secs_f64();
++                                let root = t.root();
++                                let mut mix: Vec<(RawTurn, f32)> = root[x].iter().map(|a| (a.0, a.1 as f32)).collect();
++                                mix.sort_by(|a, b| b.1.total_cmp(&a.1));
++                                let all: f32 = mix.iter().map(|a| a.1).sum();
++                                let Some(top) = mix.first().map(|m| m.0) else { continue };
++                                // (turns under one line in 50 left out: they cost a solve each and hardly count)
++                                mix.retain(|a| a.1 >= 0.02 * all);
++                                let left: f32 = mix.iter().map(|a| a.1).sum();
++                                mix.iter_mut().for_each(|a| a.1 /= left);
++                                (c.stop, c.t0) = (false, Instant::now());
++                                let top_loss = before.get(&format!("{top:?}")).map(|b| b.0).unwrap_or_else(|| gives_up(&mut c, &start, d, top, v));
++                                before.insert(format!("{top:?}"), (top_loss, None));
++                                (c.stop, c.t0) = (false, Instant::now());
++                                let top_secs = c.t0.elapsed().as_secs_f64();
++                                let mix_loss = if price_top { None } else { holds(&mut c, &start, d, &mix).map(|h| v - h) };
++                                // `pure_loss`: the most searched turn, played every time and expected
++                                (c.stop, c.t0) = (false, Instant::now());
++                                let pure_loss = if price_top { None } else { holds(&mut c, &start, d, &[(top, 1.0)]).map(|h| v - h) };
++                                let mut top_mix = root[1 - x].iter().map(|a| (a.0, a.1 as f32)).collect::<Vec<_>>();
++                                top_mix.sort_by(|a, b| b.1.total_cmp(&a.1));
++                                got.push(json!({ "net": name, "lines": lines, "secs": [search_secs, top_secs, began.elapsed().as_secs_f64()], "mix_loss": mix_loss, "pure_loss": pure_loss, "top_loss": top_loss, "mix": show(&mix), "value": t.value(), "their_top": top_mix.first().map(|m| marshal::session::turn_json(start.tick, &m.0, e)) }));
++                                (c.stop, c.t0) = (false, Instant::now());
++                            }
++                            rows.push(json!({ "nets": got, "real_loss": real_loss, "real": marshal::session::turn_json(start.tick, &both[x], e), "worth": v,
++                                "sight": dist <= e.rules.sight_radius && e.map.has_line_of_sight(start.fighters[0].pos, start.fighters[1].pos) }));
++                        }
+                         // --grade N: what the turns both really played give up, at the deepest
+                         if grade > 0 && start.tick % grade == 0 && d == max && d > 1 && !full {
+                             let us = gives_up(&mut c, &start, d, both[x], v);
+diff --git a/field-marshal/crates/engine/src/pvnet.rs b/field-marshal/crates/engine/src/pvnet.rs
+index d25b89747..61670a5c4 100644
+--- a/field-marshal/crates/engine/src/pvnet.rs
++++ b/field-marshal/crates/engine/src/pvnet.rs
+@@ -397,7 +397,7 @@ pub const MOVES: usize = 17;
+ pub const ATTACKS: usize = 4;
+ pub const CLASSES: usize = MOVES * ATTACKS;
+ /// The widest hidden layer.
+-pub const MAX_H: usize = 128;
++pub const MAX_H: usize = 1024;
+ 
+ /// The kind of a turn (`CLASSES`).
+ pub fn class_of(t: &RawTurn) -> usize {

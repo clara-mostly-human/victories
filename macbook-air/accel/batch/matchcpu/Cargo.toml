@@ -1,0 +1,11 @@
+[package]
+name = "matchcpu"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+[dependencies]
+victris-engine = { path = "../engine" }
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

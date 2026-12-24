@@ -1,0 +1,289 @@
+From dc8ee15756ff7e461aedbcfbc0cf86123accd37c Mon Sep 17 00:00:00 2001
+From: Mike <mike@macbook-air.local>
+Date: Tue, 22 Dec 2026 02:41:58 -0500
+Subject: [PATCH] gpusearch: a stopped line may go on from where it was stopped
+ when answers have come (FlowHow::again, 0 as before)
+
+A line that comes to a full position, or to one whose answer is on its way,
+stays there with its visits, and when the next answers are in it goes on from
+there before any new line begins. FlowHow::again: how often it may, before it
+is given up as now.
+
+On six open-map positions with the 512x256 network, 60,000 lines each, on the
+processor with answers timed roughly as on the M1 Max: once saves 7 to 26% of
+the walks and 4 to 14% of the turns picked. Where the core waits for the GPU
+it saves nothing. A line that goes on uses picks up to one round trip older:
+play it at equal lines before using it. The crate's tests pass, with it on in
+two more ways of running whole games.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ field-marshal/crates/gpusearch/src/cpu.cpp   |   2 +-
+ field-marshal/crates/gpusearch/src/flow.h    | 126 +++++++++++++------
+ field-marshal/crates/gpusearch/src/flow.rs   |   7 +-
+ field-marshal/crates/gpusearch/tests/flow.rs |   2 +-
+ 4 files changed, 94 insertions(+), 43 deletions(-)
+
+diff --git a/field-marshal/crates/gpusearch/src/cpu.cpp b/field-marshal/crates/gpusearch/src/cpu.cpp
+index 9424867..2fc9e18 100644
+--- a/field-marshal/crates/gpusearch/src/cpu.cpp
++++ b/field-marshal/crates/gpusearch/src/cpu.cpp
+@@ -89,7 +89,7 @@ void gs_flow_plant(Flow* f) {
+     for (uint p = 0; p < PARTS; p++) f->tops[p] = flow_part(*f, p);
+     f->n_nodes = f->waiting = f->tired = f->walking = f->settled = 0;
+     f->walk.clear();
+-    f->room.clear(); f->ghosts.clear(); f->asks.clear(); f->kids.clear();
++    f->room.clear(); f->ghosts.clear(); f->back.clear(); f->backs = 0; f->asks.clear(); f->kids.clear();
+     for (uint i = 0; i < f->lines.size(); i++) f->room.push_back(i);
+     f->told = FlowTold{};
+     flow_new(*f, NONE, 0);
+diff --git a/field-marshal/crates/gpusearch/src/flow.h b/field-marshal/crates/gpusearch/src/flow.h
+index b941db3..aedbac5 100644
+--- a/field-marshal/crates/gpusearch/src/flow.h
++++ b/field-marshal/crates/gpusearch/src/flow.h
+@@ -52,6 +52,7 @@ struct FlowHow {
+     uint depth, most;     // most: lines waiting at once
+     uint kids;            // pairs of turns worked out ahead, a position that a line waited for
+     uint walkers;         // lines on their way down at once
++    uint again;           // how often a line that was stopped goes on from there when answers have come, before it is given up
+     uint max_nodes, max_acts;
+     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
+ };
+@@ -60,11 +61,11 @@ struct FlowStep {
+     float a, b;           // what the line counts as here now, for fighter 0's turn (and the position) and for fighter 1's
+ };
+ struct FlowLine {
+-    uint len, stopped, node, acts[2], spare[3];
++    uint len, stopped, node, acts[2], again, held, spare;   // held: goes on with its last pair of turns, not with a new one
+     FlowStep step[80];
+ };
+ struct FlowTold {
+-    uint lines, at_once, walks, stopped, asked, ahead, deep, bad;
++    uint lines, at_once, walks, stopped, asked, ahead, deep, bad, again, levels;
+ };
+ struct Flow {
+     FlowHow H;
+@@ -88,6 +89,8 @@ struct Flow {
+     std::vector<GAct> hold;
+     std::vector<FlowLine> lines;
+     std::vector<uint> room, ghosts;             // lines not in use; lines stopped
++    std::vector<uint> back;                     // lines stopped before the last answers came: they go on before any new one
++    size_t backs;                               // how many of `back` have
+     std::vector<uint> walk;                     // the lines on their way down
+     std::vector<GAsk> asks;                     // wanted, not handed over yet
+     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
+@@ -229,12 +232,25 @@ static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1)
+ }
+ // a line from the top, when one may start
+ static bool flow_begin(Flow& f) {
+-    if (f.waiting + f.walking >= f.H.most || f.tired >= 256 || f.room.empty() || f.told.lines + f.waiting + f.walking >= f.goal) return false;
++    if (f.waiting + f.walking >= f.H.most || f.told.lines + f.waiting + f.walking >= f.goal) return false;
++    if (f.backs < f.back.size()) {
++        uint slot = f.back[f.backs++];
++        FlowLine& l = f.lines[slot];
++        fetch(f.nodes + l.node);
++        fetch_line(flow_home(f, l.node));
++        l.held = l.node == l.step[l.len - 1].at;
++        l.again++;
++        f.walk.push_back(slot);
++        f.walking++;
++        f.told.again++;
++        return true;
++    }
++    if (f.tired >= 256 || f.room.empty()) return false;
+     uint slot = f.room.back();
+     f.room.pop_back();
+     FlowLine& l = f.lines[slot];
+     l.len = 0;
+-    l.stopped = 0;
++    l.stopped = l.again = l.held = 0;
+     flow_enter(f, l, f.root, f.nodes[f.root].acts[0], f.nodes[f.root].acts[1]);
+     f.walk.push_back(slot);
+     f.walking++;
+@@ -257,6 +273,33 @@ static uint flow_reply(Flow& f) {
+     f.given[at]++;
+     return at;
+ }
++// from the position `node` by the pair of turns that the line has taken there
++static inline int flow_follow(Flow& f, uint slot, uint node, uint pair, float& v) {
++    FlowLine& l = f.lines[slot];
++    FlowKid* k = flow_next(f, node, pair);
++    if (k == NULL) {
++        if (flow_full(f)) return L_FULL;
++        uint to = flow_new(f, node, pair);
++        f.told.asked++;
++        f.nodes[to].place = slot + 1;
++        return L_WAITS;
++    }
++    uint to = k->id - 1;
++    if ((k->acts[0] & 0xffffff) == 0 && (k->acts[1] & 0xffffff) == 0) {
++        // no lists: its answer is not there, or the game ends there
++        GNode& t = f.nodes[to];
++        if (t.q == N_AWAY) {
++            if (t.place != 0) return L_FULL;
++            t.place = slot + 1;
++            return L_WAITS;
++        }
++        t.q = N_SEEN;
++        v = t.v;
++        return L_DONE;
++    }
++    flow_enter(f, l, to, (k->acts[0] & 0xffffff) * LIST_STEP, (k->acts[1] & 0xffffff) * LIST_STEP);
++    return L_ON;
++}
+ // one position on; `v`: the result when the line is done
+ static inline int flow_on(Flow& f, uint slot, float& v) {
+     FlowLine& l = f.lines[slot];
+@@ -289,29 +332,8 @@ static inline int flow_on(Flow& f, uint slot, float& v) {
+     b->w += gb;
+     if (d.hi[0] <= i) d.hi[0] = i + 1;
+     if (d.hi[1] <= j) d.hi[1] = j + 1;
+-    FlowKid* k = flow_next(f, node, pair);
+-    if (k == NULL) {
+-        if (flow_full(f)) return L_FULL;
+-        uint to = flow_new(f, node, pair);
+-        f.told.asked++;
+-        f.nodes[to].place = slot + 1;
+-        return L_WAITS;
+-    }
+-    uint to = k->id - 1;
+-    if ((k->acts[0] & 0xffffff) == 0 && (k->acts[1] & 0xffffff) == 0) {
+-        // no lists: its answer is not there, or the game ends there
+-        GNode& t = f.nodes[to];
+-        if (t.q == N_AWAY) {
+-            if (t.place != 0) return L_FULL;
+-            t.place = slot + 1;
+-            return L_WAITS;
+-        }
+-        t.q = N_SEEN;
+-        v = t.v;
+-        return L_DONE;
+-    }
+-    flow_enter(f, l, to, (k->acts[0] & 0xffffff) * LIST_STEP, (k->acts[1] & 0xffffff) * LIST_STEP);
+-    return L_ON;
++    f.told.levels++;
++    return flow_follow(f, slot, node, pair, v);
+ }
+ // the line that `flow_on` has brought to a position with lists: whether it ends there after all
+ static inline int flow_there(Flow& f, uint slot, float& v) {
+@@ -374,7 +396,15 @@ static int flow_walk(Flow& f, int lines) {
+             uint slot = f.walk[k];
+             FlowLine& l = f.lines[slot];
+             float v = 0.0f;
+-            int how = l.len > 0 ? flow_there(f, slot, v) : L_ON;
++            int how = L_ON;
++            if (l.held) {
++                l.held = 0;
++                how = flow_follow(f, slot, l.node, l.step[l.len - 1].pair, v);
++                if (how == L_ON) {
++                    k++;
++                    continue;
++                }
++            } else if (l.len > 0) how = flow_there(f, slot, v);
+             if (how == L_ON) how = flow_on(f, slot, v);
+             if (how == L_ON) {
+                 k++;
+@@ -393,19 +423,35 @@ static int flow_walk(Flow& f, int lines) {
+     return ended;
+ }
+ 
+-// the lines that were stopped take their visits back
++// a line that was stopped takes its visits back
++static inline void flow_undo(Flow& f, uint slot) {
++    FlowLine& l = f.lines[slot];
++    for (uint k = 0; k < l.len; k++) {
++        FlowStep& s = l.step[k];
++        GNode& d = f.nodes[s.at];
++        flow_as(f, s, 0.0f, 0.0f);
++        d.n--;
++        f.acts[d.acts[0] + (s.pair >> 16)].n--;
++        f.acts[d.acts[1] + (s.pair & 0xffff)].n--;
++    }
++    f.room.push_back(slot);
++}
++// all of them do
+ static void flow_unstop(Flow& f) {
++    for (uint slot : f.ghosts) flow_undo(f, slot);
++    for (size_t i = f.backs; i < f.back.size(); i++) flow_undo(f, f.back[i]);
++    f.ghosts.clear();
++    f.back.clear();
++    f.backs = 0;
++    f.tired = 0;
++}
++// answers have come: they go on from where they were stopped, but for those that have done so often enough
++static void flow_onward(Flow& f) {
++    f.back.erase(f.back.begin(), f.back.begin() + (long)f.backs);
++    f.backs = 0;
+     for (uint slot : f.ghosts) {
+-        FlowLine& l = f.lines[slot];
+-        for (uint k = 0; k < l.len; k++) {
+-            FlowStep& s = l.step[k];
+-            GNode& d = f.nodes[s.at];
+-            flow_as(f, s, 0.0f, 0.0f);
+-            d.n--;
+-            f.acts[d.acts[0] + (s.pair >> 16)].n--;
+-            f.acts[d.acts[1] + (s.pair & 0xffff)].n--;
+-        }
+-        f.room.push_back(slot);
++        if (f.lines[slot].again < f.H.again) f.back.push_back(slot);
++        else flow_undo(f, slot);
+     }
+     f.ghosts.clear();
+     f.tired = 0;
+@@ -560,7 +606,7 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
+ 
+ // the answers of a batch: `asks` as they were handed over
+ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
+-    flow_unstop(f);
++    flow_onward(f);
+     if (n > 0) {
+         while (!f.cuts.empty() && f.cuts.back() >= asks[0].id) f.cuts.pop_back();
+         f.cuts.push_back(asks[0].id);
+diff --git a/field-marshal/crates/gpusearch/src/flow.rs b/field-marshal/crates/gpusearch/src/flow.rs
+index 137b3a2..9e32f78 100644
+--- a/field-marshal/crates/gpusearch/src/flow.rs
++++ b/field-marshal/crates/gpusearch/src/flow.rs
+@@ -28,6 +28,8 @@ pub struct FlowHow {
+     pub kids: u32,
+     /// lines on their way down at once, so that one goes on while another waits for memory
+     pub walkers: u32,
++    /// how often a line that was stopped goes on from there when answers have come, before it is given up
++    pub again: u32,
+     /// positions and turns the store has room for
+     pub max_nodes: u32,
+     pub max_acts: u32,
+@@ -40,7 +42,7 @@ impl FlowHow {
+     /// position has about 45 turns for both fighters together.)
+     pub fn with_room(nodes: u32) -> FlowHow {
+         let d = PvConfig::default();
+-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
++        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, again: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
+     }
+ }
+ 
+@@ -58,6 +60,9 @@ pub struct Told {
+     pub ahead: u32,
+     pub deep: u32,
+     pub bad: u32,
++    /// times a stopped line went on, and turns picked by all the lines together
++    pub again: u32,
++    pub levels: u32,
+ }
+ 
+ /// A position to work out: its number, the position before it and the turns between them.
+diff --git a/field-marshal/crates/gpusearch/tests/flow.rs b/field-marshal/crates/gpusearch/tests/flow.rs
+index 55dcd94..dcb9cda 100644
+--- a/field-marshal/crates/gpusearch/tests/flow.rs
++++ b/field-marshal/crates/gpusearch/tests/flow.rs
+@@ -103,7 +103,7 @@ fn as_the_live_search(map: &str, seeds: [u64; 2]) {
+     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
+     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
+     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
+-    let ways = [one, FlowHow { kids: 1, ..one }, many, FlowHow { most: 256, ..FlowHow::with_room(1600) }];
++    let ways = [one, FlowHow { kids: 1, ..one }, many, FlowHow { most: 256, ..FlowHow::with_room(1600) }, FlowHow { again: 1, ..many }, FlowHow { most: 256, again: 3, ..FlowHow::with_room(1600) }];
+     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
+     for (g, seed) in seeds.into_iter().enumerate() {
+         // the settings the live bots use, and some they do not
+-- 
+2.50.1 (Apple Git-155)
+

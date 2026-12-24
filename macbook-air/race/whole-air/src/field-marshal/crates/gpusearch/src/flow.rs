@@ -1,0 +1,934 @@
+//! The learned search as a steady flow (`flow.h`): one processor core goes down the tree, the GPU
+//! works the new positions out in small batches. `Flow` runs on any `Chip` that works batches out:
+//! the GPU (`gpu::Metal`), or this processor (`Slow`, for tests and for games on other machines).
+//!
+//! With one line waiting at a time it is `pvsearch::Search` line for line. With many, a line that
+//! waits counts as the average of the turns it took, and few may wait below one position.
+
+use crate::tree::{root, GAct, GNode, NONE};
+use crate::*;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
+use victris_engine::pvsearch::{aims_of, earned, lead_turns, widen, Act, Onward, PvConfig};
+use victris_engine::RawTurn;
+
+/// How a search picks its lines, and how much it may hold.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlowHow {
+    pub c: f32,
+    pub fpu: f32,
+    /// at most 1 + `cap` x its lines so far wait below a position
+    pub cap: f32,
+    pub depth: u32,
+    /// lines waiting at once
+    pub most: u32,
+    /// pairs of turns worked out ahead for every position that a line waited for
+    pub kids: u32,
+    /// lines on their way down at once, so that one goes on while another waits for memory
+    pub walkers: u32,
+    /// 1: a position that several ways lead to is there once, and counts the lines that came by any of them.
+    /// 2: and the average of all of them, not the result of the last line alone, goes to the positions before it
+    pub join: u32,
+    /// positions and turns the store has room for
+    pub max_nodes: u32,
+    pub max_acts: u32,
+    /// the part of a list's shares that all its turns get alike (`PvConfig::even`)
+    pub even: f32,
+    /// boards whose numbers from the network the GPU keeps, so that one that looks the same again skips the network: a power
+    /// of two, 160 bytes of its memory each. 0: none. Only with batches one after another
+    pub known: u32,
+}
+
+impl FlowHow {
+    /// The settings that got the most lines out of the GPU, with room for `nodes` positions. (A
+    /// position has about 45 turns for both fighters together.)
+    pub fn with_room(nodes: u32) -> FlowHow {
+        let d = PvConfig::default();
+        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, join: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even, known: 0 }
+    }
+}
+
+/// What a search did since its tree was planted: lines, the ones that had their result at once,
+/// walks (a line may be sent down more than once), lines stopped at a full position, positions
+/// asked for, positions worked out ahead, the longest line, positions that did not fit.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Told {
+    pub lines: u32,
+    pub at_once: u32,
+    pub walks: u32,
+    pub stopped: u32,
+    pub asked: u32,
+    pub ahead: u32,
+    pub deep: u32,
+    pub bad: u32,
+    /// positions that turned out to be there already (`FlowHow::join`)
+    pub joined: u32,
+}
+
+/// A position to work out: its number, the position before it and the turns between them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GAsk {
+    pub id: u32,
+    pub from: u32,
+    pub code: [u32; 2],
+}
+
+/// Its answer: the value, how the game stands, where its lists of turns start and how long they are.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GGot {
+    pub v: f32,
+    pub result: u32,
+    pub acts: [u32; 2],
+    pub len: [u32; 2],
+    /// the same for positions that go on alike
+    pub name: [u32; 2],
+}
+
+/// Eight places in the table of children (`FlowKid`): a line of memory.
+#[repr(C, align(128))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Kid([[u32; 4]; 8]);
+
+/// `Kid`s for a tree of `n` positions.
+pub fn buckets(n: usize) -> usize {
+    (2 * n / 8).next_power_of_two().max(16)
+}
+
+extern "C" {
+    fn gs_flow(how: *const FlowHow, nodes: *mut GNode, pos: *mut GPos, acts: *mut GAct, table: *mut Kid, places: u32) -> *mut c_void;
+    fn gs_flow_close(f: *mut c_void);
+    fn gs_flow_plant(f: *mut c_void);
+    fn gs_flow_walk(f: *mut c_void, lines: i32) -> i32;
+    fn gs_flow_finish(f: *mut c_void);
+    fn gs_flow_goal(f: *mut c_void, lines: u32);
+    fn gs_flow_most(f: *mut c_void, lines: u32);
+    fn gs_flow_join(f: *mut c_void, join: u32);
+    fn gs_flow_pull(f: *mut c_void, c: f32);
+    fn gs_flow_kids(f: *mut c_void, kids: u32);
+    fn gs_flow_coarse(f: *mut c_void, from: f32);
+    fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
+    fn gs_flow_unstop(f: *mut c_void);
+    fn gs_flow_at(f: *const c_void) -> u32;
+    fn gs_flow_child(f: *const c_void, i: u32, j: u32) -> u32;
+    fn gs_flow_root(f: *mut c_void, id: u32);
+    fn gs_flow_keep(f: *mut c_void, x: i32, turn: u32, most: u32, seconds: f64, ends: *mut [u32; SLOTS]) -> i32;
+    fn gs_flow_first(f: *mut c_void, x: i32, turn: u32);
+    fn gs_flow_pairs(f: *mut c_void, pairs: *const u32, n: u32, floor: u32);
+    fn gs_flow_room(f: *const c_void, nodes: *mut u32, acts: *mut u32);
+    fn gs_flow_batch(f: *mut c_void, out: *mut GAsk, most: u32) -> u32;
+    fn gs_flow_full(f: *const c_void) -> bool;
+    fn gs_flow_wants(f: *const c_void) -> u32;
+    fn gs_flow_settle(f: *mut c_void, asks: *const GAsk, got: *const GGot, n: u32);
+    fn gs_flow_told(f: *const c_void, out: *mut Told, nodes: *mut u32, waiting: *mut u32);
+    fn gs_flow_step(w: *const RawTables, pos: *mut GPos, asks: *const GAsk, got: *mut GGot, n: u32, idx: *mut u16, val: *mut f32, cnt: *mut u16);
+    fn gs_flow_learn(w: *const RawTables, pos: *const GPos, aim: *const GAims, asks: *const GAsk, got: *mut GGot, n: u32, out: *const f32, even: f32, acts: *mut GAct, n_acts: *mut u32);
+}
+
+/// Batches that may be out at once. The store of lists has a part for each (`PARTS` in `flow.h`).
+pub const SLOTS: usize = 4;
+/// Turns the root's lists have room for, and where the other lists begin (as in `flow.h`).
+pub const ROOT_ROOM: usize = 256;
+pub(crate) const LIST0: u32 = 8 + 2 * ROOT_ROOM as u32;
+const NODE_BITS: u32 = 21;
+/// Where the lists of each part begin when there are none.
+pub(crate) fn parts(max_acts: u32) -> [u32; SLOTS] {
+    std::array::from_fn(|p| if p == 0 { LIST0 } else { p as u32 * part_len(max_acts) })
+}
+/// `PART_LEN` in `flow.h`.
+pub(crate) fn part_len(max_acts: u32) -> u32 {
+    max_acts / SLOTS as u32 / 8 * 8
+}
+
+/// Where the tree lies, and who works positions out. It may know several maps, one at a time.
+pub trait Chip {
+    /// The map whose rules, tables and network count from now on. Nothing may be out.
+    fn turn_to(&mut self, map: usize);
+    /// (positions of the tree, positions as the kernels have them, turns, the table of children)
+    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]);
+    fn tables(&mut self) -> &mut Tables;
+    fn aims(&mut self) -> &mut GAims;
+    /// most positions of a batch
+    fn batch(&self) -> usize;
+    /// A new first position has been packed: every list of turns is forgotten, and the tables count
+    /// as they are now.
+    fn clear(&mut self);
+    /// The tree was moved together: the next lists of each part go to `at`.
+    fn lists_from(&mut self, at: [u32; SLOTS]);
+    /// where the next batch's asks go (one of `SLOTS` places, by turns)
+    fn asks(&mut self, slot: usize) -> &mut [GAsk];
+    fn start(&mut self, slot: usize, n: usize);
+    /// Whether the oldest batch is done, after a wait of up to `wait` seconds. Err: it took longer
+    /// than a batch ever should, and was waited for as long as that.
+    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost>;
+    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]);
+    /// After a loss: whether nothing is out any more, so that the store may be used again. The boards kept from before
+    /// (`FlowHow::known`) are forgotten then.
+    fn back(&mut self) -> bool;
+    /// Twice a second while nothing is asked: the memory stays at hand.
+    fn stay_ready(&mut self) {}
+    /// Whether the answers have the positions' names, which `FlowHow::join` goes by.
+    fn names(&self) -> bool {
+        true
+    }
+    /// Whether boards that the network was asked about before skip it, where the chip was opened with room for them
+    /// (`FlowHow::known`).
+    fn look_up(&mut self, _on: bool) {}
+    /// The part of the boards since the last call that did.
+    fn spared(&mut self) -> f64 {
+        0.0
+    }
+}
+
+impl<C: Chip + ?Sized> Chip for Box<C> {
+    fn turn_to(&mut self, map: usize) {
+        (**self).turn_to(map)
+    }
+    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
+        (**self).tree()
+    }
+    fn tables(&mut self) -> &mut Tables {
+        (**self).tables()
+    }
+    fn aims(&mut self) -> &mut GAims {
+        (**self).aims()
+    }
+    fn batch(&self) -> usize {
+        (**self).batch()
+    }
+    fn clear(&mut self) {
+        (**self).clear()
+    }
+    fn lists_from(&mut self, at: [u32; SLOTS]) {
+        (**self).lists_from(at)
+    }
+    fn asks(&mut self, slot: usize) -> &mut [GAsk] {
+        (**self).asks(slot)
+    }
+    fn start(&mut self, slot: usize, n: usize) {
+        (**self).start(slot, n)
+    }
+    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
+        (**self).done(slot, wait)
+    }
+    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
+        (**self).answers(slot)
+    }
+    fn back(&mut self) -> bool {
+        (**self).back()
+    }
+    fn stay_ready(&mut self) {
+        (**self).stay_ready()
+    }
+    fn names(&self) -> bool {
+        (**self).names()
+    }
+    fn look_up(&mut self, on: bool) {
+        (**self).look_up(on)
+    }
+    fn spared(&mut self) -> f64 {
+        (**self).spared()
+    }
+}
+
+/// The GPU, for the maps of `maps`, with batches of up to `size` positions, side by side or one after
+/// another. Err: this machine or this build cannot, in words. `silent`, for tests: while it is set no
+/// batch comes back in time.
+pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool, silent: &'static std::sync::atomic::AtomicBool) -> Result<Box<dyn Chip + Send>, String> {
+    #[cfg(gpusearch)]
+    return Ok(Box::new(gpu::Metal::open(maps, how, size, side)?.silent_while(silent)));
+    #[cfg(not(gpusearch))]
+    {
+        let _ = (maps, how, size, side, silent);
+        Err("built without Metal 4".into())
+    }
+}
+
+/// Most positions that stay when the store is moved together, about 10 ms of work. A larger store has more room for new ones,
+/// not for old ones that few lines came to: with 1.4 million positions a move of 450 ms ends before it is full.
+const KEEP: f64 = 125_000.0;
+/// How long after its time a search still waits for the answers it asked for, which else takes 1 to
+/// 3 ms. After that it ends without them: a move that is late is worth less than a few lines.
+const GRACE: Duration = Duration::from_millis(15);
+/// Searches that ended late, of which the first hundred say so.
+static LATE: AtomicU32 = AtomicU32::new(0);
+/// For `Chip::done`: as long as the chip thinks a batch may take.
+pub const PATIENT: f64 = f64::MAX;
+
+/// The GPU gave no answer in time, or an error. What it was to write may still be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lost;
+
+/// What came of moving the store together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    Made,
+    /// it is as full as before, and would be the next time
+    Full,
+    /// given up before anything was moved, because the time was running out
+    Late,
+}
+/// `flow_keep`'s answers (the third is that the lists do not lie as they should).
+const KEEP_DONE: i32 = 0;
+const KEEP_LATE: i32 = 2;
+
+/// Why no tree could be planted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Not {
+    Lost,
+    /// no answer within `GRACE` after the time given; it may still come, and the next one planted waits for it
+    Late,
+    /// the position is not one the kernels cover: what is wrong with it
+    Covered(String),
+}
+impl From<Lost> for Not {
+    fn from(_: Lost) -> Not {
+        Not::Lost
+    }
+}
+
+/// Shots ahead of a moving target at the root (`pvsearch::Search::lead`), by `cfg.lead_at`.
+pub struct Lead<'a> {
+    pub e: &'a Engine,
+    pub cfg: &'a PvConfig,
+    pub root: &'a State,
+    /// for `PvConfig::odds`: the network read on the processor (none: without that setting)
+    pub net: Option<&'a PvNet>,
+}
+
+/// A search and its tree.
+pub struct Flow<C: Chip> {
+    // (dropped by hand: see `drop`)
+    pub chip: std::mem::ManuallyDrop<C>,
+    f: *mut c_void,
+    how: FlowHow,
+    /// batches out: their places
+    out: std::collections::VecDeque<(usize, usize)>,
+    next: usize,
+    lost: bool,
+    /// lines through the root when it last got shots ahead
+    led: u32,
+    onward: Onward,
+    /// positions in the store when it was last moved together for the root as it is, 0 not yet
+    tidied: u32,
+    /// positions and lines a second and seconds of the last search that went by time
+    pace: f64,
+    lines: f64,
+    think: f64,
+    /// seconds it took to move the store together the last times, and the quickest ever
+    tidy: [f64; 5],
+    quick: f64,
+    /// the last search ended with batches out (`GRACE`), and their lines are still under way
+    open: bool,
+    /// when the last search began to end
+    last: Instant,
+    /// batches, positions worked out and seconds the core stood waiting since the tree was planted
+    pub batches: u64,
+    pub worked: u64,
+    pub idle: f64,
+    /// how often the store was moved together, and the seconds it took
+    pub moved: (u32, f64),
+    /// how many positions stayed the last time, 0 not since the tree was planted
+    pub stayed: usize,
+    /// What comes after a new position is worked out ahead only where it can expect so many more
+    /// lines before the search ends; 0: always.
+    pub least: f32,
+    /// A batch waits until so many positions want to go, or no line can go down before one has its answer; 0: it goes as soon as
+    /// there is room for one. Fewer and fuller batches cost the core fewer hand-overs and the GPU less power.
+    pub few: u32,
+    /// for tests: so many times from now on the store is not moved together, as if the time had run out
+    pub cut: u32,
+}
+
+// The C++ side is owned by the `Flow` alone.
+unsafe impl<C: Chip + Send> Send for Flow<C> {}
+
+impl<C: Chip> Drop for Flow<C> {
+    fn drop(&mut self) {
+        while let (false, Some((slot, _))) = (self.lost, self.out.pop_front()) {
+            self.lost = self.chip.done(slot, PATIENT).is_err();
+        }
+        unsafe { gs_flow_close(self.f) };
+        // a GPU that fell silent keeps its memory: it may still write there
+        if !self.lost || self.chip.back() {
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.chip) };
+        }
+    }
+}
+
+impl<C: Chip> Flow<C> {
+    pub fn new(mut chip: C, how: &FlowHow) -> Flow<C> {
+        let sizes = [std::mem::size_of::<GAct>(), std::mem::size_of::<GNode>(), std::mem::size_of::<Kid>() / 8, std::mem::size_of::<FlowHow>()];
+        assert!(cpu::sizes_agree() && cpu::sizes(6..10).eq(sizes), "a struct is laid out otherwise in C++");
+        assert!(how.max_nodes < 1 << NODE_BITS && how.max_acts <= 8 << 24, "the table of children has 21 bits for a position and 24 for a list's place");
+        let t = chip.tree();
+        assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
+        let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
+        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, onward: Default::default(), tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: [0.03; 5], quick: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0, few: std::env::var("GPUSEARCH_FEW").ok().and_then(|v| v.parse().ok()).unwrap_or(0), cut: 0 }
+    }
+
+    /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
+    /// opened without.)
+    pub fn joining(&mut self, join: u32) {
+        unsafe { gs_flow_join(self.f, if self.chip.names() { join } else { 0 }) };
+    }
+    /// Large sums of results are rounded to the nearest, all the same way, as they were until Dec 23 2026 (`flow_add`): to measure what that did.
+    pub fn rounded_to_nearest(&mut self) {
+        self.rounded_by_chance_from(f32::INFINITY);
+    }
+    /// They are rounded by chance from this size on (1,024).
+    pub fn rounded_by_chance_from(&mut self, size: f32) {
+        unsafe { gs_flow_coarse(self.f, size) };
+    }
+    /// How hard the shares of the network pull the search from now on (`FlowHow::c`).
+    pub fn pulling(&mut self, c: f32) {
+        unsafe { gs_flow_pull(self.f, c) };
+    }
+    /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
+    pub fn ahead_of(&mut self, kids: u32) {
+        unsafe { gs_flow_kids(self.f, kids) };
+    }
+    /// How many lines may wait at once from now on, up to `FlowHow::most`.
+    pub fn under_way(&mut self, most: u32) {
+        unsafe { gs_flow_most(self.f, most.clamp(1, self.how.most)) };
+    }
+
+    /// Whether the GPU fell silent. Nothing runs then until `recover`; the root can still be read.
+    pub fn lost(&self) -> bool {
+        self.lost
+    }
+    /// Whether the search can be used: after a loss, once all that was out has ended. The tree is
+    /// gone then: `plant` is next.
+    pub fn recover(&mut self) -> bool {
+        if self.lost && self.chip.back() {
+            self.lost = false;
+            self.out.clear();
+        }
+        !self.lost
+    }
+
+    fn hand_over(&mut self) -> bool {
+        let slot = self.next;
+        let most = self.chip.batch();
+        let n = unsafe { gs_flow_batch(self.f, self.chip.asks(slot).as_mut_ptr(), most as u32) } as usize;
+        if n == 0 {
+            return false;
+        }
+        self.chip.start(slot, n);
+        self.out.push_back((slot, n));
+        self.next = (slot + 1) % SLOTS;
+        self.batches += 1;
+        self.worked += n as u64;
+        true
+    }
+    /// Whether the oldest batch is back, after a wait of up to `wait` seconds.
+    fn done(&mut self, wait: f64) -> Result<bool, Lost> {
+        let r = self.chip.done(self.out[0].0, wait);
+        self.lost |= r.is_err();
+        r
+    }
+    /// The same after a wait that is over `GRACE` after `until`.
+    fn done_by(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        self.done(until.map_or(PATIENT, |u| (u + GRACE).saturating_duration_since(Instant::now()).as_secs_f64()))
+    }
+    fn settle(&mut self) {
+        let (slot, n) = self.out.pop_front().unwrap();
+        let (a, g) = self.chip.answers(slot);
+        unsafe { gs_flow_settle(self.f, a.as_ptr(), g.as_ptr(), n as u32) };
+    }
+    /// Every line gets its result, and nothing is out any more. false: not before `GRACE` after
+    /// `until`; the lines still under way count with their turns' averages, and whoever goes on with
+    /// the tree has to do this first.
+    fn drain(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        unsafe { gs_flow_finish(self.f) };
+        self.open = true;
+        loop {
+            while !self.out.is_empty() {
+                if !self.done_by(until)? {
+                    return Ok(false);
+                }
+                self.settle();
+            }
+            if self.told().2 == 0 || !self.hand_over() {
+                break;
+            }
+        }
+        unsafe { gs_flow_unstop(self.f) };
+        self.open = false;
+        Ok(true)
+    }
+    /// Whether nothing is under way any more that a search before this left (`GRACE`).
+    fn closed(&mut self, until: Option<Instant>) -> Result<bool, Lost> {
+        if self.lost {
+            return Err(Lost);
+        }
+        if self.open { self.drain(until) } else { Ok(true) }
+    }
+
+    /// Forgets the tree and starts one at `s`, a position of map `map` (as the chip counts them).
+    /// Attacks at a fighter out of sight are aimed as `cfg` says.
+    pub fn plant(&mut self, map: usize, s: &State, cfg: &PvConfig) -> Result<(), Not> {
+        self.plant_by(map, s, cfg, None)
+    }
+    /// The same, but it gives up `GRACE` after `until`. Then there is no tree until one is planted.
+    pub fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, until: Option<Instant>) -> Result<(), Not> {
+        if self.lost {
+            return Err(Not::Lost);
+        }
+        // (a search that ended in a panic may have left some out)
+        while !self.out.is_empty() {
+            if !self.done_by(until)? {
+                return Err(Not::Late);
+            }
+            self.out.pop_front();
+        }
+        self.open = false;
+        self.chip.turn_to(map);
+        let p = self.chip.tables().pack(s).map_err(Not::Covered)?;
+        self.aim(s, cfg);
+        self.chip.tree().1[0] = p;
+        self.chip.clear();
+        unsafe { gs_flow_plant(self.f) };
+        (self.batches, self.worked, self.idle, self.moved, self.stayed, self.led, self.tidied) = (0, 0, 0.0, (0, 0.0), 0, 0, 0);
+        self.hand_over();
+        if !self.done_by(until)? {
+            return Err(Not::Late);
+        }
+        self.settle();
+        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        Ok(())
+    }
+    /// Where attacks at a fighter out of sight are aimed from now on: before a search from a root
+    /// that `advance` led to.
+    pub fn aim(&mut self, s: &State, cfg: &PvConfig) {
+        let (tiles, corner) = aims_of(cfg, s);
+        *self.chip.aims() = GAims::new(&tiles, corner);
+    }
+
+    /// The root's place in the store.
+    pub fn root_at(&self) -> usize {
+        unsafe { gs_flow_at(self.f) as usize }
+    }
+    fn lists(&mut self) -> [Vec<Act>; 2] {
+        let at = self.root_at();
+        let t = self.chip.tree();
+        [0, 1].map(|x| crate::tree::list(&t.0[at], t.2, x).iter().map(|a| Act::of(a.code, a.prior, a.n, a.w)).collect())
+    }
+    /// Changes the root's lists; turns may be added at their ends.
+    fn edit_root(&mut self, change: impl FnOnce(&mut [Vec<Act>; 2])) {
+        let (at, mut l) = (self.root_at(), self.lists());
+        change(&mut l);
+        let t = self.chip.tree();
+        let d = &mut t.0[at];
+        for x in 0..2 {
+            // (past the room there is nothing to do but leave the last ones out)
+            let (had, n) = ((d.len >> (16 * x) & 0xffff) as usize, l[x].len().min(ROOT_ROOM));
+            for (a, b) in t.2[d.acts[x] as usize..][..n].iter_mut().zip(&l[x]) {
+                *a = GAct { code: b.code(), prior: b.prior, n: b.n, w: b.w };
+            }
+            if n > had {
+                // (added turns do not stand by their share: all of them are looked at)
+                d.len = d.len & !(0xffff << (16 * x)) | (n as u32) << (16 * x);
+                d.hi[x] = n as u32;
+            }
+        }
+    }
+    /// What the search did since the tree was planted, positions in the store, lines waiting.
+    pub fn told(&self) -> (Told, usize, usize) {
+        let (mut t, mut n, mut w) = (Told::default(), 0, 0);
+        unsafe { gs_flow_told(self.f, &mut t, &mut n, &mut w) };
+        (t, n as usize, w as usize)
+    }
+
+    /// Whether the store has room for as many more positions as a search of so many seconds asks
+    /// for, going by the last one.
+    fn room_for(&self, seconds: f64) -> bool {
+        let (mut n, mut acts) = (0, 0);
+        unsafe { gs_flow_room(self.f, &mut n, &mut acts) };
+        let more = self.pace * seconds * 1.1 + 2.0 * self.chip.batch() as f64;
+        let a_node = acts as f64 / n.max(1) as f64;
+        n as f64 + more <= self.how.max_nodes as f64 && acts as f64 + more * a_node <= self.how.max_acts as f64
+    }
+    /// Moves the tree together at the front of the store: what lies under the root stays, or of that
+    /// the `KEEP` positions that the most lines went through, at most a quarter of the store. (The
+    /// turns above a position that goes keep its lines and results.) With `first`, a fighter and its
+    /// turn, only what lies under that turn. Nothing may be out, no line under way. With `until` it is
+    /// given up before anything is moved when what then comes would not be over by that time: a program
+    /// that takes the core meanwhile may hold it up for a tenth of a second and more.
+    fn make_room(&mut self, first: Option<(usize, usize)>, until: Option<Instant>) -> Room {
+        let t0 = Instant::now();
+        // (the lists may run out before the positions do)
+        let (mut n, mut acts) = (0, 0);
+        unsafe { gs_flow_room(self.f, &mut n, &mut acts) };
+        let a_node = (acts as f64 / n.max(1) as f64).max(1.0);
+        let most = ((self.how.max_nodes as f64).min(self.how.max_acts as f64 / a_node) / 4.0).min(KEEP);
+        let (x, turn) = first.map_or((-1, 0), |(x, i)| (x as i32, i as u32));
+        let mut ends = [0; SLOTS];
+        // (what stays is counted first; about as long goes into moving it)
+        let left = until.map_or(f64::INFINITY, |u| u.saturating_duration_since(t0).as_secs_f64());
+        let count = if self.cut > 0 { -1.0 } else { left - (0.6 * self.tidy()).min(0.5 * left) };
+        self.cut = self.cut.saturating_sub(1);
+        let r = unsafe { gs_flow_keep(self.f, x, turn, most as u32, count, &mut ends) };
+        if r == KEEP_LATE {
+            return Room::Late;
+        }
+        let kept = r == KEEP_DONE;
+        if kept {
+            self.chip.lists_from(ends);
+        }
+        let took = t0.elapsed().as_secs_f64();
+        self.tidy.rotate_left(1);
+        self.tidy[4] = took;
+        self.quick = self.quick.min(took);
+        self.moved = (self.moved.0 + 1, self.moved.1 + took);
+        self.stayed = self.told().1;
+        if kept && !unsafe { gs_flow_full(self.f) } { Room::Made } else { Room::Full }
+    }
+    /// Seconds that it takes as a rule. (Not the longest of the last ones: whatever held that one up is no part of the next.)
+    fn tidy(&self) -> f64 {
+        let mut t = self.tidy;
+        t.sort_by(f64::total_cmp);
+        t[2]
+    }
+    /// Whether a search of `whole` seconds with `left` of them to go does better to end where the store is full. (Only in its
+    /// last quarter, unless it is so short that not even the quickest would be worth it: a store that is full
+    /// when a search begins would have to stay so otherwise, and every search after it would end where it begins.)
+    fn too_late(&self, left: f64, whole: f64) -> bool {
+        left < (2.0 * self.tidy()).min((0.25 * whole).max(2.0 * self.quick))
+    }
+
+    /// Lines until `lines` more have their result or `until` is past; `ahead` batches out at once.
+    /// Lines still waiting at the end get their results too (one or two batches), if those come
+    /// within `GRACE`. Returns how many it was.
+    pub fn run(&mut self, lines: u32, until: Option<Instant>, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
+        let (t0, was) = (Instant::now(), self.worked);
+        let r = self.go(lines, until, 0.0, ahead, lead);
+        let took = t0.elapsed().as_secs_f64();
+        if until.is_some() && r.is_ok() && took > 0.02 {
+            (self.pace, self.think) = ((self.worked - was) as f64 / took, took);
+            self.lines = r.unwrap_or(0) as f64 / took;
+        }
+        let late = until.map_or(0.0, |u| u.elapsed().as_secs_f64() * 1e3);
+        if late > 8.0 && LATE.fetch_add(1, Relaxed) < 100 {
+            eprintln!("gpu search: ended {late:.0} ms after its time, {:.0} ms after its last line began; {} batches out, {} lines waiting{}; the store was moved together {} times and takes {:.0} ms", self.last.elapsed().as_secs_f64() * 1e3, self.out.len(), self.told().2, if r.is_err() { ", no answer in time" } else { "" }, self.moved.0, self.tidy() * 1e3);
+        }
+        r
+    }
+    /// (`more`: seconds that the tree is searched on after this)
+    fn go(&mut self, lines: u32, until: Option<Instant>, more: f64, ahead: usize, lead: Option<&Lead>) -> Result<u32, Lost> {
+        assert!((1..=SLOTS).contains(&ahead));
+        if !self.closed(until)? {
+            return Ok(0);
+        }
+        let from = self.told().0.lines;
+        let to = from.saturating_add(lines);
+        // (not one line more than asked for, so that searches can be compared count for count)
+        unsafe { gs_flow_goal(self.f, to) };
+        let at = self.root_at();
+        if self.chip.tree().0[at].result != 0 {
+            return Ok(0);
+        }
+        let whole = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+        // the oldest batch has been waited for: its word is taken, and it is not asked again
+        let mut waited = false;
+        loop {
+            while !self.out.is_empty() && (waited || self.done(0.0)?) {
+                self.settle();
+                waited = false;
+            }
+            if until.is_some_and(|u| Instant::now() >= u) || self.told().0.lines >= to {
+                break;
+            }
+            if let Some(l) = lead.filter(|l| l.cfg.lead_at > 0) {
+                let n = self.visits();
+                if n >= l.cfg.lead_at && (self.led == 0 || n >= 2 * self.led) {
+                    let mut onward = if self.led == 0 { Onward::default() } else { std::mem::take(&mut self.onward) };
+                    self.led = n;
+                    self.edit_root(|a| lead_turns(l.e, l.net, l.cfg, l.root, a, &mut onward));
+                    self.onward = onward;
+                }
+            }
+            if unsafe { gs_flow_full(self.f) } {
+                // (not so late that it would end after `until`, and only for as long a search after it as it takes)
+                let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+                if left.zip(whole).is_some_and(|(left, whole)| self.too_late(left, whole)) {
+                    break;
+                }
+                // (held up while it counted, it is begun anew if enough of the time is left)
+                if !self.drain(until)? || self.make_room(None, until) == Room::Full {
+                    break;
+                }
+                continue;
+            }
+            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } as u32 >= self.few.max(1) {
+                if self.least > 0.0 {
+                    let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(Instant::now()).as_secs_f64() + more));
+                    unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
+                }
+                if self.hand_over() {
+                    continue;
+                }
+            }
+            if unsafe { gs_flow_walk(self.f, 8) } == 0 {
+                if self.out.len() < ahead && self.hand_over() {
+                    continue;
+                }
+                if self.out.is_empty() {
+                    break;
+                }
+                let t = Instant::now();
+                waited = self.done_by(until)?;
+                self.idle += t.elapsed().as_secs_f64();
+            }
+        }
+        self.last = Instant::now();
+        self.drain(until)?;
+        Ok(self.told().0.lines - from)
+    }
+
+    /// `run`, but every line begins with turn `ours` of fighter `me`, and the other's first turns come
+    /// in the shares they have now (`pvsearch::Search::ponder`). None: that turn is not one of the
+    /// root's, or nothing was searched yet.
+    pub fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, mut until: Option<Instant>, ahead: usize) -> Result<Option<u32>, Lost> {
+        if !self.closed(until)? {
+            return Ok(Some(0));
+        }
+        if self.visits() == 0 {
+            return Ok(None);
+        }
+        let Some(i) = self.lists()[me].iter().position(|a| a.turn() == *ours) else { return Ok(None) };
+        let wait = until.map_or(0.0, |u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+        // (what stayed last time stays again: not before it is the smaller part)
+        if self.told().1 as u32 >= 2 * self.tidied && !self.room_for(wait + self.think) {
+            // Now is the cheap time to make room for the next search: the turn is sent, so nothing
+            // under another of our turns is ever wanted again, and the wait for the next tick is not
+            // on our clock.
+            if self.make_room(Some((me, i)), None) != Room::Late {
+                self.tidied = self.told().1 as u32;
+            }
+            // (the bot waits in slices shorter than this takes, and one without a line ends its wait)
+            until = until.map(|u| u.max(Instant::now() + Duration::from_millis(2)));
+        }
+        unsafe { gs_flow_first(self.f, me as i32, i as u32) };
+        let r = self.go(lines, until, self.think, ahead, None);
+        unsafe { gs_flow_first(self.f, -1, 0) };
+        r.map(Some)
+    }
+
+    /// More lines that begin with given pairs of the root's turns (`pvsearch::Search::fill_pairs`), until each has `floor`, `lines` are run or `until` has
+    /// come. Returns how many it was.
+    pub fn fill_pairs(&mut self, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<Instant>, ahead: usize) -> Result<u32, Lost> {
+        if pairs.is_empty() || !self.closed(until)? || self.visits() == 0 {
+            return Ok(0);
+        }
+        let pairs: Vec<u32> = pairs.iter().map(|p| (p.0 as u32) << 16 | p.1 as u32).collect();
+        unsafe { gs_flow_pairs(self.f, pairs.as_ptr(), pairs.len() as u32, floor) };
+        let r = self.go(lines, until, 0.0, ahead, None);
+        unsafe { gs_flow_first(self.f, -1, 0) };
+        r
+    }
+    /// What the lines that began with this pair of turns brought (`pvsearch::Search::pair`).
+    pub fn pair(&mut self, i: usize, j: usize) -> (f32, u32) {
+        match unsafe { gs_flow_child(self.f, i as u32, j as u32) } {
+            NONE => (0.0, 0),
+            id => {
+                let d = &self.chip.tree().0[id as usize];
+                // (worked out ahead, and no line has been there)
+                if d.q == 1 {
+                    return (0.0, 0);
+                }
+                ((d.w + d.v) / (1 + d.n) as f32, 1 + d.n)
+            }
+        }
+    }
+
+    /// The position this pair of turns leads to becomes the root, with all that was searched under
+    /// it. false, and nothing changed: it is not in the tree, or the game ends there. (`plant` is
+    /// next then.)
+    pub fn advance(&mut self, turns: &[RawTurn; 2], cfg: &PvConfig) -> bool {
+        if self.closed(None).is_err() {
+            return false;
+        }
+        let l = self.lists();
+        let [Some(i), Some(j)] = [0, 1].map(|x| l[x].iter().position(|a| a.turn() == turns[x])) else { return false };
+        self.move_to(i, j, cfg)
+    }
+    /// The same when only the position the game came to is known (`pvsearch::Search::advance_to`): of
+    /// the pairs of turns that lead to `now`, the one most lines went through.
+    pub fn advance_to(&mut self, e: &Engine, old_root: &State, now: &State, cfg: &PvConfig) -> bool {
+        if self.closed(None).is_err() {
+            return false;
+        }
+        let l = self.lists();
+        let mut pairs: Vec<(u32, usize, usize)> = Vec::new();
+        for i in (0..l[0].len()).filter(|i| l[0][*i].n > 0) {
+            for j in (0..l[1].len()).filter(|j| l[1][*j].n > 0) {
+                let id = unsafe { gs_flow_child(self.f, i as u32, j as u32) };
+                if id != NONE {
+                    pairs.push((self.chip.tree().0[id as usize].n, i, j));
+                }
+            }
+        }
+        pairs.sort_by_key(|p| std::cmp::Reverse(p.0));
+        for (_, i, j) in pairs {
+            let mut s = *old_root;
+            e.step(&mut s, &[l[0][i].turn(), l[1][j].turn()]);
+            if s == *now {
+                return self.move_to(i, j, cfg);
+            }
+        }
+        false
+    }
+    fn move_to(&mut self, i: usize, j: usize, cfg: &PvConfig) -> bool {
+        let id = unsafe { gs_flow_child(self.f, i as u32, j as u32) };
+        if id == NONE {
+            return false;
+        }
+        unsafe { gs_flow_root(self.f, id) };
+        (self.led, self.tidied) = (0, 0);
+        self.edit_root(|a| widen(a, cfg.even, cfg.even_root));
+        true
+    }
+
+    /// Lines that went through the root.
+    pub fn visits(&mut self) -> u32 {
+        let at = self.root_at();
+        self.chip.tree().0[at].n
+    }
+    /// Each fighter's turns at the root with their lines and mean result (`pvsearch::Search::root`).
+    pub fn root(&mut self) -> [Vec<(RawTurn, u32, f32)>; 2] {
+        let at = self.root_at();
+        let t = self.chip.tree();
+        root(t.0, t.2, at)
+    }
+    /// The root's value for fighter 0 (`pvsearch::Search::value`).
+    pub fn value(&mut self) -> f32 {
+        let at = self.root_at();
+        let d = &self.chip.tree().0[at];
+        if d.n > 0 { d.w / d.n as f32 } else { d.v }
+    }
+    /// The lines each turn at the root earned (`pvsearch::Search::root_earned`).
+    pub fn earned(&mut self, cfg: &PvConfig) -> [Vec<(RawTurn, f32)>; 2] {
+        let (n, l) = (self.visits(), self.lists());
+        l.map(|a| earned(cfg, n, &a))
+    }
+}
+
+/// A chip whose answers are held back (`Slow::silent`), asked with `wait` when a batch may take
+/// `patience` seconds: the time goes by, and nothing comes.
+pub(crate) fn silence(wait: f64, patience: f64) -> Result<bool, Lost> {
+    // (awake, as when a real chip is silent: a Mac sleeps up to half as long again as it was asked to)
+    let from = Instant::now();
+    while from.elapsed().as_secs_f64() < wait.min(patience) {
+        std::hint::spin_loop();
+    }
+    if wait >= patience { Err(Lost) } else { Ok(false) }
+}
+/// How long that takes with `Slow`: as with the GPU.
+const SILENCE: f64 = 0.06;
+
+/// This processor in the GPU's place: the same work, one position after another.
+pub struct Slow<'a> {
+    maps: Vec<(&'a PvNet, Tables)>,
+    now: usize,
+    aim: GAims,
+    /// a batch counts as done only when it has been asked after this many times
+    pub lag: usize,
+    asked: usize,
+    /// for tests: while it is set no batch is ever done
+    pub silent: Option<&'a std::sync::atomic::AtomicBool>,
+    even: f32,
+    size: usize,
+    nodes: Vec<GNode>,
+    pos: Vec<GPos>,
+    acts: Vec<GAct>,
+    table: Vec<Kid>,
+    n_acts: [u32; SLOTS],
+    asks: Vec<GAsk>,
+    got: Vec<GGot>,
+    idx: Vec<u16>,
+    val: Vec<f32>,
+    cnt: Vec<u16>,
+    out: Vec<f32>,
+    x: Inputs,
+    p: Pass,
+}
+
+impl<'a> Slow<'a> {
+    pub fn new(mut maps: Vec<(&'a PvNet, Tables)>, how: &FlowHow, size: usize, lag: usize) -> Slow<'a> {
+        maps.iter_mut().for_each(|m| m.1.told = m.0.reads_since());
+        let (n, views) = (how.max_nodes as usize, 2 * size);
+        assert!(maps.iter().all(|m| m.0.n_in == victris_engine::pvnet::IN), "a network of today's inputs");
+        Slow {
+            maps, now: 0, aim: GAims::default(), lag, asked: 0, silent: None, even: how.even, size,
+            nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); how.max_acts as usize], table: vec![Kid::default(); buckets(n)], n_acts: parts(how.max_acts),
+            asks: vec![GAsk::default(); size * SLOTS], got: vec![GGot::default(); size * SLOTS],
+            idx: vec![0; views * CAPIN], val: vec![0.0; views * CAPIN], cnt: vec![0; views], out: vec![0.0; views * OUT], x: Inputs::default(), p: Pass::default(),
+        }
+    }
+}
+
+impl Chip for Slow<'_> {
+    fn turn_to(&mut self, map: usize) {
+        self.now = map;
+    }
+    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
+        (&mut self.nodes, &mut self.pos, &mut self.acts, &mut self.table)
+    }
+    fn tables(&mut self) -> &mut Tables {
+        &mut self.maps[self.now].1
+    }
+    fn aims(&mut self) -> &mut GAims {
+        &mut self.aim
+    }
+    fn batch(&self) -> usize {
+        self.size
+    }
+    fn clear(&mut self) {
+        self.n_acts = parts(self.acts.len() as u32);
+    }
+    fn lists_from(&mut self, at: [u32; SLOTS]) {
+        self.n_acts = at;
+    }
+    fn asks(&mut self, slot: usize) -> &mut [GAsk] {
+        &mut self.asks[slot * self.size..][..self.size]
+    }
+    fn start(&mut self, slot: usize, n: usize) {
+        let (net, tables) = &self.maps[self.now];
+        let (w, asks, got) = (tables.raw(), &self.asks[slot * self.size..][..n], &mut self.got[slot * self.size..][..n]);
+        assert!(self.n_acts[slot] as usize + n * 2 * LISTS <= (slot + 1) * part_len(self.acts.len() as u32) as usize);
+        unsafe { gs_flow_step(&w, self.pos.as_mut_ptr(), asks.as_ptr(), got.as_mut_ptr(), n as u32, self.idx.as_mut_ptr(), self.val.as_mut_ptr(), self.cnt.as_mut_ptr()) };
+        for v in 0..2 * n {
+            let k = self.cnt[v] as usize;
+            (self.x.n, self.x.n0, self.x.n1) = (k, k, k);
+            self.x.idx[..k].copy_from_slice(&self.idx[v * CAPIN..][..k]);
+            self.x.val[..k].copy_from_slice(&self.val[v * CAPIN..][..k]);
+            net.forward(&self.x, &mut self.p);
+            self.out[v * OUT] = self.p.g;
+            self.out[v * OUT + 1..][..CLASSES].copy_from_slice(&self.p.logits);
+        }
+        unsafe { gs_flow_learn(&w, self.pos.as_ptr(), &self.aim, asks.as_ptr(), got.as_mut_ptr(), n as u32, self.out.as_ptr(), self.even, self.acts.as_mut_ptr(), &mut self.n_acts[slot]) };
+    }
+    fn done(&mut self, _: usize, wait: f64) -> Result<bool, Lost> {
+        if self.silent.is_some_and(|s| s.load(Relaxed)) {
+            return silence(wait, SILENCE);
+        }
+        self.asked += 1;
+        if wait > 0.0 || self.asked > self.lag {
+            self.asked = 0;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
+        (&self.asks[slot * self.size..][..self.size], &self.got[slot * self.size..][..self.size])
+    }
+    fn back(&mut self) -> bool {
+        !self.silent.is_some_and(|s| s.load(Relaxed))
+    }
+}

@@ -1,0 +1,105 @@
+diff --git a/field-marshal/crates/gpusearch/examples/speed.rs b/field-marshal/crates/gpusearch/examples/speed.rs
+index 0ca3b3f..d6a78ba 100644
+--- a/field-marshal/crates/gpusearch/examples/speed.rs
++++ b/field-marshal/crates/gpusearch/examples/speed.rs
+@@ -78,6 +78,8 @@ fn main() {
+         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
+         let mut sum = [0f64; 9];
+         let (mut late, mut moved) = (0f64, (0, 0f64));
++        let mut spent = [0u64; 2];
++        let (h0, mut b0, mut later) = (f.handed, 0, 0);
+         for (t, (s, pair)) in games[m].iter().enumerate() {
+             let begun = Instant::now();
+             let kept = t > 0 && f.advance_to(e, &games[m][t - 1].0, s, &cfg);
+@@ -89,12 +91,18 @@ fn main() {
+                 f.plant(m, s, &cfg).unwrap();
+             }
+             let had = if kept { f.visits() } else { 0 };
++            let (c, i) = (victris_gpusearch::flow::work(), f.idled);
+             let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s })).unwrap();
++            let c1 = victris_gpusearch::flow::work();
++            (spent[0], spent[1]) = (spent[0] + c1[0] - c[0], spent[1] + (c1[1] - c[1]) - (f.idled - i));
++            b0 += f.batches - was.0;
+             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
+             late = late.max(over);
+             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
+             let idle = f.idle - idle;
++            let h = f.handed;
+             let more = f.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), ahead).unwrap().unwrap_or(0);
++            later += f.handed - h;
+             for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, did[0] as f64, did[1] as f64, idle * 1e3, kept as u8 as f64, did[2] as f64]) {
+                 *s += v / ticks as f64;
+             }
+@@ -104,6 +112,7 @@ fn main() {
+             "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.0}% of their boards known to the network with n, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
+             maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), 100.0 * f.chip.spared(), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
+         );
++        println!("  {}: {:.0} cycles of the core a new line beside waiting, {:.0} instructions with it; {:.0} cycles to hand a batch over, {:.1}% of the first", maps[m], spent[1] as f64 / (sum[0] * ticks as f64), spent[0] as f64 / (sum[0] * ticks as f64), (f.handed - h0 - later) as f64 / b0 as f64, 100.0 * (f.handed - h0 - later) as f64 / spent[1] as f64);
+         f.moved = (0, 0.0);
+     }
+ }
+diff --git a/field-marshal/crates/gpusearch/src/flow.rs b/field-marshal/crates/gpusearch/src/flow.rs
+index 009e38c..56454be 100644
+--- a/field-marshal/crates/gpusearch/src/flow.rs
++++ b/field-marshal/crates/gpusearch/src/flow.rs
+@@ -129,6 +129,18 @@ extern "C" {
+ 
+ /// Batches that may be out at once. The store of lists has a part for each (`PARTS` in `flow.h`).
+ pub const SLOTS: usize = 4;
++/// Instructions and cycles that a core has spent on this thread so far (0 where nobody counts them).
++pub fn work() -> [u64; 2] {
++    let mut b = [0u64; 2];
++    #[cfg(target_os = "macos")]
++    {
++        extern "C" {
++            fn thread_selfcounts(kind: u32, to: *mut u64, size: usize) -> i32;
++        }
++        unsafe { thread_selfcounts(1, b.as_mut_ptr(), 16) };
++    }
++    b
++}
+ /// Turns the root's lists have room for, and where the other lists begin (as in `flow.h`).
+ pub const ROOT_ROOM: usize = 256;
+ pub(crate) const LIST0: u32 = 8 + 2 * ROOT_ROOM as u32;
+@@ -311,6 +323,10 @@ pub struct Flow<C: Chip> {
+     pub batches: u64,
+     pub worked: u64,
+     pub idle: f64,
++    /// the core's cycles in that time
++    pub idled: u64,
++    /// and those it took to hand batches over
++    pub handed: u64,
+     /// how often the store was moved together, and the seconds it took
+     pub moved: (u32, f64),
+     /// how many positions stayed the last time, 0 not since the tree was planted
+@@ -344,7 +360,7 @@ impl<C: Chip> Flow<C> {
+         let t = chip.tree();
+         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
+         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
+-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, moved: (0, 0.0), stayed: 0, least: 0.0 }
++        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, idled: 0, handed: 0, moved: (0, 0.0), stayed: 0, least: 0.0 }
+     }
+ 
+     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
+@@ -382,7 +398,9 @@ impl<C: Chip> Flow<C> {
+         if n == 0 {
+             return false;
+         }
++        let c = work()[1];
+         self.chip.start(slot, n);
++        self.handed += work()[1] - c;
+         self.out.push_back((slot, n));
+         self.next = (slot + 1) % SLOTS;
+         self.batches += 1;
+@@ -616,9 +634,10 @@ impl<C: Chip> Flow<C> {
+                 if self.out.is_empty() {
+                     break;
+                 }
+-                let t = Instant::now();
++                let (t, c) = (Instant::now(), work()[1]);
+                 waited = self.done_by(until)?;
+                 self.idle += t.elapsed().as_secs_f64();
++                self.idled += work()[1] - c;
+             }
+         }
+         self.last = Instant::now();

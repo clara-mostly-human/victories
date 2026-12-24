@@ -1,0 +1,3 @@
+cd ~/Projects/victris/movement/field-marshal
+target/release/rates3 columns-21 /Users/me/Projects/victris/movement-data/setups/columns-5hp.pack /Users/me/Projects/victris/movement-data/onepass/columns-shots.u16 /Users/me/Projects/victris/movement-data/still/columns-songbird-dec23.json /Users/me/Projects/victris/movement-data/still/columns-others-1675.json ~/Projects/victris/split/join/corpus/sb /Users/me/Projects/victris/movement-data/onepass/columns-three-dec23 > /private/tmp/claude-502/s/621602841417/scratchpad/r3.txt 2>&1
+echo EXIT $? >> /private/tmp/claude-502/s/621602841417/scratchpad/r3.txt

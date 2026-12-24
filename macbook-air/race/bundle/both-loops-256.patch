@@ -1,0 +1,581 @@
+From 559ce7da2f0df26df81808f4be009afb5e4259d1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:32:19 +0000
+Subject: [PATCH] Search: a line that finds no room counts where it wanted to
+ go
+
+A line finds no room at a position whose answer is still out, or where half of the lines wait. Until now it was given up, and after the
+next answers another one began. The lines that remained were no fair choice any more: turns that end the game always have room. In
+g6381491 on pillars, tick 262, where both could kill at once, the pair of turns that killed us got no line at all. The live search said
+.98 there and lost on that tick; solved as a table of all pairs of turns the position is worth .60.
+
+Now such a line stops where it is and ends, after the next answers, with what that position is worth then. Letting it wait and go on from
+there was tried too: hundreds of lines then act on old numbers. So was letting it pick again higher up, which brings the fault back.
+
+After 256 stopped lines in a row none begins until answers come, as before. With 16 the core waited for the GPU 23 to 77% of the time.
+
+The same in both loops, flow.h, which the bots play with, and lines.h, which takes its place: they still pick the same lines, one for one.
+
+Tests: that turn with 16, 256 and 2,048 lines under way, where all lines that begin must count and the values agree. A line that finds no
+room right after a pair of turns that is to be priced now counts for that pair and brings its position none, so that test allows for it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A1WU4ogXaHxtj8nUAwbmwj
+---
+ field-marshal/crates/gpusearch/src/cpu.cpp    |  8 +-
+ field-marshal/crates/gpusearch/src/flow.h     | 71 +++++++++++-----
+ field-marshal/crates/gpusearch/src/flow.rs    |  8 +-
+ field-marshal/crates/gpusearch/src/lines.cpp  |  3 +-
+ field-marshal/crates/gpusearch/src/lines.h    | 85 ++++++++++++-------
+ field-marshal/crates/gpusearch/src/lines.rs   |  8 +-
+ field-marshal/crates/gpusearch/tests/flow.rs  |  5 +-
+ field-marshal/crates/gpusearch/tests/lines.rs | 29 ++++++-
+ 8 files changed, 148 insertions(+), 69 deletions(-)
+
+diff --git a/field-marshal/crates/gpusearch/src/cpu.cpp b/field-marshal/crates/gpusearch/src/cpu.cpp
+index f09cddf..9a3df09 100644
+--- a/field-marshal/crates/gpusearch/src/cpu.cpp
++++ b/field-marshal/crates/gpusearch/src/cpu.cpp
+@@ -38,7 +38,7 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid*
+     Flow* f = new Flow();
+     f->H = *how;
+     f->nodes = nodes; f->pos = pos; f->acts = acts; f->table = table; f->buckets = places / BUCKET;
+-    f->lines.resize(how->most + 256 + 64 + how->walkers);
++    f->lines.resize(how->most + TIRED + 64 + how->walkers);
+     f->round = 0;
+     f->joins = how->join;
+     f->goal = ~0u;
+@@ -71,7 +71,7 @@ void gs_flow_plant(Flow* f) {
+     f->cuts.clear();
+     f->root = 0;
+     for (uint p = 0; p < ALL_PARTS; p++) f->tops[p] = flow_part(*f, p);
+-    f->n_nodes = f->waiting = f->tired = f->walking = f->settled = 0;
++    f->n_nodes = f->waiting = f->tired = f->walking = f->held = f->settled = 0;
+     f->walk.clear();
+     f->room.clear(); f->ghosts.clear(); f->asks.clear(); f->kids.clear();
+     for (uint i = 0; i < f->lines.size(); i++) f->room.push_back(i);
+@@ -109,8 +109,8 @@ void gs_flow_together(Flow* f, unsigned many, unsigned heavy) { f->H.together =
+ // how many lines are still to come for each that went through the root, and how many of them a position must expect for what
+ // comes after it to be worked out ahead (0: all of them are)
+ void gs_flow_left(Flow* f, float left, float least) { f->left = left; f->least = least; }
+-// no line that was stopped is counted any more
+-void gs_flow_unstop(Flow* f) { flow_unstop(*f); }
++// after the last answers: no line waits any more
++void gs_flow_end(Flow* f) { flow_end_stopped(*f, true); }
+ // the root
+ unsigned gs_flow_at(const Flow* f) { return f->root; }
+ // the position a pair of the root's turns leads to, when its answer is there and the game goes on from it; NONE otherwise
+diff --git a/field-marshal/crates/gpusearch/src/flow.h b/field-marshal/crates/gpusearch/src/flow.h
+index 0f09b9e..4a48ee4 100644
+--- a/field-marshal/crates/gpusearch/src/flow.h
++++ b/field-marshal/crates/gpusearch/src/flow.h
+@@ -7,8 +7,11 @@
+ //                                  last position: of each turn), at every position on its way, until the answer comes
+ // A few lines are on their way down at the same time, one position each in turn, because most of a walk is waiting for memory:
+ // each asks for the next position's memory and lets the others go on. A line on its way counts with its turns' averages.
+-// At most 1 + cap * lines-so-far lines may wait below a position. One that finds a position full stops there, and keeps its
+-// visits on the way until the next batch comes in, so that the next lines look elsewhere.
++// At most 1 + cap * lines-so-far lines may wait below a position. A line that finds no room, there or where an answer is still
++// out, stops, and after the next answers it ends with what that position is worth then: each line counts for the turns that it
++// took. (Such lines were given up once. Those that went on were then no fair choice any more, because turns that end the game
++// always have room. In a real game, where each could kill the other at once, the pair of turns that killed us got no line at
++// all, and the search said .98 of a position worth .60.)
+ // The graphics chip gets more than was asked for: the first pair of turns of every position that a line waited for, because
+ // that is where the next line through it goes.
+ //
+@@ -70,6 +73,7 @@ struct FlowHow {
+     uint armed;           // hand-overs written down ahead (the chip's part, `shim.m`)
+     uint own;             // turns there is room for behind `max_acts`, for the lists of positions that `flow_put` brings
+ };
++#define TIRED 256     /* lines stopped in a row until none begins any more before the next answers. With 16 the core waited most of its time in forced turns */
+ struct FlowStep {
+     uint at, x, y;        // the position, and where the two turns taken there lie in the store of lists
+     float a, b;           // what the line counts as here now, for fighter 0's turn (and the position) and for fighter 1's
+@@ -132,7 +136,7 @@ struct Flow {
+     GPos* pos;
+     GAct* acts;
+     FlowKid* table;
+-    uint buckets, n_nodes, waiting, tired, walking;
++    uint buckets, n_nodes, waiting, tired, walking, held; // (lines: that wait for an answer, stopped in a row, on their way down, that have stopped)
+     uint settled;                               // positions whose answers came
+     uint part, tops[ALL_PARTS];                     // the length of a part of the store of lists; where the last list in each ends
+     uint root, round;
+@@ -444,7 +448,7 @@ static inline void flow_as(Flow& f, FlowStep& s, float a, float b, float many =
+ PART static inline void flow_count(Flow& f, FlowLine& l, float v, uint waited) {
+     bool hears = f.H.join > 1;
+     for (uint k = l.len; k-- > 0;) {
+-        flow_as(f, l.step[k], v, -v);
++        flow_as(f, l.step[k], v, -v, (float)l.many);
+         GNode& d = f.nodes[l.step[k].at];
+         d.weave -= waited;
+         if (hears && d.same != 0) v = (d.w + d.v) / (float)(d.n + 1);
+@@ -561,7 +565,7 @@ PART static bool flow_begin(Flow& f) {
+         from = (uint)f.start;
+         top = f.starts[from].at;
+     }
+-    uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[top].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking;
++    uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[top].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking, all = f.told.lines + on + f.held;
+     size_t kept = f.walking - f.walk.size();  // (places for the lines that go down as part of another one)
+     if (f.first == 2) {
+         // (one at a time from the root on, so that each knows which pair the one before it took)
+@@ -570,8 +574,8 @@ PART static bool flow_begin(Flow& f) {
+         if (flow_pair(f) == NONE) return false;
+         many = 1;
+     }
+-    if (on + many > f.H.most || f.told.lines + on + many > f.goal || f.room.size() < kept + many) many = 1;
+-    if (on >= f.H.most || f.tired >= 256 || f.room.size() <= kept || f.told.lines + on >= f.goal) return false;
++    if (on + many > f.H.most || all + many > f.goal || f.room.size() < kept + many) many = 1;
++    if (on >= f.H.most || f.tired >= TIRED || f.room.size() <= kept || all >= f.goal) return false;
+     uint slot = f.room.back();
+     f.room.pop_back();
+     FlowLine& l = f.lines[slot];
+@@ -674,7 +678,10 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
+     uint i, j;
+     if (f.first == 2 && node == f.root) {
+         uint pair = flow_pair(f);
+-        if (pair == NONE) return L_FULL;
++        if (pair == NONE) {
++            l.node = NONE;
++            return L_FULL;
++        }
+         i = pair >> 16;
+         j = pair & 0xffff;
+     } else if (f.first >= 0 && node == f.root) {
+@@ -731,7 +738,10 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
+         f.took.push_back({k->id - 1, f.nodes[k->id - 1].n});
+     }
+     if (k == NULL) {
+-        if (flow_full(f)) return L_FULL;
++        if (flow_full(f)) {
++            l.node = NONE;
++            return L_FULL;
++        }
+         uint to = flow_new(f, node, pair);
+         f.told.asked++;
+         f.nodes[to].place = slot + 1;
+@@ -741,6 +751,7 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
+     if (!leads) {
+         // no lists: its answer is not there, or the game ends there, or its value came first (`flow_settle`)
+         GNode& t = f.nodes[to];
++        l.node = to;
+         if (t.q == N_AWAY) {
+             if ((t.place | t.hi[0]) != 0) return L_FULL;
+             t.place = slot + 1;
+@@ -795,9 +806,9 @@ PART static void flow_end(Flow& f, uint slot, int how, float v) {
+         return;
+     }
+     if (how == L_FULL) {
+-        // (it keeps its visits until the next answers)
+         f.told.stopped++;
+         f.tired++;
++        f.held += l.many;
+         if (f.direct && l.start < f.starts.size()) {
+             f.starts[l.start].got -= std::min(l.many, f.starts[l.start].got);
+             f.starts[l.start].stops++;
+@@ -837,21 +848,39 @@ static int flow_walk(Flow& f, int lines) {
+     return ended;
+ }
+ 
+-// the lines that were stopped take their visits back
+-PART static void flow_unstop(Flow& f) {
++// a line that never was: its visits are taken back
++PART static void flow_drop(Flow& f, FlowLine& l) {
++    for (uint k = 0; k < l.len; k++) {
++        FlowStep& s = l.step[k];
++        flow_as(f, s, 0.0f, 0.0f, (float)l.many);
++        f.nodes[s.at].n -= l.many;
++        f.acts[s.x].n -= l.many;
++        f.acts[s.y].n -= l.many;
++    }
++}
++// The lines that found no room end with what the position is worth where they stopped. Those whose answer is still out go on waiting, but for the
++// `last` time: there is none to come. (Where the store was full, or no pair was left, there is no position to ask.)
++PART static void flow_end_stopped(Flow& f, bool last) {
++    size_t left = 0;
+     for (uint slot : f.ghosts) {
+         FlowLine& l = f.lines[slot];
+-        for (uint k = 0; k < l.len; k++) {
+-            FlowStep& s = l.step[k];
+-            GNode& d = f.nodes[s.at];
+-            flow_as(f, s, 0.0f, 0.0f, (float)l.many);
+-            d.n -= l.many;
+-            f.acts[s.x].n -= l.many;
+-            f.acts[s.y].n -= l.many;
++        const GNode* d = l.node == NONE ? NULL : &f.nodes[l.node];
++        if (d != NULL && d->q == N_SAME) d = &f.nodes[d->same];
++        if (d != NULL && d->q == N_AWAY && !last) {
++            f.ghosts[left++] = slot;
++            continue;
++        }
++        if (d == NULL || d->q == N_AWAY) {
++            flow_drop(f, l);
++        } else {
++            flow_count(f, l, d->result != 0 ? d->v : (d->w + d->v) / (float)(d->n + 1), 0);
++            f.told.lines += l.many;
++            f.told.deep = std::max(f.told.deep, l.len);
+         }
++        f.held -= l.many;
+         f.room.push_back(slot);
+     }
+-    f.ghosts.clear();
++    f.ghosts.resize(left);
+     f.tired = 0;
+     for (FlowStart& s : f.starts) s.stops = 0;
+ }
+@@ -1238,7 +1267,6 @@ static void flow_joined(Flow& f, uint id, uint same) {
+ enum { A_VALUES = 1, A_LISTS = 2 };
+ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n, uint what) {
+     bool values = (what & A_VALUES) != 0, lists = (what & A_LISTS) != 0;
+-    flow_unstop(f);
+     if (n > 0 && lists) {
+         while (!f.cuts.empty() && f.cuts.back() >= asks[0].id) f.cuts.pop_back();
+         f.cuts.push_back(asks[0].id);
+@@ -1327,6 +1355,7 @@ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n, uint
+         }
+         if (d.q == N_SEEN && d.result == 0 && lists && f.H.kids > 0) f.kids.push_back({id, 0});
+     }
++    flow_end_stopped(f, false);
+ }
+ 
+ // Whether a line will come to position `d` again, so that what comes after it is worth working out ahead: the lines that the
+diff --git a/field-marshal/crates/gpusearch/src/flow.rs b/field-marshal/crates/gpusearch/src/flow.rs
+index 7512b30..02d62f9 100644
+--- a/field-marshal/crates/gpusearch/src/flow.rs
++++ b/field-marshal/crates/gpusearch/src/flow.rs
+@@ -65,8 +65,8 @@ impl FlowHow {
+ }
+ 
+ /// What a search did since its tree was planted: lines, the ones that had their result at once,
+-/// walks (a line may be sent down more than once), lines stopped at a full position, positions
+-/// asked for, positions worked out ahead, the longest line, positions that did not fit.
++/// walks down the tree, lines that found no room and ended with what the position there was worth,
++/// positions asked for, positions worked out ahead, the longest line, positions that did not fit.
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct Told {
+@@ -139,7 +139,7 @@ extern "C" {
+     fn gs_flow_weigh_every(f: *mut c_void, lines: u32);
+     fn gs_flow_weigh_now(f: *mut c_void, node: u32);
+     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
+-    fn gs_flow_unstop(f: *mut c_void);
++    fn gs_flow_end(f: *mut c_void);
+     fn gs_flow_at(f: *const c_void) -> u32;
+     fn gs_flow_child(f: *const c_void, i: u32, j: u32) -> u32;
+     fn gs_flow_root(f: *mut c_void, id: u32);
+@@ -687,7 +687,7 @@ impl<C: Chip> Flow<C> {
+                 break;
+             }
+         }
+-        unsafe { gs_flow_unstop(self.f) };
++        unsafe { gs_flow_end(self.f) };
+         self.open = false;
+         Ok(true)
+     }
+diff --git a/field-marshal/crates/gpusearch/src/lines.cpp b/field-marshal/crates/gpusearch/src/lines.cpp
+index e1016ea..150d118 100644
+--- a/field-marshal/crates/gpusearch/src/lines.cpp
++++ b/field-marshal/crates/gpusearch/src/lines.cpp
+@@ -17,7 +17,8 @@ void gs_lines_finish(Tree* t) {
+     while (!t->walk.empty()) lines::walk(*t, 1);
+     t->rules.waiting = most;
+ }
+-void gs_lines_unstop(Tree* t) { lines::unstop(*t); }
++// after the last answers: no line waits any more
++void gs_lines_end(Tree* t) { lines::end_stopped(*t, true); }
+ // no more than so many lines, counted from the planting
+ void gs_lines_goal(Tree* t, unsigned goal) { t->goal = goal; }
+ unsigned gs_lines_wanted(const Tree* t) { return (unsigned)t->wanted.size(); }
+diff --git a/field-marshal/crates/gpusearch/src/lines.h b/field-marshal/crates/gpusearch/src/lines.h
+index 00fba85..912509b 100644
+--- a/field-marshal/crates/gpusearch/src/lines.h
++++ b/field-marshal/crates/gpusearch/src/lines.h
+@@ -8,10 +8,10 @@
+ //
+ // The picking rule is `flow.h`'s, whose comments say why it is as it is, and the lines are the same ones, one for one
+ // (`tests/lines.rs`): each fighter by itself takes the turn with the best result so far plus a pull towards turns that the
+-// network likes and that few lines took. Lines that wait for an answer count as the average of what they went through. A
+-// position where half the lines wait stops the next ones, which keep their visits until the next answers and then take them
+-// back. (A known fault of both loops: the replies that most lines want at once end up with too few of them.) Up to `TOGETHER`
+-// lines go down as one, one for every `HEAVY` that a position and both turns have had.
++// network likes and that few lines took. Lines that wait for an answer count as the average of what they went through. A line
++// that finds no room, at a position whose answer is still out or where half the lines wait, stops, and after the next answers
++// it ends with what that position is worth then. Up to `TOGETHER` lines go down as one, one for every `HEAVY` that a position
++// and both turns have had.
+ #pragma once
+ #include <algorithm>
+ #include <cfloat>
+@@ -34,7 +34,6 @@ constexpr uint TOGETHER = 8;
+ constexpr uint HEAVY = 128;
+ constexpr uint DEPTH = 80;         // turns; a line ends there
+ constexpr uint WALKERS = 6;        // lines on their way down at once: while one waits for memory the others go on
+-constexpr uint TIRED = 256;        // lines stopped in a row until none begins any more before the next answers
+ constexpr uint FIRST_KIDS = 8;
+ constexpr uint MOST_SIZE = 6;      // a block of size s has room for FIRST_TURNS << s turns a side, 256 at most
+ constexpr uint SMALL_LINES = 65000;  // (a small block counts in 16 bits)
+@@ -123,9 +122,9 @@ struct Tree {
+     std::vector<std::array<uint, 2>> list; // and where its lists of turns begin
+     uint count, answered;                // positions there are; whose answers came
+     uint part, tops[PARTS];              // the length of a part of the chip's store of lists; where the last list in each ends
+-    uint waiting, walking, tired, goal;
++    uint waiting, walking, held, tired, goal; // lines that wait for an answer, are on their way down, have stopped
+     std::vector<Line> line;
+-    std::vector<uint> idle, stopped, walk; // lines not in use; that found a position full; on their way down
++    std::vector<uint> idle, stopped, walk; // lines not in use; that found no room; on their way down
+     std::vector<Wanted> wanted;
+     Start start;
+     uint given_by, given;                // TURN: the fighter and its turn
+@@ -460,7 +459,7 @@ static uint next_reply(Tree& t, uint many) {
+ }
+ // a line leaves the root, if one may
+ static bool begin(Tree& t) {
+-    uint many = t.alone ? 1 : std::max(std::min(TOGETHER, block(t, t.root)->n / HEAVY), 1u), on = t.waiting + t.walking;
++    uint many = t.alone ? 1 : std::max(std::min(TOGETHER, block(t, t.root)->n / HEAVY), 1u), on = t.waiting + t.walking, all = t.told.lines + on + t.held;
+     size_t kept = t.walking - t.walk.size();  // (room for the lines that go down as part of another one)
+     if (t.start == Start::PAIRS) {
+         // (one at a time from the root on, so that each knows which pair the one before it took)
+@@ -469,8 +468,8 @@ static bool begin(Tree& t) {
+         if (next_pair(t) == NONE) return false;
+         many = 1;
+     }
+-    if (on + many > t.rules.waiting || t.told.lines + on + many > t.goal || t.idle.size() < kept + many) many = 1;
+-    if (on >= t.rules.waiting || t.tired >= TIRED || t.idle.size() <= kept || t.told.lines + on >= t.goal) return false;
++    if (on + many > t.rules.waiting || all + many > t.goal || t.idle.size() < kept + many) many = 1;
++    if (on >= t.rules.waiting || t.tired >= TIRED || t.idle.size() <= kept || all >= t.goal) return false;
+     uint slot = t.idle.back();
+     t.idle.pop_back();
+     Line& l = t.line[slot];
+@@ -550,13 +549,17 @@ template <bool LARGE> static inline End take(Tree& t, uint slot, Block* d, uint
+     // (without room for a larger block its further turns wait until the store was moved together)
+     if (outgrown(d) && t.top + units_of(d->size + 1u) <= t.room) grow(t, l.at, d->size + 1u);
+     if (kid == NULL) {
+-        if (full(t)) return STOPPED;
++        if (full(t)) {
++            l.at = NONE;
++            return STOPPED;
++        }
+         add_position(t, l.step[len].at, i, j, slot);
+         return WAITS;
+     }
+     uint at = to & KID_AT;
+     if (!leads) {
+         // its answer is not there, or the game is over there
++        l.at = at;
+         const Block* k = block(t, at);
+         if (k->result == 0) return STOPPED;
+         v = k->v;
+@@ -592,7 +595,10 @@ static inline End step_on(Tree& t, uint slot, float& v) {
+     bool root = l.at == t.root;
+     if (root && t.start == Start::PAIRS) {
+         uint pair = next_pair(t);
+-        if (pair == NONE) return STOPPED;
++        if (pair == NONE) {
++            l.at = NONE;
++            return STOPPED;
++        }
+         i = pair >> 16;
+         j = pair & 0xffff;
+     } else if (root && t.start == Start::TURN) {
+@@ -617,18 +623,18 @@ static inline void count(Tree& t, Line& l, float v, uint waited) {
+     for (uint k = l.len; k-- > 0;) {
+         Step& s = l.step[k];
+         Block* d = block(t, s.at = now_at(t, s.at));
+-        count_as(t, d, s, v, -v, 1.0f);
++        count_as(t, d, s, v, -v, (float)l.many);
+         d->weave -= (ushort)waited;
+     }
+-    t.told.lines++;
++    t.told.lines += l.many;
+     t.told.deep = std::max(t.told.deep, l.len);
+ }
+ static void end(Tree& t, uint slot, End how, float v) {
+     Line& l = t.line[slot];
+     if (how == STOPPED) {
+-        // (it keeps its visits until the next answers, so that the next lines look elsewhere)
+         t.told.stopped++;
+         t.tired++;
++        t.held += l.many;
+         t.stopped.push_back(slot);
+         return;
+     }
+@@ -667,27 +673,40 @@ static int walk(Tree& t, int lines) {
+     }
+     return ended;
+ }
+-// the lines that were stopped take their visits back
+-static void unstop(Tree& t) {
++// a line that never was: its visits are taken back
++static void forget(Tree& t, Line& l) {
++    for (uint k = 0; k < l.len; k++) {
++        Step& s = l.step[k];
++        Block* d = block(t, s.at = now_at(t, s.at));
++        count_as(t, d, s, 0.0f, 0.0f, (float)l.many);
++        d->n -= l.many;
++        if (d->size == 0) {
++            d->lines[0][s.turn[0]] -= (ushort)l.many;
++            d->lines[1][s.turn[1]] -= (ushort)l.many;
++        } else {
++            Turns o = turns_of(d);
++            o.lines[s.turn[0]] -= l.many;
++            o.lines[o.room + s.turn[1]] -= l.many;
++        }
++    }
++}
++// The lines that found no room end with what the position is worth where they stopped. Those whose answer is still out go on waiting, but for the
++// `last` time: there is none to come. (Where the store was full, or no pair was left, there is no position to ask.)
++static void end_stopped(Tree& t, bool last) {
++    size_t left = 0;
+     for (uint slot : t.stopped) {
+         Line& l = t.line[slot];
+-        for (uint k = 0; k < l.len; k++) {
+-            Step& s = l.step[k];
+-            Block* d = block(t, s.at = now_at(t, s.at));
+-            count_as(t, d, s, 0.0f, 0.0f, (float)l.many);
+-            d->n -= l.many;
+-            if (d->size == 0) {
+-                d->lines[0][s.turn[0]] -= (ushort)l.many;
+-                d->lines[1][s.turn[1]] -= (ushort)l.many;
+-            } else {
+-                Turns o = turns_of(d);
+-                o.lines[s.turn[0]] -= l.many;
+-                o.lines[o.room + s.turn[1]] -= l.many;
+-            }
++        const Block* d = l.at == NONE ? NULL : block(t, l.at = now_at(t, l.at));
++        if (d != NULL && d->state == AWAY && !last) {
++            t.stopped[left++] = slot;
++            continue;
+         }
++        if (d == NULL || d->state == AWAY) forget(t, l);
++        else count(t, l, d->result != 0 ? d->v : (d->w + d->v) / (float)(d->n + 1), 0);
++        t.held -= l.many;
+         t.idle.push_back(slot);
+     }
+-    t.stopped.clear();
++    t.stopped.resize(left);
+     t.tired = 0;
+ }
+ 
+@@ -870,7 +889,6 @@ static bool keep(Tree& t, uint most, int x, uint turn) {
+ // The answers of a batch, `wanted` as it was handed over. They may come in two parts: first the values, which is all that the waiting lines need, then the
+ // lists of turns. Between the two no line goes on from there.
+ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool values, bool lists) {
+-    unstop(t);
+     if (lists) t.answered += n;
+     for (uint i = 0; i < n; i++) {
+         // (which lines end here and where they went is known: their memory is asked for a few answers ahead)
+@@ -926,6 +944,7 @@ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
+             *kid_of(block(t, d->up = now_at(t, d->up)), d->tag & 0xffff, d->tag >> 16) &= ~KID_SHUT;
+         }
+     }
++    end_stopped(t, false);
+ }
+ // The next batch, at most `most` positions. Returns how many.
+ static uint batch(Tree& t, GAsk* out, uint most) {
+@@ -944,7 +963,7 @@ static uint batch(Tree& t, GAsk* out, uint most) {
+ // A new tree: the first position is the chip's number 0, and its answer is the first thing wanted.
+ static void plant(Tree& t) {
+     t.top = 1;  // (0 says "nothing")
+-    t.count = t.answered = t.waiting = t.walking = t.tired = 0;
++    t.count = t.answered = t.waiting = t.walking = t.held = t.tired = 0;
+     for (uint p = 0; p < PARTS; p++) t.tops[p] = p == 0 ? LIST0 : p * t.part;
+     t.walk.clear();
+     t.stopped.clear();
+diff --git a/field-marshal/crates/gpusearch/src/lines.rs b/field-marshal/crates/gpusearch/src/lines.rs
+index 63ce160..9048b37 100644
+--- a/field-marshal/crates/gpusearch/src/lines.rs
++++ b/field-marshal/crates/gpusearch/src/lines.rs
+@@ -36,8 +36,8 @@ impl Rules {
+     }
+ }
+ 
+-/// What a search did since its tree was planted: lines, those that had their result at once, walks (a line may be sent down more
+-/// than once), stops at a full position, positions asked for, the longest line, positions that did not fit.
++/// What a search did since its tree was planted: lines, those that had their result at once, walks down the tree, lines that found no room and ended with what the position there was worth,
++/// positions asked for, the longest line, positions that did not fit.
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+ pub struct Told {
+@@ -56,7 +56,7 @@ extern "C" {
+     fn gs_lines_plant(t: *mut c_void);
+     fn gs_lines_walk(t: *mut c_void, many: i32) -> i32;
+     fn gs_lines_finish(t: *mut c_void);
+-    fn gs_lines_unstop(t: *mut c_void);
++    fn gs_lines_end(t: *mut c_void);
+     fn gs_lines_goal(t: *mut c_void, goal: u32);
+     fn gs_lines_wanted(t: *const c_void) -> u32;
+     fn gs_lines_batch(t: *mut c_void, out: *mut GAsk, most: u32) -> u32;
+@@ -329,7 +329,7 @@ impl<C: Chip> Lines<C> {
+             }
+             if !self.hand_over() { break; }
+         }
+-        unsafe { gs_lines_unstop(self.tree) };
++        unsafe { gs_lines_end(self.tree) };
+         self.open = false;
+         Ok(true)
+     }
+diff --git a/field-marshal/crates/gpusearch/tests/flow.rs b/field-marshal/crates/gpusearch/tests/flow.rs
+index 36c6da7..c503154 100644
+--- a/field-marshal/crates/gpusearch/tests/flow.rs
++++ b/field-marshal/crates/gpusearch/tests/flow.rs
+@@ -746,11 +746,14 @@ fn pairs_of_turns_get_their_lines() {
+                     let place = |x: usize, i: usize| root[x].iter().position(|a| a.0 == lists[x][i].0);
+                     let Some(pairs) = asked.iter().map(|p| Some((place(0, p.0)?, place(1, p.1)?))).collect::<Option<Vec<_>>>() else { continue };
+                     let was: Vec<u32> = pairs.iter().map(|p| f.pair(p.0, p.1).1).collect();
++                    let stops = f.told().0.stopped;
+                     let ran = f.fill_pairs(&pairs, how.floor, u32::MAX, None, 2).unwrap();
+                     let now: Vec<u32> = pairs.iter().map(|p| f.pair(p.0, p.1).1).collect();
+                     assert!(now.iter().all(|n| *n >= how.floor), "{map} tick {}: {was:?} {now:?}", s.tick);
+                     let gave: u32 = was.iter().zip(&now).map(|(a, b)| b - a).sum();
+-                    assert!(gave >= ran && gave <= ran + pairs.len() as u32, "{map} tick {}: {ran} lines, {gave} came to the pairs", s.tick);
++                    // (one that finds no room after its pair ends there, and no line more goes on from the pair)
++                    let stops = f.told().0.stopped - stops;
++                    assert!(gave + stops >= ran && gave <= ran + pairs.len() as u32, "{map} tick {}: {ran} lines, {stops} of them stopped, {gave} came to the pairs", s.tick);
+                     // (a line is counted at the position after the pair one step later, so those on their way together may take the same pair)
+                     assert!(was.iter().zip(&now).all(|(a, b)| *b <= (*a).max(how.floor + how_flow.walkers - 1)), "{map} tick {}: more lines than asked for: {was:?} {now:?}", s.tick);
+                     let (counted, nodes, waiting) = f.told();
+diff --git a/field-marshal/crates/gpusearch/tests/lines.rs b/field-marshal/crates/gpusearch/tests/lines.rs
+index fdd7bcb..8892304 100644
+--- a/field-marshal/crates/gpusearch/tests/lines.rs
++++ b/field-marshal/crates/gpusearch/tests/lines.rs
+@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
+ use victris_engine::pvnet::PvNet;
+ use victris_engine::pvsearch::PvConfig;
+ use victris_engine::state::Since;
+-use victris_engine::{Engine, RawTurn, State};
++use victris_engine::{Engine, Fighter, RawTurn, State};
+ use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, GGot, Kid, Lead, Lost, Slow, SLOTS};
+ use victris_gpusearch::lines::{At, Lines, Rules};
+ use victris_gpusearch::tree::{GAct, GNode};
+@@ -273,3 +273,30 @@ fn what_stays_is_as_it_was() {
+     });
+     assert_eq!(trees[0], trees[1]);
+ }
++/// What a position is worth does not hang on how many lines are under way. Here either fighter can kill the other at once (g6381491 on pillars, tick 262, where the live bot said .99 and died). Solved
++/// as a table of all 1,224 pairs of turns, each played by the engine and searched by 200 lines one after the other, it is worth .36 to fighter 0 for this network. A search that gives up the
++/// lines that find no room says .54 with 256 lines under way and .67 with 2,048: the pairs that end the game at once always have room, and one of them, our death, got no line at all.
++#[test]
++fn it_sees_a_death_however_many_lines_are_under_way() {
++    let (e, net, cfg) = (Engine::shipped("pillars-21"), net("pillars-21"), PvConfig::default());
++    let mut s = State { tick: 262, since: Since::NOBODY, zone_radius: 9, ..e.new_match(3) };
++    for (pad, tick) in s.pads.iter_mut().zip([312, 291, 445, 439]) { (pad.available, pad.respawn_tick) = (false, tick); }
++    let fighter = |f: &Fighter, pos, hp, cd_move, cd_attack, power_until| Fighter { pos, hp, cd_move, cd_attack, power_until, ..*f };
++    s.fighters[0] = fighter(&s.fighters[0], [10, 12], 7, 0, [0; 4], 288);
++    s.fighters[1] = fighter(&s.fighters[1], [8, 10], 12, 1, [5, 5, 0, 0], 294);
++    let said = [16, 256, 2048].map(|waiting| {
++        let how = FlowHow { most: waiting, kids: 0, together: 8, heavy: 128, ..FlowHow::with_room(200_000) };
++        let chip = || Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 1024, 1 << 30);
++        let (mut old, mut new) = (Flow::new(chip(), &how), Lines::new(chip(), &Rules::new(&cfg, waiting, how.max_nodes, how.max_acts)));
++        old.plant(0, &s, &cfg).unwrap();
++        new.plant(0, &s, &cfg).unwrap();
++        assert_eq!((old.run(60_000, None, 2, None), new.run(60_000, None, 2, None)), (Ok(60_000), Ok(60_000)));
++        // (all that began have counted)
++        let (a, b) = (old.told().0, new.told());
++        assert_eq!((a.lines, a.walks, b.lines, b.walks), (60_000, 60_000, 60_000, 60_000));
++        assert!(a.stopped > 0 && b.stopped > 0);
++        [old.value(), new.value()]
++    });
++    println!("worth with 16, 256 and 2,048 lines at once, in both loops: {said:.3?}");
++    assert!(said.iter().flatten().all(|v| (v - 0.36).abs() < 0.12 && (v - said[0][0]).abs() < 0.05), "{said:?}");
++}
+-- 
+2.43.0
+

@@ -1,0 +1,12 @@
+--- a/field-marshal/crates/gpusearch/src/gs.h
++++ b/field-marshal/crates/gpusearch/src/gs.h
+@@ -181,7 +181,8 @@
+ 
+ inline int dir_flip(int id, bool x, bool y) {
+     if (id >= DIR_EXTRA) return DIR_EXTRA + ((id - DIR_EXTRA) ^ ((x ? 1 : 0) | (y ? 2 : 0)));
+-    int dx = id % DIRW - REACHN, dy = id / DIRW - REACHN;
++    // (written out: on an M5 id / DIRW comes out wrong in the game step, 29 for 2032 / 61; right for every id under 61 * 61)
++    int row = (int)(((uint)id * 17191u) >> 20), dx = id - row * DIRW - REACHN, dy = row - REACHN;
+     return ((y ? -dy : dy) + REACHN) * DIRW + (x ? -dx : dx) + REACHN;
+ }
+ 

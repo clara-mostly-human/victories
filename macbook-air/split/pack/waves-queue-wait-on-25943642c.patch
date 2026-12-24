@@ -1,0 +1,20 @@
+--- a/field-marshal/crates/gpusearch/src/wave.h
++++ b/field-marshal/crates/gpusearch/src/wave.h
+@@ -316,10 +316,14 @@
+         FENCE;
+         uint k = aload(&N.head);
+         if (k < aload(&N.tail)) {
++            // (whoever put it in may still be writing it. Only what is there is taken, so that nobody waits without an end; no place
++            // is used twice in a wave, so it is still the same after the exchange)
++            uint w = aload(t.todo + k);
++            if (w == 0) {
++                idle++;
++                continue;
++            }
+             if (!acas(&N.head, k, k + 1)) continue;
+-            // (whoever put it in may still be writing it)
+-            uint w = aload(t.todo + k);
+-            while (w == 0) w = aload(t.todo + k);
+             FENCE;
+             astore(t.todo + k, 0);
+             return w & 0x7fffffffu;

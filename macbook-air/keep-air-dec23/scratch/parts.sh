@@ -1,0 +1,4 @@
+cd ~/Projects/victris/movement/field-marshal
+while pgrep -f "running16.sh" > /dev/null; do sleep 2; done
+target/release/onepass columns-21 /Users/me/Projects/victris/movement-data/setups/columns-5hp.pack /Users/me/Projects/victris/movement-data/still/columns-songbird-dec23.json --aims /Users/me/Projects/victris/movement-data/onepass/columns-shots.u16 --rates /Users/me/Projects/victris/movement-data/onepass/rates-1675.json --same-guns --go-on 0.85 --weights "weapons, now" --own /Users/me/Projects/victris/movement-data/still/columns-others-1675.json --powers 0,1,2 --forms habit --ticks 900 --least 0.01 --games ~/Projects/victris/split/join/corpus/sb --ready 3 --parts > /private/tmp/claude-502/s/621602841417/scratchpad/parts3.txt 2>&1
+echo over >> /private/tmp/claude-502/s/621602841417/scratchpad/parts3.txt

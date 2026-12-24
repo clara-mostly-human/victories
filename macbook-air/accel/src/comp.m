@@ -1,0 +1,6 @@
+// comp SRC.metal-text MACRO=V...: only compiles (no GPU work)
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+int main(int c, char** v) { @autoreleasepool { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError* e = nil; NSMutableString* s = [NSMutableString new]; MTLCompileOptions* o = [MTLCompileOptions new]; o.mathMode = MTLMathModeSafe; NSMutableDictionary* m = [NSMutableDictionary new];
+ for (int i = 1; i < c; i++) { NSString* a = @(v[i]); if ([a hasSuffix:@".metal"]) { [s appendString:[NSString stringWithContentsOfFile:a encoding:4 error:nil]]; [s appendString:@"\n"]; } else { NSArray* q = [a componentsSeparatedByString:@"="]; m[q[0]] = q.count > 1 ? q[1] : @"1"; } } o.preprocessorMacros = m;
+ id<MTLLibrary> l = [d newLibraryWithSource:s options:o error:&e]; if (!l) { printf("%s\n", e.description.UTF8String); return 1; } int k = 0; for (NSString* n in l.functionNames) if ([n hasPrefix:@"wave"]) { id p = [d newComputePipelineStateWithFunction:[l newFunctionWithName:n] error:&e]; if (!p) printf("%s: %s\n", n.UTF8String, e.description.UTF8String); else { k++; printf("%s %lu; ", n.UTF8String, (unsigned long)[p staticThreadgroupMemoryLength]); } } printf("\n%d wave kernels\n", k); } return 0; }

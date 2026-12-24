@@ -1,0 +1,33 @@
+--- a/metal/src/flow.rs	2026-12-22 02:04:47
++++ b/metal/src/flow.rs	2026-12-22 02:04:47
+@@ -237,7 +237,7 @@
+         pub fn open(net: &PvNet, t: Tables, how: &FlowHow, size: usize) -> Option<Metal> {
+             let (size, n) = (size.next_multiple_of(16), how.max_nodes as usize);
+             assert!(size * SLOTS < 65536);
+-            let g = Gpu::open(&[HEAD, GS, NET, FLOW], &[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", 2 * size), ("ROWS", t.n_rows())], &["f_step", "f_read", "first", "second", "third", "f_learn", "second16", "third16", "second8", "third8"])?;
++            let g = Gpu::open(&[HEAD, GS, NET, FLOW], &[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", 2 * size), ("ROWS", t.n_rows())], &["f_step", "f_read", "first", "second", "third", "f_learn", "second16", "third16", "second8"])?;
+             let extra = g.tables(&t);
+             let _ = g.net(net, &t, 2 * size);
+             let cfg = GCfg { even: 0.05, max_acts: how.max_acts, ..GCfg::default() };
+@@ -246,9 +246,11 @@
+         }
+         /// the steps of a batch of `n` positions in place `slot`
+         pub fn steps(&self, slot: usize, n: usize) -> [Cmd; 6] {
+-            let layer = |k: usize| match self.tile[k] { 32 => 3 + k, 16 => 6 + k, 8 => 8 + k, t => panic!("no tiles of {t} views") };
++            // (no tiles of 8 for the third layer: that kernel does not compile)
++            let tile = [self.tile[0], self.tile[1].max(16)];
++            let layer = |k: usize| match tile[k] { 32 => 3 + k, 16 => 6 + k, 8 => 8 + k, t => panic!("no tiles of {t} views") };
+             let (n, v, one, [a, b]) = (n as u32, 2 * n as u32, [32, 1, 1], self.together);
+-            let mut c = [Cmd::new(0, [n.div_ceil(a), 1, 1], [a, 1, 1]), Cmd::new(1, [v.div_ceil(b), 1, 1], [b, 1, 1]), Cmd::new(2, [self.h[0] / 128, v.div_ceil(4), 1], [32, 4, 1]), Cmd::new(layer(0), [self.h[1] / 32, v.div_ceil(self.tile[0]), 1], one), Cmd::new(layer(1), [OUT as u32 / 24, v.div_ceil(self.tile[1]), 1], one), Cmd::new(5, [v, 1, 1], one)];
++            let mut c = [Cmd::new(0, [n.div_ceil(a), 1, 1], [a, 1, 1]), Cmd::new(1, [v.div_ceil(b), 1, 1], [b, 1, 1]), Cmd::new(2, [self.h[0] / 128, v.div_ceil(4), 1], [32, 4, 1]), Cmd::new(layer(0), [self.h[1] / 32, v.div_ceil(tile[0]), 1], one), Cmd::new(layer(1), [OUT as u32 / 24, v.div_ceil(tile[1]), 1], one), Cmd::new(5, [v, 1, 1], one)];
+             for c in &mut c { c.value = (slot * self.size) as u32 | n << 16; }
+             c
+         }
+--- a/metal/src/net.metal	2026-12-22 02:04:47
++++ b/metal/src/net.metal	2026-12-22 02:04:47
+@@ -46,4 +46,4 @@
+     kernel void three(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a2 [[buffer(28)]], device float* out [[buffer(29)]], uint2 g [[threadgroup_position_in_grid]]) { third_of<V>(w, b, a2, out, g); }
+ LAYERS(second, third, 32)
+ LAYERS(second16, third16, 16)
+-LAYERS(second8, third8, 8)
++kernel void second8(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], device half* a2 [[buffer(28)]], uint2 g [[threadgroup_position_in_grid]]) { second_of<8>(w, b, a1, a2, g); }

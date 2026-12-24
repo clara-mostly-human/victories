@@ -1,0 +1,520 @@
+--- a/field-marshal/crates/gpusearch/examples/cap.rs	1969-12-31 19:00:00
++++ b/field-marshal/crates/gpusearch/examples/cap.rs	2026-12-22 10:05:39
+@@ -0,0 +1,112 @@
++//! (for measuring) What each chip does alone and what both do at the same moment, each with work of its own:
++//!   cap NETS MODELS MAP tail|whole
++use std::time::{Duration, Instant};
++use victris_engine::pvnet::PvNet;
++use victris_engine::pvsearch::PvConfig;
++use victris_engine::{Engine, RawTurn};
++use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, SLOTS};
++use victris_gpusearch::gpu::{ane::EngineHow, Metal};
++use victris_gpusearch::tree::list;
++use victris_gpusearch::Tables;
++
++extern "C" {
++    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
++}
++
++fn main() {
++    unsafe { pthread_set_qos_class_self_np(0x21, 0) };
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    let (map, whole) = (a[2].as_str(), a[3] == "whole");
++    let net = PvNet::load(std::path::Path::new(&format!("{}/{map}.json", a[0]))).expect("the map's network").widened();
++    let e = Engine::shipped(map);
++    let how = FlowHow::with_room(400_000);
++    let mut chip = Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 1024, false).unwrap();
++    let views = [512usize, 1024, 2048];
++    chip.engine(0, &EngineHow { path: &format!("{}/{map}.{}", a[1], a[3]), views: &views, whole, threads: 2, spin: 0.0 }).unwrap();
++    let mut f = Flow::new(chip, &how);
++    let mut s = e.new_match(3);
++    for _ in 0..40 {
++        f.plant(0, &s, &PvConfig::default()).unwrap();
++        f.run(3000, None, 2, None).unwrap();
++        let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
++        e.step(&mut s, &best);
++        if s.result.is_some() {
++            s = e.new_match(4);
++        }
++    }
++    f.plant(0, &s, &PvConfig::default()).unwrap();
++    f.run(60_000, None, 2, None).unwrap();
++    let held = f.told().1;
++    let chip = &mut *f.chip;
++    let size = chip.batch();
++    let asks: Vec<GAsk> = {
++        let (nodes, _, acts, _) = chip.tree();
++        (0..size).map(|i| 1 + i * (held - 1) / size).map(|i| {
++            let (d, up) = (&nodes[i], &nodes[nodes[i].parent as usize]);
++            GAsk { id: i as u32, from: d.parent, code: [list(up, acts, 0)[(d.pair >> 16) as usize].code, list(up, acts, 1)[(d.pair & 0xffff) as usize].code] }
++        }).collect()
++    };
++    for slot in 0..SLOTS {
++        chip.asks(slot)[..size].copy_from_slice(&asks);
++    }
++    chip.engine_share(0, 1);
++    println!("{map}, {} on the Neural Engine", a[3]);
++    // the GPU's time by steps, microseconds
++    for n in [64usize, 128, 256, 512, 1024] {
++        let mut l = format!("GPU, {n:4} positions, us a step (game step, inputs, network 1, 2, 3, lists; all):");
++        for k in 0..=6 {
++            let r = if k < 6 { k..k + 1 } else { 0..6 };
++            let mut v: Vec<f64> = (0..15).map(|_| { chip.clear(); chip.time(r.clone(), n, 4).unwrap() / 4.0 * 1e6 }).collect();
++            v.sort_by(f64::total_cmp);
++            l += &format!(" {:.1}", v[7]);
++        }
++        println!("{l}");
++    }
++    // GPU batches back to back, `n` positions, 3 out, for `ms`: positions a second
++    let gpu = |chip: &mut Metal, n: usize, ms: u64| {
++        let (t0, mut done) = (Instant::now(), 0);
++        while t0.elapsed() < Duration::from_millis(ms) {
++            chip.clear();
++            for i in 0..60 {
++                if i >= 3 { chip.done(0, 1e9).unwrap(); }
++                chip.start(i % SLOTS, n);
++            }
++            for _ in 0..3 { chip.done(0, 1e9).unwrap(); }
++            done += 60;
++        }
++        done as f64 * n as f64 / t0.elapsed().as_secs_f64()
++    };
++    let engine = |chip: &Metal, k: usize, threads: usize, low: bool, during: &mut dyn FnMut() -> f64| {
++        chip.engine_begin(k, threads, low);
++        let t = Instant::now();
++        let r = during();
++        let (did, took) = chip.engine_end(threads);
++        (did as f64 * (views[k] / 2) as f64 / t.elapsed().as_secs_f64(), took / did.max(1) as f64 * 1e6, r)
++    };
++    let nap = |ms: u64| { std::thread::sleep(Duration::from_millis(ms)); 0.0 };
++    gpu(chip, 256, 300);
++    for k in 0..3 {
++        for threads in 1..=3 {
++            let (r, us, _) = engine(chip, k, threads, false, &mut || nap(300));
++            println!("Neural Engine alone, {:4} positions a call, {threads} threads: {:.2}M positions/s, {us:.0} us a call", views[k] / 2, r / 1e6);
++        }
++    }
++    for n in [128usize, 256, 512, 1024] {
++        for k in 0..3 {
++            // by turns, four times: the GPU alone, both, the Neural Engine alone
++            let mut sum = [0.0; 5];
++            for _ in 0..4 {
++                sum[0] += gpu(chip, n, 120) / 4.0;
++                chip.engine_begin(k, 2, false);
++                let t = Instant::now();
++                sum[1] += gpu(chip, n, 120) / 4.0;
++                let (did, took) = chip.engine_end(2);
++                sum[2] += did as f64 * (views[k] / 2) as f64 / t.elapsed().as_secs_f64() / 4.0;
++                sum[4] += took / did.max(1) as f64 * 1e6 / 4.0;
++                sum[3] += engine(chip, k, 2, false, &mut || nap(120)).0 / 4.0;
++            }
++            println!("GPU batches of {n:4} beside Neural Engine calls of {:4}: GPU {:.2}M alone, {:.2}M beside ({:+.0}%); Neural Engine {:.2}M alone, {:.2}M beside ({:+.0}%), {:.0} us a call", views[k] / 2,
++                sum[0] / 1e6, sum[1] / 1e6, 100.0 * (sum[1] / sum[0] - 1.0), sum[3] / 1e6, sum[2] / 1e6, 100.0 * (sum[2] / sum[3] - 1.0), sum[4]);
++        }
++    }
++}
+--- a/field-marshal/crates/gpusearch/examples/trace.rs	1969-12-31 19:00:00
++++ b/field-marshal/crates/gpusearch/examples/trace.rs	2026-12-22 10:12:38
+@@ -0,0 +1,72 @@
++//! (for measuring) Every batch of a real search with both chips, as `beside`, with the times it went through:
++//!   trace NETS MODELS MAP tail|whole WAYS TICKS OUT.csv
++use std::io::Write;
++use std::time::{Duration, Instant};
++use victris_engine::pvnet::PvNet;
++use victris_engine::pvsearch::PvConfig;
++use victris_engine::Engine;
++use victris_gpusearch::flow::{Flow, FlowHow, Lead, Spent};
++use victris_gpusearch::game::game;
++use victris_gpusearch::gpu::{ane::EngineHow, Metal};
++use victris_gpusearch::Tables;
++
++extern "C" {
++    fn clock_gettime_nsec_np(c: u32) -> u64;
++    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
++}
++fn now() -> f64 {
++    unsafe { clock_gettime_nsec_np(8) as f64 * 1e-9 }
++}
++
++fn main() {
++    unsafe { pthread_set_qos_class_self_np(0x21, 0) };
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    let (map, whole, ticks) = (a[2].as_str(), a[3] == "whole", a[5].parse::<usize>().unwrap());
++    let mut csv = std::io::BufWriter::new(std::fs::File::create(&a[6]).unwrap());
++    let (think, wait) = (Duration::from_millis(450), Duration::from_millis(100));
++    let net = PvNet::load(std::path::Path::new(&format!("{}/{map}.json", a[0]))).expect("the map's network").widened();
++    let e = &Engine::shipped(map);
++    let how = FlowHow { most: 4096, ..FlowHow::with_room(1_200_000) };
++    let mut chip = Metal::open(vec![(&net, Tables::new(e, true).unwrap())], &how, 1024, std::env::var_os("GPUSEARCH_SIDE").is_some()).unwrap();
++    chip.engine(0, &EngineHow { path: &format!("{}/{map}.{}", a[1], a[3]), views: &[512, 1024, 2048], whole, threads: 2, spin: 0.0 }).unwrap();
++    let mut f = Flow::new(chip, &how);
++    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
++    let line = game(e, &net, cfg, ticks);
++    f.spent = Some(Spent { walk: 0.0, settle: 0.0, pick: 0.0, start: 0.0 });
++    writeln!(csv, "way,tick,begun,ended,lines,idle,walk,settle,pick,start,kind,n,sub0,sub1,g1s,g1e,wake,ne0,ne1,told,g2s,g2e,seen").unwrap();
++    for way in a[4].split(',') {
++        let k: Vec<u32> = way.split('/').map(|k| k.parse().unwrap()).collect();
++        let ahead = k[2] as usize;
++        f.under_way(k[3]);
++        f.any = k.get(4) == Some(&1);
++        f.few = k.get(5).copied().unwrap_or(1);
++        f.chip.engine_share(k[0], k[1]);
++        let mut all = 0;
++        for (t, (s, pair)) in line.iter().enumerate() {
++            let begun = Instant::now();
++            let kept = t > 0 && f.advance_to(e, &line[t - 1].0, s, &cfg);
++            if kept {
++                f.aim(s, &cfg);
++            } else {
++                f.plant(0, s, &cfg).unwrap();
++            }
++            let idle = if kept { f.idle } else { 0.0 };
++            f.spent = Some(Spent { walk: 0.0, settle: 0.0, pick: 0.0, start: 0.0 });
++            f.chip.trace();
++            let from = now();
++            let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: s })).unwrap();
++            let to = now();
++            all += lines;
++            let p = f.spent.take().unwrap();
++            for r in f.chip.traced() {
++                write!(csv, "{way},{t},{from:.7},{to:.7},{lines},{:.6},{:.6},{:.6},{:.6},{:.6}", f.idle - idle, p.walk, p.settle, p.pick, p.start).unwrap();
++                for v in r {
++                    write!(csv, ",{v:.7}").unwrap();
++                }
++                writeln!(csv).unwrap();
++            }
++            f.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), ahead).unwrap();
++        }
++        println!("{map} {} {way}: {} new lines a move", a[3], all as usize / ticks);
++    }
++}
+--- a/field-marshal/crates/gpusearch/src/ane.m	2026-12-22 06:14:30
++++ b/field-marshal/crates/gpusearch/src/ane.m	2026-12-22 10:05:04
+@@ -31,7 +31,7 @@
+     id<MTLSharedEvent> read[PLACES], told[PLACES];
+     uint64_t sent[PLACES];
+     double spin;
+-    struct { int place, size; uint64_t value; } line[64];
++    struct { int place, size, tr; uint64_t value; } line[64];
+     unsigned head, tail;
+     pthread_mutex_t lock;
+     dispatch_semaphore_t some;
+@@ -50,7 +50,7 @@
+         dispatch_semaphore_wait(a->some, DISPATCH_TIME_FOREVER);
+         pthread_mutex_lock(&a->lock);
+         unsigned k = a->tail++ % 64;
+-        int place = a->line[k].place, size = a->line[k].size;
++        int place = a->line[k].place, size = a->line[k].size, tr = a->line[k].tr;
+         uint64_t value = a->line[k].value;
+         pthread_mutex_unlock(&a->lock);
+         id<MTLSharedEvent> e = a->read[place];
+@@ -59,11 +59,14 @@
+             if (now() - from < a->spin) { for (int i = 0; i < 64; i++) __asm__ volatile("yield"); }
+             else [e waitUntilSignaledValue:value timeoutMS:100];
+         }
++        if (tr >= 0) traced[tr].wake = now();
+         AneSlot* s = a->slot[place][size];
+         NSError* err = nil;
+         uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         id<MLFeatureProvider> r = [a->m[size] predictionFromFeatures:s->in options:s->o error:&err];
+-        atomic_fetch_add(&a->ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t);
++        uint64_t t9 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        atomic_fetch_add(&a->ns, t9 - t);
++        if (tr >= 0) { traced[tr].ne0 = t * 1e-9; traced[tr].ne1 = t9 * 1e-9; }
+         atomic_fetch_add(&a->runs, 1);
+         if (!r) {
+             fprintf(stderr, "neural engine: %s\n", err.description.UTF8String);
+@@ -71,6 +74,7 @@
+             atomic_store(&a->g->failed[place], 1);    // this batch is not to be used, and no other goes this way
+         }
+         a->told[place].signaledValue = value;    // (the GPU goes on in any case)
++        if (tr >= 0) traced[tr].told = now();
+     }
+ }
+ static CVPixelBufferRef ane_plane(int w, int h) {
+@@ -176,6 +180,7 @@
+     @autoreleasepool {
+         AneSlot* s = a->slot[place][k];
+         uint64_t value = ++a->sent[place];
++        int tr = trace_new(place, 1, c[0].value >> 16, now());
+         id<MTLCommandBuffer> one = [g->queue commandBufferWithUnretainedReferences], two = [a->late commandBufferWithUnretainedReferences];
+         ane_steps(g, one, c, before, place, s);
+         [one encodeSignalEvent:a->read[place] value:value];
+@@ -185,14 +190,54 @@
+         a->line[at].place = place;
+         a->line[at].size = k;
+         a->line[at].value = value;
++        a->line[at].tr = tr;
+         pthread_mutex_unlock(&a->lock);
+         dispatch_semaphore_signal(a->some);
+         [two encodeWaitForEvent:a->told[place] value:value];
+         ane_steps(g, two, c + before, n - before, place, s);
+         [two encodeSignalEvent:g->events[place] value:++g->sent[place]];
+         [two commit];
++        trace_cb(tr, one, two);
+         g->places[g->out.count] = place;
+         [g->out addObject:two];
+     }
+     return 1;
++}
++
++// (for measuring) `threads` threads ask model `k` over and over, each with memory of its own, until `*stop`; returns when all are through.
++// did: predictions; took: seconds in Core ML of them all
++typedef struct { Ane* a; int k, place; _Atomic int* stop; long did; double took; int low; } Loop;
++static void* ane_loop(void* p) {
++    Loop* l = p;
++    pthread_set_qos_class_self_np(l->low ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INTERACTIVE, 0);
++    while (!atomic_load(l->stop)) @autoreleasepool {
++        AneSlot* s = l->a->slot[l->place][l->k];
++        NSError* e = nil;
++        double t = now();
++        if (![l->a->m[l->k] predictionFromFeatures:s->in options:s->o error:&e]) { fprintf(stderr, "%s\n", e.description.UTF8String); break; }
++        l->took += now() - t;
++        l->did++;
++    }
++    return NULL;
++}
++static _Atomic int loop_stop;
++static Loop loops[8];
++static pthread_t loop_t[8];
++void gm_ane_begin(void* q, int k, int threads, int low) {
++    atomic_store(&loop_stop, 0);
++    for (int i = 0; i < threads; i++) {
++        loops[i] = (Loop){(__bridge Ane*)q, k, i, &loop_stop, 0, 0, low};
++        pthread_create(&loop_t[i], NULL, ane_loop, &loops[i]);
++    }
++}
++long gm_ane_end(int threads, double* took) {
++    long did = 0;
++    *took = 0;
++    atomic_store(&loop_stop, 1);
++    for (int i = 0; i < threads; i++) {
++        pthread_join(loop_t[i], NULL);
++        did += loops[i].did;
++        *took += loops[i].took;
++    }
++    return did;
+ }
+--- a/field-marshal/crates/gpusearch/src/ane.rs	2026-12-22 06:14:30
++++ b/field-marshal/crates/gpusearch/src/ane.rs	2026-12-22 10:05:04
+@@ -7,6 +7,8 @@
+     fn gm_ane(g: *mut c_void, paths: *const *const c_char, views: *const i32, sizes: i32, n_in: i32, out: i32, places: i32, threads: i32, spin: f64) -> *mut c_void;
+     fn gm_ane_row(a: *mut c_void, side: i32) -> i32;
+     fn gm_ane_did(a: *mut c_void, seconds: *mut f64) -> i32;
++    fn gm_ane_begin(a: *mut c_void, k: i32, threads: i32, low: i32);
++    fn gm_ane_end(threads: i32, took: *mut f64) -> i64;
+     fn gm_go_ane(g: *mut c_void, a: *mut c_void, c: *const Cmd, before: i32, n: i32, place: i32, views: i32) -> i32;
+ }
+ 
+@@ -59,6 +61,16 @@
+     pub fn engine_did(&self) -> (usize, f64) {
+         let mut s = 0.0;
+         let n = self.maps[self.now].engine.as_ref().map_or(0, |e| unsafe { gm_ane_did(e.a, &mut s) });
++        (n as usize, s)
++    }
++    /// (for measuring) the Neural Engine works by itself on model `k`, asked by `threads` threads
++    pub fn engine_begin(&self, k: usize, threads: usize, low: bool) {
++        unsafe { gm_ane_begin(self.maps[self.now].engine.as_ref().unwrap().a, k as i32, threads as i32, low as i32) }
++    }
++    /// ends that; how often it answered, and the seconds in Core ML
++    pub fn engine_end(&self, threads: usize) -> (usize, f64) {
++        let mut s = 0.0;
++        let n = unsafe { gm_ane_end(threads as i32, &mut s) };
+         (n as usize, s)
+     }
+     pub(super) fn engine_next(&self) -> bool {
+--- a/field-marshal/crates/gpusearch/src/flow.rs	2026-12-22 06:14:30
++++ b/field-marshal/crates/gpusearch/src/flow.rs	2026-12-22 10:08:11
+@@ -325,6 +325,8 @@
+     pub idle: f64,
+     /// where the core's time goes, when that is asked for (`Spent`)
+     pub spent: Option<Spent>,
++    /// (for measuring) batches are taken in the order they come back, not the order they went out
++    pub any: bool,
+     /// how often the store was moved together, and the seconds it took
+     pub moved: (u32, f64),
+     /// how many positions stayed the last time, 0 not since the tree was planted
+@@ -370,7 +372,7 @@
+         let t = chip.tree();
+         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
+         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
+-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, spent: None, moved: (0, 0.0), stayed: 0, least: 0.0, few: 1 }
++        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, spent: None, any: false, moved: (0, 0.0), stayed: 0, least: 0.0, few: 1 }
+     }
+ 
+     /// How the ways to a position share it (`FlowHow::join`), from the next tree planted on. (0 stays 0 where the chip was
+@@ -424,7 +426,7 @@
+         r
+     }
+     fn hand_over(&mut self) -> bool {
+-        let slot = self.next;
++        let slot = if self.any { (0..SLOTS).find(|s| self.out.iter().all(|o| o.0 != *s)).unwrap() } else { self.next };
+         let most = self.chip.batch();
+         let n = self.timed(|s| &mut s.pick, |f| unsafe { gs_flow_batch(f.f, f.chip.asks(slot).as_mut_ptr(), most as u32) }) as usize;
+         if n == 0 {
+@@ -439,6 +441,30 @@
+     }
+     /// Whether the oldest batch is back, after a wait of up to `wait` seconds.
+     fn done(&mut self, wait: f64) -> Result<bool, Lost> {
++        if self.any {
++            // (for measuring) whichever is back first
++            let from = Instant::now();
++            loop {
++                for i in 0..self.out.len() {
++                    let r = self.chip.done(self.out[i].0, -1.0);
++                    self.lost |= r.is_err();
++                    if r? {
++                        let x = self.out.remove(i).unwrap();
++                        self.out.push_front(x);
++                        return Ok(true);
++                    }
++                }
++                let t = from.elapsed().as_secs_f64();
++                if t >= wait.min(1.0) {
++                    if wait >= PATIENT {
++                        self.lost = true;
++                        return Err(Lost);
++                    }
++                    return Ok(false);
++                }
++                std::hint::spin_loop();
++            }
++        }
+         let r = self.chip.done(self.out[0].0, wait);
+         self.lost |= r.is_err();
+         r
+--- a/field-marshal/crates/gpusearch/src/gpu.rs	2026-12-22 06:14:30
++++ b/field-marshal/crates/gpusearch/src/gpu.rs	2026-12-22 10:08:11
+@@ -26,6 +26,9 @@
+     fn gm_out(g: *mut c_void) -> i32;
+     fn gm_worked(g: *mut c_void) -> f64;
+     fn gm_close(g: *mut c_void);
++    fn gm_trace();
++    fn gm_poll_at(g: *mut c_void, place: i32) -> i32;
++    fn gm_traced(out: *mut f64) -> i32;
+ }
+ 
+ /// A kernel over `groups` groups of `threads` threads; it sees `value` in slot 30.
+@@ -350,6 +353,17 @@
+         if r == 1 { Ok(t) } else { Err(Lost) }
+     }
+     /// Seconds the GPU worked on the batches that came back since the last call.
++    /// (for measuring) from now on every batch's times are kept
++    pub fn trace(&self) {
++        unsafe { gm_trace() }
++    }
++    /// the batches since then, 13 numbers each (`Traced` in shim.m)
++    pub fn traced(&self) -> Vec<[f64; 13]> {
++        let mut v = vec![[0.0; 13]; 60000];
++        let n = unsafe { gm_traced(v.as_mut_ptr() as *mut f64) };
++        v.truncate(n as usize);
++        v
++    }
+     pub fn worked(&self) -> f64 {
+         unsafe { gm_worked(self.maps[self.now].g.0) }
+     }
+@@ -400,7 +414,9 @@
+             return silence(wait, patience);
+         }
+         let g = self.maps[self.now].g.0;
+-        let r = if wait >= patience {
++        let r = if wait < 0.0 {
++            unsafe { gm_poll_at(g, slot as i32) }
++        } else if wait >= patience {
+             unsafe { gm_poll(g, patience, COLD) }
+         } else {
+             let from = Instant::now();
+--- a/field-marshal/crates/gpusearch/src/shim.m	2026-12-22 06:14:30
++++ b/field-marshal/crates/gpusearch/src/shim.m	2026-12-22 10:08:11
+@@ -49,6 +49,45 @@
+ 
+ static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+ 
++// (for measuring) what became of every batch: when it was handed over, was with each chip, was seen
++#define TRACED 60000
++typedef struct { double kind, n, sub0, sub1, g1s, g1e, wake, ne0, ne1, told, g2s, g2e, seen; } Traced;
++static Traced* traced;
++static int traced_n, traced_at[PLACES];
++static NSMutableArray<id<MTLCommandBuffer>>* traced_cb;   // two a batch, the same one twice without the Neural Engine
++void gm_trace(void) {
++    if (!traced) traced = calloc(TRACED, sizeof *traced);
++    traced_n = 0;
++    traced_cb = [NSMutableArray new];
++}
++static int trace_new(int place, int kind, int n, double sub0) {
++    if (!traced || traced_n >= TRACED) return -1;
++    int k = traced_n++;
++    traced[k] = (Traced){.kind = kind, .n = n, .sub0 = sub0};
++    traced_at[place] = k;
++    return k;
++}
++static void trace_cb(int k, id<MTLCommandBuffer> a, id<MTLCommandBuffer> b) {
++    if (k < 0) return;
++    traced[k].sub1 = now();
++    [traced_cb addObject:a];
++    [traced_cb addObject:b];
++}
++int gm_traced(double* out) {
++    if (!traced) return 0;
++    for (int k = 0; k < traced_n; k++) {
++        id<MTLCommandBuffer> a = traced_cb[2 * k], b = traced_cb[2 * k + 1];
++        [a waitUntilCompleted];
++        [b waitUntilCompleted];
++        traced[k].g1s = a.GPUStartTime; traced[k].g1e = a.GPUEndTime;
++        traced[k].g2s = b.GPUStartTime; traced[k].g2e = b.GPUEndTime;
++    }
++    memcpy(out, traced, traced_n * sizeof *traced);
++    int n = traced_n;
++    gm_trace();
++    return n;
++}
++
+ // `side`: see above
+ void* gm_open(const char* src, const char** names, int n, int side) {
+     @autoreleasepool {
+@@ -177,10 +216,12 @@
+ void gm_go(void* p, const Cmd* c, int n, int place) {
+     Search* g = (__bridge Search*)p;
+     @autoreleasepool {
++        int tr = trace_new(place, 0, c[0].value >> 16, now());
+         id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+         encode(g, cb, c, n, place);
+         [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
+         [cb commit];
++        trace_cb(tr, cb, cb);
+         g->places[g->out.count] = place;
+         [g->out addObject:cb];
+     }
+@@ -208,6 +249,7 @@
+ static int back(Search* g) {
+     id<MTLCommandBuffer> cb = g->out[0];
+     int place = g->places[0];
++    if (traced) traced[traced_at[place]].seen = now();
+     [g->out removeObjectAtIndex:0];
+     for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
+     if (atomic_exchange(&g->failed[place], 0)) return -1;
+@@ -217,6 +259,24 @@
+     }
+     [g->past addObject:cb];
+     return 1;
++}
++// the same for the one out in `place`, wherever it stands in the row: 1 when it is done (out no longer then), 0 not yet, -1 broken
++int gm_poll_at(void* p, int place) {
++    Search* g = (__bridge Search*)p;
++    @autoreleasepool {
++        if (g->events[place].signaledValue < g->sent[place]) return 0;
++        for (NSUInteger i = 0; i < g->out.count; i++) {
++            if (g->places[i] != place) continue;
++            id<MTLCommandBuffer> cb = g->out[i];
++            [g->out removeObjectAtIndex:i];
++            for (NSUInteger j = i; j < g->out.count; j++) g->places[j] = g->places[j + 1];
++            [g->out insertObject:cb atIndex:0];
++            for (NSUInteger j = g->out.count - 1; j > 0; j--) g->places[j] = g->places[j - 1];
++            g->places[0] = place;
++            return back(g);
++        }
++        return 0;
++    }
+ }
+ // 1 when the oldest hand-over still out is done (it is out no longer then), 0 when not yet or when none is out, -1 when it
+ // broke, -2 when it was not done within `wait` seconds, or within `cold` while it is not with the GPU yet. It spins for that

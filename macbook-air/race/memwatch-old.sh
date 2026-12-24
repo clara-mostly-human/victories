@@ -1,0 +1,3 @@
+#!/bin/zsh
+# memwatch.sh PATTERN: ends the programs that match when the Mac runs short (swap over 1 GB, or under 12% free twice in 4 s); one line every 30 s
+n=0; i=0; while true; do s=$(sysctl -n vm.swapusage | sed 's/.*used = \([0-9]*\).*/\1/'); f=$(memory_pressure -Q | tail -1 | grep -o '[0-9]*'); r=$(ps axo rss,command | grep -E "$1" | grep -v "grep\|memwatch" | awk '{s+=$1} END {printf "%.2f", s/1e6}'); if [ $s -gt 1000 -o $f -lt 12 ]; then n=$((n+1)); else n=0; fi; [ $((i%15)) = 0 -o $n -gt 0 ] && echo "$(date +%T) $f% free, swap $s MB, $r GB held"; if [ $n -ge 2 ]; then echo "SHORT: ending $1"; pkill -f "$1"; n=0; fi; i=$((i+1)); sleep 2; done

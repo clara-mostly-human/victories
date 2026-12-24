@@ -1,0 +1,310 @@
+From 937a1687904a8797cd52681511c4e72019a846d5 Mon Sep 17 00:00:00 2001
+From: Mike <mike@macbook-air.local>
+Date: Tue, 22 Dec 2026 02:59:24 -0500
+Subject: [PATCH] gpusearch: other ways to do the network's first two layers,
+ and an example that times them (nothing in use changes)
+
+First layer: 8 or 16 units a thread instead of 4, so that each input's number
+and value is read once for all of them. Second layer: pieces whose size the
+compiler knows (Metal's own advice), other tiles. All give the same answers
+to the bit on 2,048 positions of a search.
+
+On a busy M5 the first layer took about 40% less time with 16 units a thread,
+the second about the same.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../crates/gpusearch/examples/layers.rs       | 131 ++++++++++++++++++
+ field-marshal/crates/gpusearch/src/gpu.rs     |  34 ++++-
+ .../crates/gpusearch/src/tries.metal          |  60 ++++++++
+ 3 files changed, 219 insertions(+), 6 deletions(-)
+ create mode 100644 field-marshal/crates/gpusearch/examples/layers.rs
+ create mode 100644 field-marshal/crates/gpusearch/src/tries.metal
+
+diff --git a/field-marshal/crates/gpusearch/examples/layers.rs b/field-marshal/crates/gpusearch/examples/layers.rs
+new file mode 100644
+index 0000000..403e868
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/examples/layers.rs
+@@ -0,0 +1,131 @@
++//! Other ways to do the network's first and second layer (`tries.metal`) against the ones in use, on positions of a real
++//! search: microseconds of the GPU, and how far the answers are apart.
++//!   layers NETS_FOLDER [MAP] [SIZES] [ROUNDS]
++//! About 20 seconds. The GPU is best otherwise idle.
++
++#[cfg(not(gpusearch))]
++fn main() {
++    println!("this needs a Mac with Metal 4");
++}
++
++#[cfg(gpusearch)]
++fn main() {
++    use std::time::{Duration, Instant};
++    use victris_engine::pvnet::PvNet;
++    use victris_engine::pvsearch::PvConfig;
++    use victris_engine::{Engine, RawTurn};
++    use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, SLOTS};
++    use victris_gpusearch::gpu::{Metal, TRIES};
++    use victris_gpusearch::tree::list;
++    use victris_gpusearch::Tables;
++
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    let map = a.get(1).map_or("arena-21", |m| m.as_str());
++    let net = PvNet::load(std::path::Path::new(&format!("{}/{map}.json", a[0]))).expect("the map's network").widened();
++    let e = Engine::shipped(map);
++    let how = FlowHow::with_room(400_000);
++    let mut f = Flow::new(Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 2048).unwrap(), &how);
++    // positions from the middle of a game's search
++    let mut s = e.new_match(3);
++    for _ in 0..40 {
++        f.plant(0, &s, &PvConfig::default()).unwrap();
++        f.run(3000, None, 2, None).unwrap();
++        let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
++        e.step(&mut s, &best);
++        if s.result.is_some() {
++            s = e.new_match(4);
++        }
++    }
++    f.plant(0, &s, &PvConfig::default()).unwrap();
++    f.run(60_000, None, 2, None).unwrap();
++    let held = f.told().1;
++    let chip = &mut *f.chip;
++    let size = chip.batch();
++    let asks: Vec<GAsk> = {
++        let (nodes, _, acts, _) = chip.tree();
++        (0..size).map(|i| 1 + i * (held - 1) / size).map(|i| {
++            let (d, up) = (&nodes[i], &nodes[nodes[i].parent as usize]);
++            GAsk { id: i as u32, from: d.parent, code: [list(up, acts, 0)[(d.pair >> 16) as usize].code, list(up, acts, 1)[(d.pair & 0xffff) as usize].code] }
++        }).collect()
++    };
++    for slot in 0..SLOTS {
++        chip.asks(slot)[..size].copy_from_slice(&asks);
++    }
++    println!("{map}, network {}x{}, positions of a search of {held}", net.h1, net.h2);
++
++    let sizes: Vec<usize> = a.get(2).map_or("256,512,1024", |s| s.as_str()).split(',').map(|n| n.parse().unwrap()).collect();
++    let rounds: usize = a.get(3).map_or(12, |n| n.parse().unwrap());
++    // (from here on lists are written past the tree's, which is not used any more)
++    // (its name, and the views a group does)
++    let name = |t: usize| format!("{}, {} a group", TRIES[t].0, TRIES[t].2[0]);
++    let answers = |chip: &mut Metal| -> (Vec<f32>, Vec<Vec<(u32, f32)>>) {
++        // (first the same positions the other way round, with the steps in use: what a way leaves undone then shows)
++        let way = std::mem::take(&mut chip.tries);
++        chip.asks(0)[..size].reverse();
++        chip.clear();
++        chip.time(0..6, size, 1).unwrap();
++        chip.asks(0)[..size].reverse();
++        chip.tree().2.iter_mut().for_each(|a| (a.code, a.prior) = (0, 0.0));
++        chip.tries = way;
++        chip.clear();
++        chip.time(0..6, size, 1).unwrap();
++        let got = chip.answers(0).1[..size].to_vec();
++        let acts = chip.tree().2;
++        let lists = got.iter().flat_map(|g| [0, 1].map(|x| {
++            let mut l: Vec<_> = acts[g.acts[x] as usize..][..g.len[x] as usize].iter().map(|a| (a.code, a.prior)).collect();
++            l.sort_by_key(|t| t.0);
++            l
++        })).collect();
++        (got.iter().map(|g| g.v).collect(), lists)
++    };
++    let base = answers(chip);
++    let ways: Vec<Vec<usize>> = std::iter::once(vec![]).chain((0..TRIES.len()).map(|t| vec![t])).collect();
++    let (least, most) = base.0.iter().fold((1f32, -1f32), |m, v| (m.0.min(*v), m.1.max(*v)));
++    println!("the values in use run from {least:.3} to {most:.3}; {} turns in the lists", base.1.iter().map(|l| l.len()).sum::<usize>());
++    println!("answers of {size} positions against the ones in use: the values, the turns, their shares");
++    for w in &ways[1..] {
++        chip.tries = w.clone();
++        let other = answers(chip);
++        let v = base.0.iter().zip(&other.0).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
++        let same = base.1.iter().zip(&other.1).filter(|(a, b)| a.iter().map(|t| t.0).eq(b.iter().map(|t| t.0))).count();
++        let p = base.1.iter().zip(&other.1).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a.1 - b.1).abs())).fold(0f32, f32::max);
++        println!("  {:24} values off by at most {v:.1e}, {same} of {} lists with the same turns, shares off by at most {p:.1e}", name(w[0]), 2 * size);
++    }
++    let t0 = Instant::now();
++    chip.tries.clear();
++    while t0.elapsed() < Duration::from_millis(500) {
++        chip.clear();
++        chip.time(0..6, 512, 8).unwrap();
++    }
++    println!("microseconds of the GPU for the one layer, the best and the middle of {rounds} rounds, each way once a round");
++    for &n in &sizes {
++        let times = (8192 / n).clamp(4, 32);
++        // the present way of each layer, and the others
++        let list: Vec<(String, usize, Vec<usize>)> = [("first, in use".to_string(), 2, vec![]), ("second, in use".to_string(), 3, vec![])].into_iter().chain(TRIES.iter().enumerate().map(|(t, k)| (name(t), k.1, vec![t]))).collect();
++        let mut took = vec![Vec::new(); list.len()];
++        for _ in 0..rounds {
++            for (k, (_, step, w)) in list.iter().enumerate() {
++                chip.tries = w.clone();
++                took[k].push(chip.time(*step..step + 1, n, times).unwrap() / times as f64 * 1e6);
++            }
++        }
++        println!("  {n} positions:");
++        for ((name, _, _), t) in list.iter().zip(&mut took) {
++            t.sort_by(f64::total_cmp);
++            println!("    {name:24} {:6.1} {:6.1}", t[0], t[t.len() / 2]);
++        }
++        // a whole batch with the quickest of each layer
++        let best = |step: usize| (0..list.len()).filter(|k| list[*k].1 == step).min_by(|a, b| took[*a][rounds / 2].total_cmp(&took[*b][rounds / 2])).unwrap();
++        let quick: Vec<usize> = [best(2), best(3)].iter().flat_map(|k| list[*k].2.clone()).collect();
++        let mut whole = [Vec::new(), Vec::new()];
++        for _ in 0..rounds {
++            for (k, w) in [vec![], quick.clone()].into_iter().enumerate() {
++                chip.tries = w;
++                chip.clear();
++                whole[k].push(chip.time(0..6, n, times).unwrap() / times as f64 * 1e6);
++            }
++        }
++        whole.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
++        println!("    all six steps            {:6.1} {:6.1}; with {}: {:6.1} {:6.1}", whole[0][0], whole[0][rounds / 2], quick.iter().map(|t| name(*t)).collect::<Vec<_>>().join(" and "), whole[1][0], whole[1][rounds / 2]);
++    }
++}
+diff --git a/field-marshal/crates/gpusearch/src/gpu.rs b/field-marshal/crates/gpusearch/src/gpu.rs
+index 2be37df..c040fa9 100644
+--- a/field-marshal/crates/gpusearch/src/gpu.rs
++++ b/field-marshal/crates/gpusearch/src/gpu.rs
+@@ -33,9 +33,24 @@ struct Cmd {
+ }
+ 
+ const HEAD: &str = include_str!("head.metal");
+-const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
++const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"), "\n", include_str!("tries.metal"));
+ /// The kernels in the order a batch goes through them.
+ const STEPS: [&str; 6] = ["f_step", "f_read", "first", "second", "third", "f_learn"];
++/// Other ways to do the first and the second layer (`tries.metal`), for timing: the kernel, the step it
++/// stands for, the views and the units of a group, the threads of a group.
++pub const TRIES: [(&str, usize, [u32; 2], [u32; 3]); 11] = [
++    ("first8", 2, [4, 256], [32, 4, 1]),
++    ("first16", 2, [4, 512], [32, 4, 1]),
++    ("first16b", 2, [4, 512], [32, 4, 1]),
++    ("first16", 2, [1, 512], [32, 1, 1]),
++    ("first16", 2, [16, 512], [32, 16, 1]),
++    ("second_fixed", 3, [16, 32], [32, 1, 1]),
++    ("second_fixed_k", 3, [16, 32], [32, 1, 1]),
++    ("second_relaxed", 3, [16, 32], [32, 1, 1]),
++    ("second_32", 3, [32, 32], [32, 1, 1]),
++    ("second_16x64", 3, [16, 64], [32, 1, 1]),
++    ("second_4groups", 3, [64, 32], [128, 1, 1]),
++];
+ /// Views a tile of the second and third layer (`net.metal`).
+ const TILE: u32 = 16;
+ 
+@@ -77,8 +92,8 @@ impl Gpu {
+     fn open(defs: &[(&str, usize)]) -> Result<Gpu, String> {
+         let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
+         let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
+-        let names = STEPS.map(|n| CString::new(n).unwrap());
+-        let names = names.each_ref().map(|n| n.as_ptr());
++        let names: Vec<CString> = STEPS.iter().copied().chain(TRIES.iter().map(|t| t.0)).map(|n| CString::new(n).unwrap()).collect();
++        let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
+         let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) };
+         if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
+     }
+@@ -189,6 +204,8 @@ fn half(v: f32) -> u16 {
+ pub struct Metal {
+     maps: Vec<Map>,
+     now: usize,
++    /// which of `TRIES` take the place of their steps
++    pub tries: Vec<usize>,
+     size: usize,
+     nodes: Vec<GNode>,
+     table: Vec<Kid>,
+@@ -216,7 +233,7 @@ impl Metal {
+                 gm_lend(first.g.0, acts.id, m.g.0, 15);
+             }
+         }
+-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now() };
++        let mut m = Metal { tries: Vec::new(), now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, maps, last: Instant::now() };
+         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
+         // here, and every kernel runs once, on a batch of no positions.
+         for map in 0..m.maps.len() {
+@@ -237,14 +254,19 @@ impl Metal {
+         // (the kernels leave alone what is past the batch's end; a step over nothing at all is not allowed)
+         let (n, views, simd) = (n.max(1) as u32, 2 * n.max(1) as u32, [32, 1, 1]);
+         let step = |kernel: i32, groups: [u32; 3], threads: [u32; 3]| Cmd { kernel, groups, threads, value };
+-        [
++        let mut c = [
+             step(0, [n.div_ceil(32), 1, 1], simd),
+             step(1, [views.div_ceil(32), 1, 1], simd),
+             step(2, [m.h[0] / 128, views.div_ceil(4), 1], [32, 4, 1]),
+             step(3, [m.h[1] / 32, views.div_ceil(TILE), 1], simd),
+             step(4, [OUT as u32 / 24, views.div_ceil(TILE), 1], simd),
+             step(5, [views, 1, 1], simd),
+-        ]
++        ];
++        for &t in &self.tries {
++            let (_, at, [rows, units], threads) = TRIES[t];
++            c[at] = step((STEPS.len() + t) as i32, [m.h[at - 2] / units, views.div_ceil(rows), 1], threads);
++        }
++        c
+     }
+     /// A batch of `n` positions goes to the GPU.
+     fn hand_over(&mut self, slot: usize, n: usize) {
+diff --git a/field-marshal/crates/gpusearch/src/tries.metal b/field-marshal/crates/gpusearch/src/tries.metal
+new file mode 100644
+index 0000000..58dde5d
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/src/tries.metal
+@@ -0,0 +1,60 @@
++// Other ways to do the first and the second layer (`net.metal`), for timing: same inputs, same places, same numbers.
++
++// first layer, U units a thread instead of 4: a thread reads each input's row number and value once for all of them
++#define FIRST(NAME, FOURS) \
++kernel void NAME(device const ushort* idx [[buffer(22)]], device const float* val [[buffer(23)]], device const ushort* cnt [[buffer(24)]], \
++                 device const half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], uint2 p [[thread_position_in_grid]]) { \
++    int v = p.y, at = p.x * 4 * FOURS; \
++    float4 z[FOURS]; \
++    for (int i = 0; i < FOURS; i++) z[i] = float4(((device const packed_float4*)(b + at))[i]); \
++    int n = cnt[v]; \
++    device const ushort* row = idx + v * CAPIN; \
++    device const float* x = val + v * CAPIN; \
++    for (int k = 0; k < n; k++) { \
++        device const packed_half4* r = (device const packed_half4*)(w + row[k] * H1 + at); \
++        float y = x[k]; \
++        for (int i = 0; i < FOURS; i++) z[i] += y * float4(r[i]); \
++    } \
++    for (int i = 0; i < FOURS; i++) ((device packed_half4*)(a1 + v * H1 + at))[i] = packed_half4(half4(ACT(z[i]))); \
++}
++FIRST(first8, 2)
++FIRST(first16, 4)
++// the same, two inputs a round
++kernel void first16b(device const ushort* idx [[buffer(22)]], device const float* val [[buffer(23)]], device const ushort* cnt [[buffer(24)]],
++                     device const half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], uint2 p [[thread_position_in_grid]]) {
++    int v = p.y, at = p.x * 16;
++    float4 z[4];
++    for (int i = 0; i < 4; i++) z[i] = float4(((device const packed_float4*)(b + at))[i]);
++    int n = cnt[v], k = 0;
++    device const ushort* row = idx + v * CAPIN;
++    device const float* x = val + v * CAPIN;
++    for (; k + 1 < n; k += 2) {
++        device const packed_half4 *r = (device const packed_half4*)(w + row[k] * H1 + at), *s = (device const packed_half4*)(w + row[k + 1] * H1 + at);
++        float y = x[k], u = x[k + 1];
++        for (int i = 0; i < 4; i++) z[i] += y * float4(r[i]) + u * float4(s[i]);
++    }
++    if (k < n) for (int i = 0; i < 4; i++) z[i] += x[k] * float4(((device const packed_half4*)(w + row[k] * H1 + at))[i]);
++    for (int i = 0; i < 4; i++) ((device packed_half4*)(a1 + v * H1 + at))[i] = packed_half4(half4(ACT(z[i])));
++}
++
++// second layer, a tile of ROWS_ views by COLS_ units whose size the compiler knows, with GROUPS_ SIMD groups on it
++#define SECOND(NAME, ROWS_, COLS_, K_, RELAXED_, SCOPE_) \
++kernel void NAME(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], device half* a2 [[buffer(28)]], uint2 g [[threadgroup_position_in_grid]]) { \
++    using namespace mpp; using namespace mpp::tensor_ops; \
++    constexpr auto d = matmul2d_descriptor(ROWS_, COLS_, K_, false, false, RELAXED_); \
++    matmul2d<d, SCOPE_> op; \
++    tensor<device half, dextents<int32_t, 2>, tensor_inline> A(a1, dextents<int32_t, 2>(H1, NV)), W(w + W2, dextents<int32_t, 2>(H2, H1)), O(a2, dextents<int32_t, 2>(H2, NV)); \
++    auto mA = A.slice<H1, ROWS_>(0, g.y * ROWS_); auto mW = W.slice<COLS_, H1>(g.x * COLS_, 0); auto mO = O.slice<COLS_, ROWS_>(g.x * COLS_, g.y * ROWS_); \
++    auto c = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mW), half>(); \
++    op.run(mA, mW, c); \
++    _Pragma("clang loop unroll(full)") \
++    for (uint16_t i = 0; i < c.get_capacity(); i++) if (c.is_valid_element(i)) { auto at = c.get_multidimensional_index(i); float z = float(c[i]) + b[H1 + g.x * COLS_ + at[0]]; c[i] = half(ACT(z)); } \
++    c.store(mO); \
++}
++#define ANY static_cast<int>(dynamic_extent)
++SECOND(second_fixed, 16, 32, ANY, false, execution_simdgroup)
++SECOND(second_fixed_k, 16, 32, H1, false, execution_simdgroup)
++SECOND(second_relaxed, 16, 32, ANY, true, execution_simdgroup)
++SECOND(second_32, 32, 32, ANY, false, execution_simdgroup)
++SECOND(second_16x64, 16, 64, ANY, false, execution_simdgroup)
++SECOND(second_4groups, 64, 32, ANY, false, execution_simdgroups<4>)
+-- 
+2.50.1 (Apple Git-155)
+

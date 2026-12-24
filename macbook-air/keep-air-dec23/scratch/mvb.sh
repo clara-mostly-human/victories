@@ -1,0 +1,1 @@
+cd ~/Projects/victris/movement/field-marshal; ~/.cargo/bin/cargo build --release -p victris-movegpu > /private/tmp/claude-502/s/621602841417/scratchpad/mvb.txt 2>&1; echo EXIT $? >> /private/tmp/claude-502/s/621602841417/scratchpad/mvb.txt

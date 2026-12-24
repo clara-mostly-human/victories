@@ -1,0 +1,2 @@
+cd ~/Projects/victris/movement/field-marshal
+for b in field-marshal foot-soldier spy-master; do target/release/habits ~/Projects/victris/split/join/corpus/sb-ours /Users/me/Projects/victris/movement-data/still/columns-$b-dec23.json --of $b --every 3 > /private/tmp/claude-502/s/621602841417/scratchpad/fit-$b.txt 2>&1; echo EXIT $? >> /private/tmp/claude-502/s/621602841417/scratchpad/fit-$b.txt; done
