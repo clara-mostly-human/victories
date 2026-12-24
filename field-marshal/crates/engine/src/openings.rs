@@ -1,6 +1,5 @@
-//! What a turn out of the other's sight opens to it, and to us: the setups (`setuppack`, solved with both sides at their best) that are on right after each
-//! of our turns, over where the other can be then. What we wait for after a turn counts too: a gun just fired blind, or a step slowed by a frost on the
-//! ground, can put one on by itself. Mike's rule for every turn: never move into a bad position; the plan for a hidden opponent (`seek`) comes after that.
+//! What a turn out of the other's sight opens to it: the setups (`setuppack`, solved with both sides at their best) that are on for it right after the turn, over where
+//! it can be then. What we wait for after a turn counts too: a gun just fired blind, or a step slowed by a frost on the ground, can put one on by itself.
 
 use crate::geom::{chebyshev, P};
 use crate::movemap::MoveMap;
@@ -10,15 +9,6 @@ use crate::state::{FState, State};
 use crate::stayout::go_of;
 use crate::unseen::Unseen;
 use crate::{Engine, RawTurn};
-
-/// Hp of setups after a move, each times how likely the other stands so: those it has on us while we see each other, and while we don't; and ours on it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Open {
-    pub seen: f32,
-    pub hidden: f32,
-    pub ours_seen: f32,
-    pub ours_hidden: f32,
-}
 
 /// Where the other can be after one of the next turns, and how its attacks and its power-up stand then.
 pub struct There {
@@ -70,27 +60,6 @@ impl Unseen<'_> {
         }
         out
     }
-
-    /// For each of `turns`, how we stand after it (`stands`; None: we can't make it). `theirs`: as for `there`.
-    pub fn openings(&self, packs: &[Pack], turns: &[Option<(P, (Waits, i32))>], theirs: [i32; 2]) -> Vec<Option<Open>> {
-        let there = self.there(0, theirs);
-        turns.iter().map(|x| {
-            let (pos, mine) = (*x)?;
-            let a = self.t.m.tile_at(pos);
-            let [seen, hidden] = self.opens_to(packs, &there, a, &mine);
-            let mut ours = [0.0; 2];
-            for (tile, b, stands) in there.at.iter().filter(|x| packs.iter().any(|k| k.any(a as usize, x.0 as usize))) {
-                let sum: f32 = stands.iter().map(|(them, p)| p * wins(packs, a, *tile, query(&mine, them))).sum();
-                ours[!self.t.sees[self.t.m.place(a)][*b] as usize] += sum;
-            }
-            Some(Open { seen, hidden, ours_seen: ours[0], ours_hidden: ours[1] })
-        }).collect()
-    }
-}
-
-/// What the best setup that is on for a fighter on tile `who` against one on `on` brings it.
-fn wins(packs: &[Pack], who: u16, on: u16, asked: u64) -> f32 {
-    packs.iter().filter_map(|k| k.best(who as usize, on as usize, asked).map(|o| k.win(o))).max_by(|a, b| a.net.total_cmp(&b.net)).map_or(0.0, |w| w.gain)
 }
 
 /// How fighter `i` stands after each of `turns` with the other out of its way: where, and what everything waits for by the rules (a gun just fired; a step

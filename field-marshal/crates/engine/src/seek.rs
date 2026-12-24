@@ -19,13 +19,13 @@ use crate::step::zone_radius_at;
 use crate::unseen::Unseen;
 
 /// What a goal a turn further away is worth.
-pub(crate) const FADE: f32 = 0.95;
+const FADE: f32 = 0.95;
 /// Hp for finding the other one, and for the best tile to look out from.
-pub(crate) const FIND: f32 = 4.0;
+const FIND: f32 = 4.0;
 const LOOKOUT: f32 = 2.0;
 /// What a dash that still waits costs when both come into each other's sight again, by the ticks it waits, in hp: the hp less won in the next 10 to 20
 /// ticks than with it ready, on 34,000 such moments of the ladder and 12,000 against songbird (`bin/hidmeet`). 11 and 12: it dashes into their sight.
-pub(crate) const SPENT: [f32; 13] = [0.0, 0.4, 0.8, 1.5, 2.1, 2.8, 3.4, 4.0, 4.4, 4.7, 4.9, 6.5, 7.0];
+const SPENT: [f32; 13] = [0.0, 0.4, 0.8, 1.5, 2.1, 2.8, 3.4, 4.0, 4.4, 4.7, 4.9, 6.5, 7.0];
 /// Turns to the last place that are close by, and far; hp apart that count as level; ticks before a pad fills that count as soon.
 const CLOSE: usize = 5;
 const FAR: usize = 10;
@@ -153,14 +153,14 @@ impl Unseen<'_> {
     }
 
     /// By place, what looking out from there is worth.
-    pub(crate) fn lookouts(&self) -> Vec<f32> {
+    fn lookouts(&self) -> Vec<f32> {
         let t = self.t;
         let best = t.outlook.iter().map(|o| o.worth(t.n)).fold(1e-6, f32::max);
         t.outlook.iter().map(|o| LOOKOUT * o.worth(t.n) / best).collect()
     }
 
     /// By turn from the next one on and tile, how likely the other is seen from there, and that times what the wait of its dash costs it then.
-    pub(crate) fn found(&self) -> Vec<Vec<[f32; 2]>> {
+    fn found(&self) -> Vec<Vec<[f32; 2]>> {
         let t = self.t;
         let odds = self.their_odds();
         let spent: Vec<f32> = t.m.waits.iter().map(|w| SPENT[(w.dash as usize).min(12)]).collect();
@@ -351,6 +351,31 @@ mod tests {
                 late += (said.unwrap() > 0.0) as i32;
             }
             assert!(late > 5, "{map}: {late}");
+        }
+    }
+
+    /// With two rings to go outside the closing zone the way to a health pad costs more than half of what it brings, inside nothing.
+    #[test]
+    fn a_pad_outside_the_zone() {
+        let e = crate::Engine::shipped("columns-21");
+        let facts = crate::movemap::facts::Facts::of_feet(&e);
+        let t = crate::unseen::Tables::new(&e, &facts, vec![0.0; crate::habits::WEIGHTS]);
+        let p = e.map.pads.iter().position(|p| p.kind == PadKind::Health).unwrap();
+        let rings = |tick: i32| chebyshev(e.map.pads[p].pos, e.map.center) - zone_radius_at(&e.rules, &e.map, tick);
+        let mut s = e.new_match(1);
+        let worth = |s: &mut crate::state::State, tick: i32| {
+            s.tick = tick;
+            (s.fighters[0].pos, s.fighters[0].hp) = (e.map.spawns[0], 30);
+            let mut u = Unseen::new(&t);
+            u.told(&crate::observe::View::from_state(&e, s, 0));
+            u.pads = vec![9999; e.map.pads.len()];
+            u.pads[p] = 0;
+            let pads = u.pad_goals();
+            (pads.list[0].brings[1], pads.list[0].worth[1])
+        };
+        for tick in [(200..500).find(|k| rings(*k + 10) == 0), (200..500).find(|k| rings(*k) == 1), (200..500).find(|k| rings(*k) == 2)].into_iter().flatten() {
+            let (brings, net) = worth(&mut s, tick);
+            assert!(if rings(tick) <= 0 && rings(tick + 10) <= 0 { net == brings } else { net < brings });
         }
     }
 

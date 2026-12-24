@@ -463,12 +463,6 @@ pub struct Playbook {
     pub plan_within: f64,
     /// And what every hp a move is behind the best costs it, of the network's value. 0: off.
     pub plan_price: f64,
-    /// (`crate::dark`) In place of its rule for turns out of the other's sight: a folder with the setups lists (MAP-12hp.pack, MAP-5hp.pack), and a move is changed where
-    /// another one leaves the other at least a hp less of these setups. "": off.
-    pub unseen_open: String,
-    /// (`crate::dark`) With `unseen_open`: the ways are priced with what they bring too, the pads, finding the other or looking out by the plan (`seek`), and
-    /// meeting it with the better dash.
-    pub unseen_goals: bool,
     /// How many ticks ahead the searcher looks for ways into setups.
     pub plan_ticks: usize,
     /// A setup that is on and best for the plan is started with its own turn when it wins at least this many hp more than
@@ -901,8 +895,6 @@ impl Default for Playbook {
             setups: String::new(),
             plan_within: 0.0,
             plan_price: 0.0,
-            unseen_open: String::new(),
-            unseen_goals: false,
             plan_ticks: 3,
             plan_starts: 0.0,
             plan_terms: Vec::new(),
@@ -1358,12 +1350,6 @@ impl Playbook {
         }
         if let Some(a) = v.get("plan_terms").and_then(Value::as_array) {
             p.plan_terms = a.iter().filter_map(Value::as_f64).collect();
-        }
-        if let Some(x) = v.get("unseen_open").and_then(Value::as_str) {
-            p.unseen_open = x.to_string();
-        }
-        if let Some(x) = v.get("unseen_goals").and_then(Value::as_bool) {
-            p.unseen_goals = x;
         }
         if let Some(x) = v.get("plan_price").and_then(Value::as_f64) {
             p.plan_price = x.clamp(0.0, 1.0);
@@ -2617,10 +2603,6 @@ fn work_out_shots(pb: &Playbook, map: &str) {
     }
     if !on.tree_pv_dir.is_empty() {
         crate::dark::work_out(&Engine::shipped(map));
-        // (a bot on the ladder goes on without the lists; games between playbooks don't: `ready`)
-        if let Err(what) = crate::dark::settle(&on, &Engine::shipped(map)) {
-            eprintln!("{map} is played without its setups lists: {what}");
-        }
     }
     let level = [0, 1].map(|me| on.corner_for(me, map)).concat().into_iter().max().unwrap_or(0);
     if level > 0 && !on.tree_pv_dir.is_empty() {
@@ -2634,7 +2616,6 @@ pub fn ready(pb: &Playbook, maps: &[String]) {
     read_networks(pb);
     for map in maps {
         work_out_shots(pb, map);
-        crate::dark::settle(&pb.on_map(map), &Engine::shipped(map)).unwrap_or_else(|what| panic!("{what}"));
     }
 }
 
@@ -4313,9 +4294,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         PV_GUESS_LAST.with(|l| l.set(Some(GuessSeen { on_truth: on, off_by: chebyshev(places[0].0.pos, real), guesses: places.len() as u32, possible: open, truth_possible: inside })));
     }
     // (what their shots from out of sight cost each of our moves, and what it gives up of the plan)
-    let dark = if pb.unseen_open.is_empty() { crate::dark::risks(t) } else { None };
-    // (beside the search, for the choice after it)
-    let ahead = crate::dark::ahead(t, pb, s);
+    let dark = crate::dark::risks(t);
     let begun = started.elapsed().as_millis() as u64;
     let mut pooled: Vec<(RawTurn, f32, f32)> = Vec::new();
     let mut earned: Vec<(RawTurn, f32)> = Vec::new();
@@ -4536,11 +4515,6 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
     if let Some(i) = dark.and_then(|d| crate::dark::safer(&pooled, &d, &crate::dark::in_the_air(t, s))) {
-        (turn, q) = (pooled[i].0, pooled[i].2);
-    }
-    // (the search ends about when the move's time does: what isn't there a few ms later is left out)
-    let until = (pb.tree_iters == 0).then(|| started + std::time::Duration::from_millis(deadline + 5));
-    if let Some(i) = ahead.and_then(|a| crate::dark::closed(t, pb, s, &pooled, &turn, Some((a, until)))) {
         (turn, q) = (pooled[i].0, pooled[i].2);
     }
     if let Some(i) = pv_roam(t, pb, s, guesses.first().map(|g| g.state.fighters[1 - me].pos).unwrap_or(mine.pos), false, &pooled) {
