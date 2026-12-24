@@ -1,5 +1,5 @@
-//! The release pipeline. A release is a frozen build of one commit: the `marshal` and
-//! `arena` binaries plus the playbooks file, in `data/releases/<id>/`. Live bots only ever
+//! The release pipeline. A release is a frozen build of one commit: the `marshal`
+//! binary plus the bots' files (`playbooks`), in `data/releases/<id>/`. Live bots only ever
 //! run releases, so rebuilding the working tree never changes a running bot.
 //!
 //! The path of a release:
@@ -105,11 +105,6 @@ pub fn build(root: &Path, store: &Store, git_ref: &str, note: Option<&str>, test
         c
     };
     sh(&mut cargo(&["build", "--release", "-p", "marshal"]), "cargo build")?;
-    // The habits yardstick, where the commit has it (older ones do not).
-    let has_habits = ws.join("crates/conformance/src/bin/habits.rs").is_file();
-    if has_habits {
-        sh(&mut cargo(&["build", "--release", "-p", "conformance", "--bin", "habits"]), "cargo build habits")?;
-    }
     if tests {
         eprintln!("running the tests");
         // The tests build without link-time optimisation and with many codegen units, in a
@@ -128,14 +123,7 @@ pub fn build(root: &Path, store: &Store, git_ref: &str, note: Option<&str>, test
     let id = format!("r{seq}-{short}");
     let dir = data_dir(root).join("releases").join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    for bin in ["marshal", "arena", "habits"] {
-        let from = target.join("release").join(bin);
-        if from.is_file() {
-            std::fs::copy(&from, dir.join(bin)).map_err(|e| format!("cannot copy {bin}: {e}"))?;
-        } else if bin == "marshal" {
-            return Err("the build produced no marshal binary".into());
-        }
-    }
+    std::fs::copy(target.join("release").join("marshal"), dir.join("marshal")).map_err(|e| format!("cannot copy marshal: {e}"))?;
     copy_dir(&ws.join("playbooks"), &dir.join("playbooks")).map_err(|e| format!("cannot copy playbooks: {e}"))?;
     let rustc = sh(&mut cargo(&["--version"]), "cargo --version").unwrap_or_default();
     // What the client in this build understands. 2: --prefer-address, --requeue-delay-ms and
@@ -172,7 +160,7 @@ pub fn build(root: &Path, store: &Store, git_ref: &str, note: Option<&str>, test
 
 /// The paths whose content decides how the bot plays. Two commits that agree on these are
 /// the same bot.
-pub const BOT_PATHS: [&str; 3] = ["field-marshal/crates/bot", "field-marshal/crates/engine", "field-marshal/playbooks"];
+pub const BOT_PATHS: [&str; 4] = ["field-marshal/crates/bot", "field-marshal/crates/engine", "field-marshal/crates/gpusearch", "field-marshal/playbooks"];
 
 /// The commit a release was built from, when it can be told: a full sha from the store,
 /// or the short one at the end of a release name (`field-marshal-v6-db462ca`).
@@ -202,8 +190,8 @@ pub const CLIENT_FILES: [&str; 4] = [
     "field-marshal/crates/bot/src/lib.rs",
 ];
 
-/// Do two commits hold the same search (engine, tracker, policy, playbooks), whatever the
-/// client around it does? The arena cannot tell such builds apart, so they need no gate.
+/// Do two commits hold the same search (engine, tracker, mind, bots' files), whatever the
+/// client around it does? A duel cannot tell such builds apart, so they need no gate.
 pub fn same_search(root: &Path, a: &str, b: &str) -> Option<bool> {
     let st = Command::new("git")
         .current_dir(root)
