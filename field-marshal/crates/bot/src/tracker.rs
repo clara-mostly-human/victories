@@ -666,6 +666,25 @@ impl Tracker {
                     }
                 }
             }
+            // Or a shot hit us that we never saw: it was round a corner a tick ago, and here within one.
+            let ended = events.iter().filter(|e| {
+                let is = |k: &str, v: &str| e.get(k).and_then(Value::as_str) == Some(v);
+                is("kind", "projectile_end") && is("reason", "hit") && e.get("projectile").and_then(Value::as_u64).is_some_and(|id| !knew_shot(id as u32))
+            }).count();
+            let hits = events.iter().filter(|e| {
+                e.get("kind").and_then(Value::as_str) == Some("hit")
+                    && e.get("target").and_then(Value::as_i64) == Some(me as i64 + 1)
+                    && e.get("attack").and_then(Value::as_str).and_then(|a| self.engine.rules.attack_index(a)).is_some_and(|a| matches!(self.engine.rules.attacks[a as usize].kind, victris_engine::rules::AttackKind::Projectile { .. }))
+            });
+            let hurt: i32 = hits.filter_map(|e| e.get("damage").and_then(Value::as_i64)).take(ended).sum::<i64>() as i32;
+            if hurt > 0 {
+                let mut s = relaxed;
+                s.fighters[me].hp -= hurt;
+                if let Some(s) = try_all(&s) {
+                    self.belief = Some(s);
+                    return Sync::Relaxed;
+                }
+            }
             // Nothing fits. Record which parts of the closest prediction were wrong, then
             // take what the observation shows.
             let mut closest: Option<(usize, String, State)> = None;

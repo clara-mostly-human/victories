@@ -148,7 +148,8 @@ fn a_shot_heard_but_not_seen_flies_on() {
             }
         }
         assert!(s.fighters[1].hp < e.rules.max_hp, "the shot is to hit");
-        assert_eq!(found[2] == Sync::Mismatch, !heard);
+        // (a hit is made out from the damage alone as well, but only once it has happened)
+        assert_eq!(found[2], if heard { Sync::Exact } else { Sync::Relaxed });
     }
 }
 
@@ -181,4 +182,36 @@ fn a_shot_that_met_a_wall_tells_where_it_was_fired() {
         e.step_events(&mut s, &turns, &mut events);
     }
     assert_eq!(s.tick, 33);
+}
+
+#[test]
+fn a_hit_by_a_shot_we_never_saw_is_no_mismatch() {
+    // the other fired from behind a pillar and stepped out: its shot turned at a wall and hit us within a tick, never in view when a tick began
+    let e = Engine::shipped("pillars-21");
+    let gun = e.rules.attack_index("ranged").unwrap();
+    let mut before = e.new_match(1);
+    before.tick = 30;
+    (before.fighters[0].pos, before.fighters[1].pos) = ([11, 16], [9, 9]);
+    let stay = [RawTurn::IDLE; 2];
+    // the shot as it would be a tick after it was fired from [x, y] at each tile there is: the first one that we can't see and that hits us next
+    let tiles = || (0..e.map.w * e.map.h).map(|i| [i % e.map.w, i / e.map.w]).filter(|p| !e.map.is_wall(*p));
+    let (seen, events) = tiles().flat_map(|from| tiles().map(move |at| (from, at))).filter(|(from, at)| from != at).find_map(|(from, at)| {
+        let mut s = before;
+        s.fighters[1].pos = from;
+        let shot = RawTurn { attack: AttackIn::Named { attack: gun, target: TargetIn::Tile(at) }, ..RawTurn::IDLE };
+        e.step(&mut s, &[RawTurn::IDLE, shot]);
+        s.fighters[1].pos = [9, 9];
+        let hidden = View::from_state(&e, &s, 0);
+        if s.fighters[0].hp < 100 || s.n_projectiles == 0 || !hidden.projectiles.is_empty() || hidden.enemy.is_none() { return None; }
+        let (mut next, mut events) = (s, Vec::new());
+        e.step_events(&mut next, &stay, &mut events);
+        (next.fighters[0].hp < s.fighters[0].hp).then_some((s, events))
+    }).expect("a shot round a corner");
+    let mut t = Tracker::for_engine(e.clone(), 0, 1);
+    t.observe(&View::from_state(&e, &seen, 0), &[], None);
+    let mut next = seen;
+    e.step(&mut next, &stay);
+    let view = View::from_state(&e, &next, 0);
+    let told: Vec<Value> = visible_events(&e, &next, 0, &events).iter().map(|v| v.to_json(&e)).collect();
+    assert_eq!((t.observe(&view, &told, Some(RawTurn::IDLE)), t.belief.unwrap().fighters[0].hp), (Sync::Relaxed, next.fighters[0].hp));
 }
