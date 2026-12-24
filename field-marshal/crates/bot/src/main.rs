@@ -186,7 +186,7 @@ fn run_stdio(mut session: Session, provisional: bool) {
             if w < 5 { 0 } else { w }
         };
         let mut sent_turn = false;
-        for o in session.handle(&line) {
+        for o in session.handle(&line, arrived) {
             match o {
                 Out::Send(s) => {
                     let _ = writeln!(out, "{s}");
@@ -338,7 +338,7 @@ fn run_connection(session: &mut Session, url: &str, token: &str, stop: &AtomicBo
         match ws.read() {
             Ok(Message::Text(text)) => {
                 last_heard = Instant::now();
-                for o in session.handle(&text) {
+                for o in session.handle(&text, last_heard) {
                     match o {
                         Out::Send(s) => {
                             if let Err(e) = ws.send(Message::Text(s)) {

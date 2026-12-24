@@ -258,3 +258,22 @@ fn the_whole_list_is_what_the_engine_takes() {
         assert!(thrown > 1000 && nearer > 100 && followed > 100 && stayed > 20 && (dashed > 200 || map == "arena-21"));
     }
 }
+
+/// Where to aim, from every seventh tile at all others, straight and off a wall: the same as on the day the tables were first right, however they are worked out.
+#[test]
+fn the_aims_stay_what_they_are() {
+    let sums = ["arena-21", "columns-21", "pillars-21"].map(|map| {
+        let e = Engine::shipped(map);
+        let at = |i: i32| [i % e.map.w, i / e.map.w];
+        let n = e.map.w * e.map.h;
+        let mut sum = 0xcbf2_9ce4_8422_2325u64;
+        for (a, b) in (0..n).step_by(7).flat_map(|i| (0..n).map(move |j| (at(i), at(j)))) {
+            for aim in [e.map.shot_aim(a, b), e.map.shot_aim_off_wall(a, b, 2)] {
+                let aim = aim.map_or(0, |p| (p[0] + 100) as u64 * 1000 + (p[1] + 100) as u64);
+                sum = (sum ^ aim).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        sum
+    });
+    assert_eq!(sums, [9583838858057407375, 10628553583247549478, 3024884291987180788]);
+}
