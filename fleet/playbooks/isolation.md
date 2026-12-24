@@ -202,70 +202,25 @@ turn is drawn from the solution; elsewhere the most searched one is sent as befo
 sight; and dashes and repulsors a game, which should stay where they were.
 **Way back:** `isolation.json`.
 
-## The hidden-step rule on columns (`isolation-open-steps.json`)
+## Out of the other's sight: the explore and track rules
 
-`isolation-open.json` with one line more in the section of columns-21: `unseen_open`, the folder with the lists of winning setups and, after the `@`, the mark of the list
-of 5 hp and more. Out of sight of the other the search chooses as before; then its turn is changed where another way over the next five turns is at least 1 hp less open to
-a setup of the lists, a shot from where we can't see or a frost, and the better one with what the search says of both. Our own pushes stay, and a pad is only ever a
-reason to stay with the search's turn (`crates/bot/src/dark.rs`, `closed`; `crates/engine/src/route.rs`). Pillars and the open map have no such line: nothing changes there.
-Program: the commit that adds this playbook or later. An older one passes over the line.
+They are built into the program (`crates/bot/src/dark.rs`). On turns out of the other's sight the risk of blind shots and what a move gives up of going after the other or of exploring
+(the pads, then the best lookout) are taken off a move together, at the search's root and in the choice between moves searched about as much. Every bot with a network plays by them on
+columns and pillars. There is nothing to switch on and there are no lists to load: a scout's playbook is `isolation-open.json`.
 
-Folder on the mini: `/Volumes/Projects/victris/data/scout-nets/setups/`, with two files from `setups/` of the shared folder (140 MB together):
+- against the same bot without them, columns: 192-142-26 (56.9% +-4.9).
+- The price of shots from out of sight is that of songbird's real aims (`aims_taken` in `crates/engine/src/unseen.rs`): it takes the best aim far more strictly than was taken for likely,
+  and in about one of five shots goes by where we really are. A shot of its was on us 2.5 times as often as said before on pillars, 2 times on columns.
 
-- `columns-12hp.pack`: sha256 `f7ed5a030c0abb5956a73bd14e82556c71dd4f8826d893c99f442ab333f3637f`
-- `columns-5hp-dec23b.pack`: sha256 `d4b6e9312fadd304f7a2de5115487081fe693b5f6634dff628dc4c0d39326079`
+**The hidden-step rule lost to them and is deleted** (`unseen_open`, in shock-trooper v23 the last time; last in a49daa704). It looked for the cheapest way on over the next turns by the solved setups
+each step leaves the other, and changed the search's move where another one was clearly less open. All at 800 lines:
 
-They are read as the bot starts. If one can't be read the bot writes `columns-21 is played without its setups lists: ...` to its error log and plays on without the rule.
+- against the explore and track rules: columns 73-112-15, pillars 80-103-17. Hits are level; it has less of the later power pads, 1.07 a game against 1.33 on columns, 1.24 against 1.51 on pillars.
+- both at once against the explore and track rules alone, columns: 76-113-11.
+- against the same bot without any rule: columns 39-16-5, pillars 88-96-15.
+- with what a way brings in its price (`unseen_goals`, a second form of the explore and track rules) against the same bot without any: columns 40-50-10, pillars 41-51-8.
 
-What is known of it, columns, the scouts' network of generation 160 at 800 lines:
-
-- against the same bot without it 90-94-16 (49.0% +-6.6): level, pads and healing too. On pillars 46.2% +-6.6, so it is off there.
-- the first 45 ticks of the same 799 starts: 1.8 hp further ahead (0.7 to 2.9). From tick 75 on, only the turns it changes played on both ways, 1,138 stretches out of
-  sight: 3.1 hp ahead after 20 ticks (1.6 to 4.7), 1.3 after 30 (0 to 2.6).
-- is the danger it warns of there? In real games, for the turns really made: each hp said above the best way was followed by 1.25 hp lost in the next 8 turns
-  against songbird (473 games, +-0.10), 0.91 against the other bots of the ladder (464 games, +-0.12). That is not yet what the rule saves: the ladder says that.
-- on 32 real games against songbird it changes about 14 turns a game and takes 4 ms a turn out of sight, 33 at the most.
-
-**On pillars too: `isolation-open-steps-pillars.json`**, the same line in the section of pillars-21 as well. Two more files in the same folder (174 MB):
-
-- `pillars-12hp.pack`: sha256 `f05053584e8f12b58c1f9248255ecdf92dc037a175223cfe3085787d62051995`
-- `pillars-5hp-dec23b.pack`: sha256 `1c02f3e72916c30f0701c5cf22d93595ecab8b197c2a7a956ad4564bb35083f7`
-
-What is known of it on pillars, generation 140 at 800 lines: 85-100-15 in the first 200 games (above). Then only the turns it changes, played on both ways (737 stretches out
-of sight, `hidroll --changed`): 2.9 hp ahead after 10 ticks (1.8 to 3.9), 1.7 after 20 (0.4 to 3.0), 1.1 after 40 (-0.5 to 2.7). Where it gives up something at a pad it is ahead too.
-The whole 440 games: 206-202-32 (50.5% +-4.5).
-
-**In `main` since 151b3b480 (Dec 23), with the same playbooks and lists: a truer price of shots from out of sight, worked out beside the search.** What is known of it:
-
-- columns, against the same bot without the rule: 39-16-5 (69.2% +-11.1).
-- pillars, against the same bot without the rule: 88-96-15 (48.0% +-6.7), level. The turns it changes, played on both ways against that bot (620 stretches): 2.6 hp ahead after
-  20 ticks (1.3 to 4.0), 1.2 after 60 (-0.8 to 3.3).
-- pillars, against an opponent that fires from out of sight as often as songbird does, some 27 shots a game: the turns it changes, played on both ways (630 stretches out of sight,
-  `hidroll --changed --other`): 2.6 hp ahead after 20 ticks (1.0 to 4.1), 2.5 after 60 (0.0 to 5.0). Those shots take 10 hp a game with the rule and 25 without (50 games).
-- leaving what we fire to the search, so that the rule picks only the step, was tried on the 239 of those turns where it matters: 3.8 hp worse after 20 ticks (1.5 to 6.1). Dropped.
-
-- The rule's work runs beside the search. After the search it takes under 0.1 ms; before, it took 5 to 20 ms more than the move had, now and then 70. What isn't there 5 ms
-  after the move's time is left out. It gives the same choice (2,494 hidden moves of games on both maps).
-- The price of shots from out of sight is that of songbird's real aims (`aims_taken` in `crates/engine/src/unseen.rs`). A shot of its was on us 2.5 times as often as said on
-  pillars, 2 times on columns: it takes the best aim far more strictly than was taken for likely, and in about one of five shots goes by where we really are. Fitted on half of 12,000
-  shots, on the other half it says 0.06 of the 0.09 that are on us on pillars and 0.08 of 0.08 on columns (before: 0.03 and 0.04).
-- On the turns really made against songbird (17,783 on pillars, 24,366 on columns, `hidbot --claims`) the new price tells better than the old one what the next 3, 5 and 8 turns take, on both maps.
-- What it takes of a setup it has on us is as said on pillars too (1,500 games): 1.08 of each hp when it sees us, 0.56 when it doesn't, 0.41 with our step slowed.
-
-**Better, and built into the program: the explore and track rules** (`crates/bot/src/dark.rs`). On turns out of the other's sight the risk of blind shots and what a move gives up of
-going after the other or of exploring (the pads, then the best lookout) are taken off a move together, at the search's root and in the choice between moves searched about as much.
-Every bot with a network plays by them on columns and pillars. There is nothing to switch on and there are no lists to load: a scout's playbook is `isolation-open.json`.
-
-- A build from before that needs `isolation-explore-track-pillars.json`, which names them (`unseen_price` 0.01, `unseen_near` 0.25, `unseen_worth` 0.01, `unseen_seek` 1.0). A newer one passes over
-  these words and plays the same turns, all of them in 12 games on the two maps.
-- `unseen_open` still puts the hidden-step rule in their place, so don't give a new build one of the two `isolation-open-steps` playbooks. That rule goes, with its lists, once the last games of
-  its second form (`unseen_goals`) are in.
-- against the same bot with `unseen_open`, both with the new price of blind shots, 800 lines: columns 112-73-15 (59.8% +-6.5), pillars 103-80-17 (55.8% +-6.6). Hits are level; it has more
-  of the later power pads, 1.33 a game against 1.07 on columns, 1.51 against 1.24 on pillars.
-- both at once against these rules alone, columns: 76-113-11 (40.8% +-6.6).
-- against the same bot without either, with the old price, columns: 192-142-26 (56.9% +-4.9).
-
-**Way back:** the release before.
+**Way back:** the release before, with its own playbook.
 
 ## One bot on a whole Mac (`air-trees.json`)
 
