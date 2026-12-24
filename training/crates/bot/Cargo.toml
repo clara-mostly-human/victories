@@ -1,0 +1,17 @@
+[package]
+name = "marshal"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+# (the indented lines in its comments are examples to read, not programs)
+[lib]
+doctest = false
+
+[dependencies]
+victris-engine = { path = "../engine" }
+victris-gpunet = { path = "../gpunet" }
+serde_json = "1"
+
+[dev-dependencies]
+flate2 = "1"
