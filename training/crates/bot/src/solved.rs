@@ -359,13 +359,15 @@ mod tests {
         write(&[5]);
         let mut book = Book::open(&path, 5, 7).unwrap();
         let depth = |f: [Option<Found>; 2]| f.map(|f| f.map(|f| f.depth));
+        // (it has just looked for a new store)
+        book.start = Instant::now() - Duration::from_secs(60);
+        book.looked.store(60, Relaxed);
         let old = book.view(&e);
         assert_eq!(depth(old.find_both(&s)), [Some(5); 2]);
         assert_eq!(depth(old.find_both_all(&s)), [Some(5); 2]);
         write(&[5, 7]);
-        drop(old);
-        book.start = Instant::now() - Duration::from_secs(60);
-        let old = book.view(&e);
+        // (and now that was a minute ago)
+        book.looked.store(0, Relaxed);
         for _ in 0..500 {
             if depth(book.view(&e).find_both(&s)) == [Some(7); 2] {
                 assert_eq!(depth(old.find_both(&s)), [Some(5); 2]);
