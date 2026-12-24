@@ -2,10 +2,11 @@
 //! in every direction from anywhere on the board, a tick on, again and again. Two seconds, and it says
 //! how many differ and in how many of the rounds. Says so and passes where there is no such GPU.
 
+mod common;
+use common::{net, tables, MAPS};
 use std::sync::atomic::AtomicBool;
-use victris_engine::pvnet::PvNet;
 use victris_engine::Engine;
-use victris_gpusearch::flow::{open, FlowHow, GAsk, PATIENT};
+use victris_gpusearch::chip::{open, Chip, GAsk, Room, PATIENT};
 use victris_gpusearch::{cpu, GPos, GShot, Tables, DIRW, REACH, SHOTS};
 
 static NEVER: AtomicBool = AtomicBool::new(false);
@@ -56,12 +57,9 @@ fn made_up(t: &mut Tables, e: &Engine, draw: &mut Draw) -> GPos {
 
 #[test]
 fn made_up_shots_fly_on_the_gpu_as_they_do_on_the_processor() {
-    let maps = ["arena-21", "columns-21", "pillars-21"];
-    let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/../../models/pv/{m}.json", env!("CARGO_MANIFEST_DIR")))).unwrap().widened());
-    let engines = maps.map(Engine::shipped);
-    let how = FlowHow::with_room(40_000);
-    let parts = (0..3).map(|m| (&nets[m], Tables::new(&engines[m], true).unwrap())).collect();
-    let mut chip = match open(parts, &how, N, false, &NEVER) {
+    let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
+    let parts = (0..3).map(|m| (&nets[m], tables(&engines[m]))).collect();
+    let mut chip = match open(parts, &Room::new(40_000), N, &NEVER) {
         Ok(chip) => Some(chip),
         Err(why) => {
             println!("nothing to check on this machine: {why}");
@@ -69,8 +67,8 @@ fn made_up_shots_fly_on_the_gpu_as_they_do_on_the_processor() {
         }
     };
     let (mut draw, mut wrong) = (Draw(0x9e37_79b9_7f4a_7c15), 0);
-    for (m, map) in maps.iter().enumerate() {
-        let mut t = Tables::new(&engines[m], true).unwrap();
+    for (m, map) in MAPS.iter().enumerate() {
+        let mut t = tables(&engines[m]);
         let from: Vec<GPos> = (0..N).map(|_| made_up(&mut t, &engines[m], &mut draw)).collect();
         // (nobody does anything, and one of them walks)
         let codes: Vec<[u32; 2]> = (0..N).map(|i| [0, if i % 4 == 0 { 2 + draw.below(8) as u32 } else { 0 }]).collect();
@@ -81,7 +79,7 @@ fn made_up_shots_fly_on_the_gpu_as_they_do_on_the_processor() {
         assert!(bounced > N / 20);
         let Some(chip) = &mut chip else { continue };
         chip.turn_to(m);
-        chip.tree().1[..N].copy_from_slice(&from);
+        chip.store().0[..N].copy_from_slice(&from);
         for (i, a) in chip.asks(0)[..N].iter_mut().enumerate() {
             *a = GAsk { id: (N + i) as u32, from: i as u32, code: codes[i] };
         }
@@ -89,10 +87,10 @@ fn made_up_shots_fly_on_the_gpu_as_they_do_on_the_processor() {
         let mut seen: Vec<Option<GPos>> = vec![None; N];
         for _ in 0..ROUNDS {
             chip.clear();
-            chip.tree().1[N..2 * N].fill(GPos::default());
+            chip.store().0[N..2 * N].fill(GPos::default());
             chip.start(0, N);
             assert_eq!(chip.done(0, PATIENT), Ok(true));
-            for (i, got) in chip.tree().1[N..2 * N].iter().enumerate() {
+            for (i, got) in chip.store().0[N..2 * N].iter().enumerate() {
                 if *got != want[i] {
                     off[i] += 1;
                     seen[i] = Some(*got);

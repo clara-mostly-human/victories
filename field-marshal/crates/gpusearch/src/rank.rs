@@ -156,14 +156,3 @@ fn this_thread() -> usize { 0 }
 fn put_first(_thread: usize) -> usize { 0 }
 #[cfg(not(target_os = "macos"))]
 fn put_back(_first: usize) {}
-
-/// The same for the two threads of the Neural Engine's queues that are opened from now on (`nine.m`). They mostly wait for the chip.
-pub fn spare_helpers(leaves: Leaves) {
-    #[cfg(gpusearch)]
-    unsafe {
-        extern "C" { fn gm_nine_spare(leaves: u32); }
-        gm_nine_spare(leaves);
-    }
-    #[cfg(not(gpusearch))]
-    let _ = leaves;
-}

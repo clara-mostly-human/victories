@@ -64,7 +64,7 @@ pub fn files(root: &Path, since_ms: i64) -> Vec<PathBuf> {
     all
 }
 
-/// Lines a search can keep at most (`tree_pv_flow_nodes`: its store has room for so many positions, and keeps a part of them). A
+/// Lines a search can keep at most (its store has room for so many positions, and keeps a part of them). A
 /// fight that stands still would pile them up without an end here.
 const MOST_KEPT: f64 = 1e6;
 

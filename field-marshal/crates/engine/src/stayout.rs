@@ -298,7 +298,6 @@ mod tests {
     use super::*;
     use crate::RawTurn;
     use crate::movemap::{position, turn_of};
-    use crate::pvsearch::{hold_root, Act};
 
     /// On columns: a move is sure exactly where every reply leads to a position of the set again,
     /// and a slower other never makes a sure move unsure.
@@ -362,19 +361,5 @@ mod tests {
             }
         }
         assert!(held > 3);
-    }
-
-    #[test]
-    fn a_held_root_keeps_its_share() {
-        let list = |l: &[(usize, f32)]| l.iter().map(|(g, p)| Act::of(turn_of(*g).pack().unwrap(), *p, 0, 0.0)).collect::<Vec<_>>();
-        let mut acts = [list(&[(0, 0.5), (3, 0.3), (9, 0.2)]), list(&[(0, 1.0)])];
-        for _ in 0..2 {
-            hold_root(&mut acts, &[1 | 1 << 9, 0]);
-            assert!((acts[0][0].prior - 0.5 / 0.7).abs() < 1e-6 && (acts[0][2].prior - 0.2 / 0.7).abs() < 1e-6 && acts[0][1].prior < -1e6);
-        }
-        // no turn left: nothing is ruled out
-        let mut acts = [list(&[(0, 0.6), (3, 0.4)]), list(&[(0, 1.0)])];
-        hold_root(&mut acts, &[1 << 5, 0]);
-        assert_eq!((acts[0][0].prior, acts[0][1].prior), (0.6, 0.4));
     }
 }

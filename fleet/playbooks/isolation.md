@@ -1,3 +1,6 @@
+**Of the bots before the one search**, for the builds that are on the ladder now; it goes with them. A bot of the one search has `gpu.json` or `engine.json`:
+where its networks are and what works them out, nothing else.
+
 # The scout with the isolation networks on columns and pillars
 
 spy-master's version 11 (`eb086ebae`, live since Dec 22) with these additions, each off unless the playbook turns it on. The crate of the GPU

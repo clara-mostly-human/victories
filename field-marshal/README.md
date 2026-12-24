@@ -1,33 +1,29 @@
 # field-marshal
 
-The main bot: a Rust workspace built around an exact native port of the Victris Arena game
-engine. The same engine code will track the live match, simulate candidate ticks for the
-search, and stand behind the offline tests.
-
-Status (17 November 2026): steps 1 and 2 of the build order are built and tested locally. The
-engine is ported and proven against the official one; the client, state tracker and a safe
-heuristic play full games over a real WebSocket against local opponents. Nothing here has
-connected to the ladder yet: that needs a registered bot and Mike's go-ahead.
+The bots' program: a Rust workspace around an exact native port of the Victris Arena game engine. The same engine follows the live match, plays the
+search's lines and stands behind the tests.
 
 ## Layout
 
 ```
 field-marshal/
-  crates/engine/        victris-engine: the engine port and the observation rules (library, no I/O)
-  crates/conformance/   conformance: replay verifier and benchmark (binary + tests)
-  crates/bot/           marshal: state tracker, policy, session and the ladder client;
-                        arena: two playbooks against each other, Rust only
-  crates/forest/        victris-forest: many small search trees at once on a Mac's GPU, for training games
-  tools/fuzz-oracle.mjs random games played by the OFFICIAL engine, for the verifier
-  tools/gauntlet.ts     local ladder: plays marshal over a WebSocket against local opponents
-  tools/grow-corpus.py  downloads public ladder replays into ../replays/corpus
-  tools/fetch-engine-src.sh  re-download the official TypeScript source for reference
-  playbooks/default.json     which playbook to use against which opponent
+  crates/engine/        victris-engine: the engine port, what a fighter is told each tick, the inputs of the networks, which turns are offered. No I/O
+  crates/gpusearch/     victris-gpusearch: the search: one tree, its new positions worked out in batches by the GPU, the Neural Engine or the processor
+  crates/bot/           marshal: the ladder bot: what it knows (`tracker`), what it plays (`mind`), its conversation with the ladder (`session`)
+  crates/forest/        victris-forest: many small trees at once on a Mac's GPU, for training games
+  crates/exact/         victris-exact: exact play over the next few ticks, to hold a search's choices against
+  crates/fleet/         fleet: runs the bots, builds releases, the speed test and the play test (../fleet/README.md)
+  crates/conformance/   conformance: replay verifier and benchmark, and programs that count things in replays
+  playbooks/default.json     the file of a bot that has none of its own
   versions/             the version each bot queues as (versions/<bot>, else versions/default)
-  run.sh                run one bot on the ladder: ./run.sh <bot-name>
+  tools/check-mac.sh    the tests that need a real chip
+  tools/fuzz-oracle.mjs random games played by the OFFICIAL engine, for the verifier
+  tools/grow-corpus.py  downloads public ladder replays into ../replays/corpus
+  tools/fetch-engine-src.sh  downloads the official TypeScript source again, for reference
 ```
 
-Planned next: `crates/search` (simultaneous-move search, shared by every bot).
+`playbooks/flagship.json`, `tools/live.sh`, `tools/release.sh` and `../fleet/playbooks/*.json` other than `gpu.json` and `engine.json` belong to the
+builds that are on the ladder now, which read them from this checkout. They go when those builds do.
 
 ## The engine port
 
@@ -107,111 +103,44 @@ is the obvious next gain if the search needs it.
 
 ## The bot
 
-`marshal` is one process per bot. `Session` (crates/bot/src/session.rs) handles the protocol
-independently of the transport, so the path tested locally is the path used on the ladder.
+`marshal` is one process per bot. `Session` (`crates/bot/src/session.rs`) handles the protocol whatever carries it, so what is tested here is what plays on
+the ladder.
 
-- State tracker (`tracker.rs`). `hello` carries the seed, so the bot knows the whole starting
-  position. Each tick it tries every turn the opponent could have played, runs the exact engine,
-  and keeps the one whose predicted observation equals the real one. A tick where nothing fits
-  while the opponent is in view is a prediction mismatch: it is counted and logged with the
-  match id. What cannot be predicted is allowed for and taken from the observation: an
-  opponent's shot flying into view, and pads that were out of sight. Hidden even in view are the
-  opponent's step and weapon cooldowns; the tracker infers them from what it saw. Out of view,
-  it keeps the set of tiles the opponent could have reached.
-- Policy (`policy.rs`, default playbook matrix-1). A heuristic gives every turn its own merits:
-  staying in the zone, getting out of what is already in the air (planned over a frostburst's
-  whole fuse), keeping off walls a repulsor could reach, taking cheap pickups. With the opponent
-  in view the exchange is then solved as a matrix game: each of our turns against each movement
-  the opponent could make, played on the exact engine and four ticks on, solved by regret
-  matching. Out of view it takes the turn with the best worst case (the heuristic alone is
-  playbook safe-2). About 0.2 ms a tick, so nearly the whole clock is still unused.
-- Playbooks. Every number in the heuristic is a field of `Playbook`. `playbooks/default.json`
-  names a default and per-opponent overrides; the playbook is chosen from the opponent's name in
-  `hello` and written to the log with every match.
-- Safety. A panic in the tracker or policy costs one idle tick, never the match. Rules or a map
-  the engine cannot load put the match in safe mode (idle turns) with a loud log line. SIGTERM
-  finishes the current match and exits. The connection reconnects with backoff and resumes a
-  match in progress.
-- Logs. `../logs/<bot>/<bot>-<date>.jsonl`: one line per tick (turn, why, tracker status,
-  simulations, time, budget left) and one per match (opponent, playbook, result, damage by
-  source, think-time percentiles, tracking counts).
+**Its file** says where its networks are and what works them out, and nothing else. How it plays can't be set, and a word that isn't known stops the start:
 
-### Local results (`tools/gauntlet.ts`)
-
-The gauntlet runs the real binary over a real WebSocket, with the official simulator's match
-core as the server, and can attach the true state to every observation (`--truth`).
-
-| Opponent | safe-1 (first heuristic), 30 games each | safe-2 (tuned), 20 each | matrix-1 (search), 20 each |
-| --- | --- | --- | --- |
-| random (house) | 30 won, 0 lost | 20 won, 0 lost | 20 won, 0 lost |
-| ts-starter (house) | 28 won, 2 lost | 20 won, 0 lost | 20 won, 0 lost |
-| foot-soldier v1 | 28 won, 2 lost | 19 won, 1 lost | 20 won, 0 lost |
-| foot-soldier v2 (ranked 67th on the ladder) | 16 won, 13 lost, 1 drawn | 14 won, 5 lost, 1 drawn | 17 won, 3 lost |
-
-No timeouts, no refused frames, no rejected turn parts, no panics in any run. Decision time:
-median 0.1 to 0.2 ms, worst 6 ms.
-
-Tracking over the 120 safe-1 games: 37,082 ticks, zero prediction mismatches. The tracker's
-own fighter always equalled the truth. With the opponent in view the whole state equalled the
-truth except for what is hidden by design: the opponent's step and weapon cooldowns (wrong on
-about one tick in ten, after it comes back into view or fires out of sight), pads out of sight,
-and shots still out of sight.
-
-### The arena
-
-`arena` plays two playbooks against each other in Rust alone. Each side sees only what the
-ladder would send it (its observation and its visible events) and runs the same tracker and
-policy as the live bot. It plays about 200 games a second on 8 threads at the first settings,
-with zero tracker mismatches in 1,800 games (about a million observations).
-
-It already paid for itself: a sweep of 22 single-setting changes (1,200 games each) and two
-rounds of combining the winners produced safe-2, which beats safe-1 92% to 8% in the arena and
-carried over to the local opponents above. The biggest gains were dashing far less and not
-discounting a turn for what the opponent might do if it guessed our tile. Self-play can
-mislead, so every arena gain is confirmed against other bots before it ships.
-
-The first search, matrix-1, beats safe-2 92% to 8% over 600 arena games. Two results from
-building it need revisiting against stronger opponents: giving the opponent its attacks as
-options made the search far too timid (39% against safe-2 instead of 90%), and sampling from
-the mixed strategy did a little worse than always playing its most likely turn (84% against
-90%). Both are playbook switches (`model_attacks`, `sample`).
-
-```sh
-target/release/arena --pairs 300 --seed 1 --a candidate.json        # 1,800 games against the default
+```json
+{ "networks": "/a/folder/with/MAP.json", "on": "gpu" }
 ```
 
+`on` is `gpu`, `engine` (the Neural Engine and the slow cores) or `processor`. `link` may name another Mac that thinks for it.
+
+**What it knows** (`tracker.rs`). `hello` carries the seed, so the bot knows the whole starting position. Each tick it tries every turn the opponent could have
+played, runs the exact engine, and keeps the one whose observation is the one it got. What can't be known is allowed for: an opponent's shot flying into view,
+pads and hits out of sight. Out of sight it keeps where the opponent can be and how likely each place is (`victris_engine::unseen`).
+
+**What it plays** (`mind/`).
+
+- In sight, one search from the position as it is (`victris_gpusearch::lines`): a tree in which both sides choose at once, on one processor core, with the
+  network's values and move shares for each new position from the chip. It begins with the tree of the last turn.
+- Out of sight, the few likeliest places are searched one after the other, each for its part of the time, and our turns are pooled. The turns are priced by
+  Mike's rule for hidden turns too: track the opponent, explore, or stay out of the lines of blind shots (`dark.rs`, `victris_engine::seek`).
+- The last part of the time goes to the pairs of both sides' best turns, and the turn that is sent is drawn from the mix that an opponent who reads us can do
+  least against (`victris_engine::mixturn`).
+- Which turns are offered is the same for both sides and everywhere (`victris_engine::offers`): frost by the reach it has after the step, shots ahead of a
+  moving target, round corners and off walls, getting out of the way of a shot that is in sight.
+
+`victris_engine::plain` is the same search written the simplest way, one line at a time. The tests hold the fast one against it line for line.
+
+**Safety.** A panic in the tracker or the mind costs one idle turn, never the match. Rules or a map the engine can't load put the match in safe mode (idle
+turns) with a loud log line. SIGTERM finishes the match and exits. When a chip gives no answer, the processor searches on, and the chip is asked again after
+two seconds.
+
+**Logs.** `../logs/<bot>/<bot>-<date>.jsonl`: a line a tick (turn, why, what the tracker held, lines, time) and one a match.
+
+## Tests
+
 ```sh
-../foot-soldier/node_modules/.bin/tsx tools/gauntlet.ts --games 120 --seed 11 --truth --log-dir /tmp/glog
-cargo test --release -p marshal     # tracker regression on 8 recorded games
+cargo test --locked                         # everything that needs no chip; GitHub runs it on every pull request
+tools/check-mac.sh NETS [MODELS]            # what needs one, on the Mac that the release is for
+fleet speed FOLDER ..  /  fleet duel NEW OLD   # how fast, how good (../fleet/README.md)
 ```
-
-## Design: five bots, one library
-
-The ladder allows five bots per owner. All five run from this workspace:
-
-- One library, one binary. The engine (and later the search) is shared. `marshal` is started
-  once per bot name with its own token (`../bots/<name>`), version (`versions/<name>`) and log.
-  A crash or a bad experiment in one process cannot touch the others.
-- Playbooks pick the behaviour per opponent, as above. The flagship plays the proven playbook;
-  the other four take the experiments.
-- Coordination (not built yet). A small shared store on disk holds the test plan and results.
-  Whichever bot draws the target rival claims the next arm, balanced across maps and seats, and
-  writes the outcome back. The per-match log line already records opponent, playbook and result.
-- Cores. The M4 has four performance cores for up to five concurrent searches. The engine and
-  maps are immutable and shareable, and the state is a plain value; how to split the cores
-  between five processes is to be measured once the search exists.
-
-Registering, enrolling or retiring bots changes the ladder account and needs Mike's go-ahead.
-
-## Build order
-
-1. Engine port and conformance. Done. The replay corpus stands at 1,287: the ladder host began
-   refusing bulk downloads (HTTP 403) after about 700 files in one sitting, so growing it to
-   5,000 has to be a slow trickle (`tools/grow-corpus.py`), not a sweep.
-2. Client, state tracker and a safe heuristic. Built and tested locally. Left: 50 ladder games
-   with no timeouts and no prediction mismatches, which needs a registered bot.
-3. Matrix search, time manager and self-play arena. The arena and a first one-tick search exist.
-   Next: use the clock (the search takes 0.2 ms of a 600 ms allowance), which means deeper
-   lookahead and a time manager, and an opponent model that makes modelling attacks pay.
-4. Simultaneous-move MCTS, parallel search and tuned evaluation.
-5. Opponent models and the five-bot matchup-testing loop.

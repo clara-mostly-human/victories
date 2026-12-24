@@ -21,9 +21,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use victris_engine::dice::Rng;
 use victris_engine::events::{visible_events, Event};
-use victris_engine::geom::P;
+use victris_engine::geom::{add, DIR_VEC, P};
 use victris_engine::observe::View;
+use victris_engine::pvnet::turns;
 use victris_engine::turn::DirIn;
 use victris_engine::{shipped, Engine, RawTurn, State};
 
@@ -59,7 +61,8 @@ impl Side {
 /// A bot's process.
 struct Bot {
     child: Child,
-    to: ChildStdin,
+    /// None: it is told that nothing more comes
+    to: Option<ChildStdin>,
     from: Receiver<(Instant, String)>,
     /// whether it has answered a `hello` yet
     up: bool,
@@ -68,8 +71,14 @@ struct Bot {
 /// What a program gets for its first answer: on the ladder a bot is there only once it has started, which no match waits for.
 const STARTS: Duration = Duration::from_secs(60);
 
+/// How long a program may take to write the end of its log.
+const ENDS: Duration = Duration::from_secs(2);
+
 impl Drop for Bot {
     fn drop(&mut self) {
+        self.to = None;
+        let until = Instant::now() + ENDS;
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -88,12 +97,13 @@ impl Bot {
                 }
             }
         });
-        Ok(Bot { child, to, from, up: false })
+        Ok(Bot { child, to: Some(to), from, up: false })
     }
 
     fn send(&mut self, frame: &Value) {
-        let _ = writeln!(self.to, "{frame}");
-        let _ = self.to.flush();
+        let Some(to) = &mut self.to else { return };
+        let _ = writeln!(to, "{frame}");
+        let _ = to.flush();
     }
 
     /// Waits until it is ready for the match that `hello` told it of at `sent`.
@@ -330,6 +340,21 @@ pub fn lines(side: &Side) -> Vec<(String, f64)> {
 const TICKS: i32 = 60;
 const WAY: Duration = Duration::from_millis(100);
 
+/// What a fighter does in such a match: half of the time a step towards the other, else any turn there is.
+pub fn some_turn(e: &Engine, s: &State, x: usize, rng: &mut Rng) -> RawTurn {
+    let (at, to) = (s.fighters[x].pos, s.fighters[1 - x].pos);
+    let near = |d: u8| { let p = add(at, DIR_VEC[d as usize]); (p[0] - to[0]).pow(2) + (p[1] - to[1]).pow(2) };
+    let step = (0..8u8).filter(|d| !e.map.step_blocked(at, *d)).min_by_key(|d| near(*d));
+    match step {
+        Some(d) if rng.unit() < 0.5 => RawTurn::step(d),
+        _ => {
+            let mut all = Vec::new();
+            turns(e, s, x, &mut all);
+            all[rng.below(all.len())]
+        }
+    }
+}
+
 /// Lets one bot think through the same three matches as every other, alone, at the ladder's pace, and gives the new lines a
 /// move on each map. The turns of those matches are not the bot's own: it is told what was played (`played`), so every bot
 /// meets the same positions.
@@ -339,7 +364,7 @@ pub fn speed(side: &Side) -> Result<Vec<(String, f64)>, String> {
         let e = Engine::shipped(shipped::MAP_NAMES[map]);
         let limits = e.rules.limits.clone();
         let mut s: State = e.new_match(1);
-        let mut rng = 0x9e37_79b9_7f4a_7c15 + map as u64;
+        let mut rng = Rng::new(map as u64 + 1);
         bot.send(&hello(map, 1, 0, &format!("speed-{map}")));
         if !bot.ready(Instant::now(), limits.startup_ms) { return Err("the bot did not answer `hello`".into()); }
         let mut told = Vec::new();
@@ -350,7 +375,7 @@ pub fn speed(side: &Side) -> Result<Vec<(String, f64)>, String> {
             bot.send(&o);
             let tick = s.tick;
             bot.reply(Instant::now() + Duration::from_secs(10), |v| v["tick"] == tick).ok_or_else(|| format!("no turn for tick {tick} on {}", e.map.name))?;
-            let turns = [0, 1].map(|f| victris_engine::clone::clone_turn(&e, &s, f, &mut rng));
+            let turns = [0, 1].map(|f| some_turn(&e, &s, f, &mut rng));
             bot.send(&json!({ "type": "played", "tick": tick, "turn": turn(&e, &turns[0]) }));
             std::thread::sleep(WAY);
             let mut events = Vec::new();

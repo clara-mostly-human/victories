@@ -141,12 +141,6 @@ struct Places {
     at: Vec<u16>,
 }
 
-impl Places {
-    fn find(&self, m: &MoveMap, t: u16, w: usize) -> usize {
-        self.at[m.place(t) * m.n_waits() + w] as usize
-    }
-}
-
 /// The feet of one fighter `ticks` ahead. `held`: the ticks it can do nothing in.
 fn ahead(m: &MoveMap, tile: u16, wait: usize, held: usize, ticks: usize) -> Vec<Places> {
     let empty = || Places { list: Vec::new(), at: vec![u16::MAX; m.tiles.len() * m.n_waits()] };

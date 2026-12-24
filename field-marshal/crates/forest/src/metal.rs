@@ -137,8 +137,8 @@ impl Nets for Weights {
     }
 }
 
-/// A forest on the GPU. The numbers are the search's own (`PvConfig::c`, `fpu`, `even`).
-pub fn open(how: How, mut tables: Tables, c: f32, fpu: f32, even: f32) -> Result<Arc<Forest>, String> {
+/// A forest on the GPU.
+pub fn open(how: How, mut tables: Tables) -> Result<Arc<Forest>, String> {
     tables.told = true;
     let src = CString::new(KERNELS.replace("FOREST_DEFINES", &format!("#define NETS {NETS}\n#define NV {VIEWS}\n#define ROWS {}", tables.n_rows()))).unwrap();
     let names: Vec<CString> = STEPS.iter().map(|s| CString::new(s.0).unwrap()).collect();
@@ -182,7 +182,7 @@ pub fn open(how: How, mut tables: Tables, c: f32, fpu: f32, even: f32) -> Result
     }
     let shared = Shared { store: ptr(store) as *mut u8, trees: ptr(trees) as *mut FTree };
     let nets = Weights { tables: tables.clone(), at };
-    Ok(Forest::open(how, tables, shared, chips, Box::new(nets), c, fpu, even))
+    Ok(Forest::open(how, tables, shared, chips, Box::new(nets)))
 }
 /// Whether this machine has a GPU that this runs on.
 pub fn there() -> bool { cfg!(target_os = "macos") }

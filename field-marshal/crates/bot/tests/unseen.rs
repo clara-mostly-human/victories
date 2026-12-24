@@ -1,4 +1,4 @@
-//! `Tracker::unseen_deeds`: what the tracker makes of an opponent that comes into view.
+//! What the tracker makes of an opponent that comes into view.
 
 use marshal::tracker::{Sync, Tracker};
 use serde_json::Value;
@@ -15,7 +15,6 @@ const E: u8 = 2;
 /// when it first sees the other, and the tracker.
 fn until_seen(e: &Engine, from: i32, steps: [&[u8]; 2]) -> (State, Tracker) {
     let mut t = Tracker::for_engine(e.clone(), 0, 1);
-    t.unseen_deeds = true;
     let mut s = e.new_match(1);
     let (mut events, mut last, mut next) = (Vec::new(), None, [0usize; 2]);
     loop {
@@ -56,7 +55,6 @@ fn a_first_sighting_at_full_hp_takes_no_health_pads() {
 fn a_first_sighting_from_a_corner_takes_no_pads() {
     let e = Engine::shipped("columns-21");
     let mut t = Tracker::for_engine(e.clone(), 0, 7);
-    t.unseen_deeds = true;
     let mut s = e.new_match(7);
     // all four pads out of sight, none taken; at tick 40 the other comes into view
     (s.fighters[0].pos, s.fighters[1].pos) = ([1, 19], [19, 1]);
@@ -70,7 +68,7 @@ fn a_first_sighting_from_a_corner_takes_no_pads() {
     assert!((0..4).all(|i| b.pads[i].available == s.pads[i].available));
 }
 
-/// `healing`: the other, hurt, steps onto a health pad and out of our sight with the same step. The pad must not be believed
+/// The other, hurt, steps onto a health pad and out of our sight with the same step. The pad must not be believed
 /// used up with nothing gained from it; and when we see the pad empty, it has healed.
 #[test]
 fn what_a_pad_gives_out_of_sight_is_not_lost() {
@@ -86,7 +84,6 @@ fn what_a_pad_gives_out_of_sight_is_not_lost() {
             .find_map(|f| floor.iter().find(|m| sees(**m, f) && !sees(**m, pad)).map(|m| (f, *m))) else { continue };
         let onto = (0..8u8).find(|d| add(from, DIR_VEC[*d as usize]) == pad).unwrap();
         let mut t = Tracker::for_engine(e.clone(), 0, 3);
-        (t.unseen_deeds, t.healing) = (true, true);
         let mut s = e.new_match(3);
         while s.tick < 40 {
             t.observe(&View::from_state(&e, &s, 0), &[], Some(RawTurn::IDLE));
@@ -123,34 +120,31 @@ fn a_shot_heard_but_not_seen_flies_on() {
     const SW: u8 = 5;
     let e = Engine::shipped("pillars-21");
     let gun = e.rules.attack_index("ranged").unwrap();
-    for heard in [false, true] {
-        let mut t = Tracker::for_engine(e.clone(), 1, 7);
-        t.heard_shot = heard;
-        let mut s = e.new_match(7);
-        s.fighters[0].pos = [11, 12];
-        s.fighters[1].pos = [9, 8];
-        let (mut events, mut last, mut found) = (Vec::new(), None, Vec::new());
-        let plan = [
-            [RawTurn::step(SW).with_attack(gun, [9, 8]), RawTurn::step(S)],
-            [RawTurn::IDLE; 2],
-        ];
-        for k in 0..=plan.len() {
-            let view = View::from_state(&e, &s, 1);
-            let told: Vec<Value> = visible_events(&e, &s, 1, &events).iter().map(|v| v.to_json(&e)).collect();
-            found.push(t.observe(&view, &told, last));
-            if k == 1 {
-                assert!(view.enemy.is_some() && view.projectiles.is_empty(), "the shot is to be out of sight");
-                assert_eq!(t.belief.unwrap().projectiles(), if heard { s.projectiles() } else { &[] });
-            }
-            if let Some(turns) = plan.get(k) {
-                last = Some(turns[1]);
-                e.step_events(&mut s, turns, &mut events);
-            }
+    let mut t = Tracker::for_engine(e.clone(), 1, 7);
+    let mut s = e.new_match(7);
+    s.fighters[0].pos = [11, 12];
+    s.fighters[1].pos = [9, 8];
+    let (mut events, mut last, mut found) = (Vec::new(), None, Vec::new());
+    let plan = [
+        [RawTurn::step(SW).with_attack(gun, [9, 8]), RawTurn::step(S)],
+        [RawTurn::IDLE; 2],
+    ];
+    for k in 0..=plan.len() {
+        let view = View::from_state(&e, &s, 1);
+        let told: Vec<Value> = visible_events(&e, &s, 1, &events).iter().map(|v| v.to_json(&e)).collect();
+        found.push(t.observe(&view, &told, last));
+        if k == 1 {
+            assert!(view.enemy.is_some() && view.projectiles.is_empty(), "the shot is to be out of sight");
+            assert_eq!(t.belief.unwrap().projectiles(), s.projectiles());
         }
-        assert!(s.fighters[1].hp < e.rules.max_hp, "the shot is to hit");
-        // (a hit is made out from the damage alone as well, but only once it has happened)
-        assert_eq!(found[2], if heard { Sync::Exact } else { Sync::Relaxed });
+        if let Some(turns) = plan.get(k) {
+            last = Some(turns[1]);
+            e.step_events(&mut s, turns, &mut events);
+        }
     }
+    assert!(s.fighters[1].hp < e.rules.max_hp, "the shot is to hit");
+    // (from the damage alone it would be made out too, but only once it has happened)
+    assert_eq!(found[2], Sync::Exact);
 }
 
 #[test]
@@ -159,7 +153,6 @@ fn a_shot_that_met_a_wall_tells_where_it_was_fired() {
     // the shot came into view when it had turned at that wall, and the bot still put the other a tile or two away
     let e = Engine::shipped("columns-21");
     let mut t = Tracker::for_engine(e.clone(), 0, 1);
-    t.shot_origin = true;
     let mut s = e.new_match(1);
     s.tick = 30;
     (s.fighters[0].pos, s.fighters[1].pos) = ([11, 9], [10, 12]);

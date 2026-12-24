@@ -1,4 +1,4 @@
-// The search's own functions for the processor: `gs.h` and the tree as C++.
+// The kernels' own functions for the processor: `gs.h` and a batch as C++.
 #pragma once
 #ifdef __APPLE__
 typedef unsigned long ulong;  // (macOS has uint and ushort but not this one)
@@ -19,8 +19,7 @@ typedef unsigned long ulong;  // (macOS has uint and ushort but not this one)
 #endif
 #include "gs.h"
 #define OUT 72
-#include "tree.h"
-#include "flow.h"
+#include "batch.h"
 typedef _Float16 half;
 // The shares of a list's first turns, for its answer.
 static inline void first_of(const GAct* list, uint len, ushort* first) {

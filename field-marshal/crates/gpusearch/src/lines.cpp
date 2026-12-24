@@ -17,12 +17,13 @@ void gs_lines_finish(Tree* t) {
     while (!t->walk.empty()) lines::walk(*t, 1);
     t->rules.waiting = most;
 }
-void gs_lines_unstop(Tree* t) { lines::unstop(*t); }
+// after the last answers: no line waits any more
+void gs_lines_end(Tree* t) { lines::end_stopped(*t, true); }
 // no more than so many lines, counted from the planting
 void gs_lines_goal(Tree* t, unsigned goal) { t->goal = goal; }
 unsigned gs_lines_wanted(const Tree* t) { return (unsigned)t->wanted.size(); }
 unsigned gs_lines_batch(Tree* t, GAsk* out, unsigned most) { return lines::batch(*t, out, most); }
-void gs_lines_settle(Tree* t, const GAsk* asks, const GGot* got, unsigned n, bool values, bool lists) { lines::settle(*t, asks, got, n, values, lists); }
+bool gs_lines_settle(Tree* t, const GAsk* asks, const GGot* got, unsigned n, bool values, bool lists) { return lines::settle(*t, asks, got, n, values, lists); }
 bool gs_lines_full(const Tree* t) { return lines::full(*t); }
 void gs_lines_told(const Tree* t, lines::Told* out, unsigned* positions, unsigned* waiting) {
     *out = t->told;

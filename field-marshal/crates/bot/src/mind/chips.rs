@@ -4,11 +4,10 @@ use super::Tree;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::PvConfig;
 use victris_engine::shipped::MAP_NAMES;
 use victris_engine::Engine;
+use victris_gpusearch::chip::{self, Chip, Room};
 use victris_gpusearch::cores::{self, Cores, Nets};
-use victris_gpusearch::flow::{self, Chip, FlowHow};
 use victris_gpusearch::lines::{Lines, Rules};
 use victris_gpusearch::{rank, Tables};
 
@@ -38,7 +37,8 @@ static SILENT: AtomicBool = AtomicBool::new(false);
 
 /// A tree with nothing in it yet, the maps it can be planted on, and how many batches it has out at once.
 pub struct Opened {
-    pub(super) maps: Vec<String>,
+    /// one for each of the maps
+    pub(super) nets: Vec<PvNet>,
     pub(super) tree: Tree,
     pub(super) out: usize,
     pub(super) leaves: rank::Leaves,
@@ -59,15 +59,15 @@ pub(super) fn opened(networks: &Path, on: On, positions: u32, silent: &'static A
     if nets.is_empty() { return Err(format!("no network in {}", networks.display())); }
     let parts = nets.iter().map(|n| Ok((n, Tables::new(&Engine::shipped(&n.map), true)?))).collect::<Result<Vec<_>, String>>()?;
     let (known, out) = match on { On::Gpu => (KNOWN, 2), On::Engine => (KNOWN, 4), On::Processor(_) => (0, 2) };
-    let how = FlowHow { most: WAITING, known, ..FlowHow::with_room(positions) };
+    let room = Room { known, ..Room::new(positions) };
     let chip: Box<dyn Chip + Send> = match on {
-        On::Gpu => flow::open(parts, &how, BATCH, false, silent)?,
-        On::Engine => Box::new(cores::open(parts, &how, networks, HANDS, LEAVES, silent)?),
+        On::Gpu => chip::open(parts, &room, BATCH, silent)?,
+        On::Engine => Box::new(cores::open(parts, &room, networks, HANDS, LEAVES, silent)?),
         On::Processor(threads) => {
             let read = Nets::new(&nets, SMALL);
-            Box::new(Cores::new(parts, &how, SMALL, Box::new(read), threads, 0)?.silent_while(silent))
+            Box::new(Cores::new(parts, &room, SMALL, Box::new(read), threads, 0)?.silent_while(silent))
         }
     };
-    let tree = Lines::new(chip, &Rules::new(&PvConfig::default(), WAITING, how.max_nodes, how.max_acts));
-    Ok(Opened { maps: nets.iter().map(|n| n.map.clone()).collect(), tree, out, leaves: if on == On::Engine { LEAVES } else { 0 } })
+    let tree = Lines::new(chip, &Rules::new(WAITING, room.positions, room.turns));
+    Ok(Opened { nets, tree, out, leaves: if on == On::Engine { LEAVES } else { 0 } })
 }

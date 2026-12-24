@@ -9,7 +9,7 @@ use victris_engine::Engine;
 fn a_waiting_frame_thinks_less_and_a_stale_one_not_at_all() {
     let t = Tracker::for_engine(Engine::shipped("columns-21"), 0, 1);
     let full = t.think_cap_ms(450);
-    assert_eq!(full, 450, "the cap at the start of a match is the playbook's think time");
+    assert_eq!(full, 450, "the cap at the start of a match is the time it is to think for");
     t.note_frame_wait(200);
     assert_eq!(t.think_cap_ms(450), 250);
     t.note_frame_wait(440);

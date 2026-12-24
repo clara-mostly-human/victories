@@ -1,8 +1,9 @@
-//! `pvsearch::ways_past`: which ways of using its feet get a fighter past the shots it sees, against the engine played out.
+//! `dodge::ways_past`: which ways of using its feet get a fighter past the shots it sees, against the engine played out.
 
+use victris_engine::dice::Rng;
+use victris_engine::dodge::{feet, ways_out, ways_past};
 use victris_engine::events::Event;
 use victris_engine::observe::can_see;
-use victris_engine::pvsearch::{feet, ways_out, ways_past, Rng};
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
 

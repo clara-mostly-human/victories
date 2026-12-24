@@ -4,15 +4,15 @@
 //! a part in two thousand, which is what half precision does to a number.
 
 use std::sync::{Arc, Mutex, MutexGuard};
-use victris_engine::pvnet::{turns_full, PvNet};
-use victris_engine::pvsearch::{aims_of, lead_turns, widen, Act, Onward, PvConfig, Rng};
+use victris_engine::dice::Rng;
+use victris_engine::offers::{lead_turns, widen, Act, Offers, Onward, LEAD_AT};
+use victris_engine::pvnet::{turns, PvNet};
 use victris_engine::state::Since;
 use victris_engine::{Engine, RawTurn, State};
 use victris_forest::forest::{alone, Forest, How, Mind, Tree};
 use victris_forest::open;
-use victris_gpusearch::flow::{FlowHow, Lead, Slow};
-use victris_gpusearch::lines::{Lines, Rules};
-use victris_gpusearch::tree::GAct;
+use victris_gpusearch::chip::{GAct, Room, Slow};
+use victris_gpusearch::lines::{Lead, Lines, Rules};
 use victris_gpusearch::{GAims, Tables};
 
 /// The folder with 512x256 networks as MAP.json, for a Mac: the trees are on its GPU then. Without it they are on the processor, and the networks small ones.
@@ -28,13 +28,13 @@ fn nearly(net: &PvNet) -> PvNet {
     near.widened()
 }
 /// As the training games are searched.
-fn config(map: &str) -> PvConfig {
+fn offers_of(map: &str) -> Offers {
     let wide = map != "arena-21";
-    PvConfig { even_root: 0.25, lead_at: 256, lanes: true, corner: [if wide { 3 } else { 0 }; 2], reach: true, whole: true, dodge: wide, dodge_into: wide, ..PvConfig::default() }
+    Offers { even_root: 0.25, corner: wide, dodge: wide, dodge_into: wide, ..Offers::default() }
 }
-fn forest(e: &Engine, cfg: &PvConfig, most: usize, lines: usize) -> Arc<Forest> {
+fn forest(e: &Engine, most: usize, lines: usize) -> Arc<Forest> {
     let how = How { store: 1 << 28, trees: 64, streams: 2, lines, most, ring: 1 << 16, ..How::default() };
-    if nets().is_some() { open(how, e, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(e, true).unwrap(), cfg.c, cfg.fpu, cfg.even) }
+    if nets().is_some() { open(how, e).unwrap() } else { alone(how, Tables::new(e, true).unwrap()) }
 }
 
 /// On a Mac one test at a time: each has a store and networks of its own on the chip, and all eight together take more memory than a Mac that also does other
@@ -57,23 +57,22 @@ fn apart(a: &Root, b: &Root) -> f64 {
 
 /// The live search's loop, one line at a time.
 type Live<'a> = Lines<Slow<'a>>;
-fn live<'a>(e: &Engine, net: &'a PvNet, cfg: &PvConfig) -> Live<'a> {
-    let how = FlowHow { most: 1, even: cfg.even, kids: 0, ..FlowHow::with_room(60_000) };
-    Lines::new(Slow::new(vec![(net, Tables::new(e, true).unwrap())], &how, 16, 1), &Rules::new(cfg, 1, how.max_nodes, how.max_acts))
+fn live<'a>(e: &Engine, net: &'a PvNet) -> Live<'a> {
+    let room = Room::new(60_000);
+    Lines::new(Slow::new(vec![(net, Tables::new(e, true).unwrap())], &room, 16, 1), &Rules::new(1, room.positions, room.turns))
 }
 fn live_root(l: &Live) -> Root { l.root().map(|l| l.iter().map(|a| (a.0, a.1)).collect()) }
 
-/// A search in the forest, with what the live one has around its loop.
-struct Search<'a> { e: &'a Engine, cfg: PvConfig, tree: Tree }
+/// A search in the forest, with what the live one has around its loop. `lead`: shots ahead of a moving target come at 256 lines, 512 and so on.
+struct Search<'a> { e: &'a Engine, net: &'a PvNet, offers: Offers, lead: bool, tree: Tree }
 impl<'a> Search<'a> {
     /// The root as `lines` has it: its lists with their shares, and its value.
-    fn new(e: &'a Engine, mind: &Arc<Mind>, stream: usize, net: &PvNet, cfg: &PvConfig, s: &State) -> Search<'a> {
-        let mut l = live(e, net, cfg);
-        l.plant(0, s, cfg).unwrap();
-        let (tiles, corner) = aims_of(cfg, s);
+    fn new(e: &'a Engine, mind: &Arc<Mind>, stream: usize, net: &'a PvNet, offers: &Offers, lead: bool, s: &State) -> Search<'a> {
+        let mut l = live(e, net);
+        l.plant(0, s, offers).unwrap();
         let acts = l.root_lists().map(told);
-        let tree = mind.plot(stream).plant(s, GAims::new(&tiles, corner), l.at(0).v, [&acts[0], &acts[1]], 1000).unwrap();
-        Search { e, cfg: cfg.clone(), tree }
+        let tree = mind.plot(stream).plant(s, GAims::new(&[[None; 3]; 2], [offers.bits(); 2]), l.at(0).v, [&acts[0], &acts[1]], 1000).unwrap();
+        Search { e, net, offers: *offers, lead, tree }
     }
     fn lists(&self) -> [Vec<Act>; 2] { self.tree.root().3.map(|l| l.iter().map(|a| Act::of(a.code, a.prior, a.n, a.w)).collect()) }
     fn edit(&mut self, change: impl FnOnce(&mut [Vec<Act>; 2])) {
@@ -82,19 +81,19 @@ impl<'a> Search<'a> {
         let l = l.map(told);
         self.tree.relist([&l[0], &l[1]]);
     }
-    /// `lines` more; shots ahead come at 256 lines, 512 and so on.
+    /// `lines` more.
     fn run(&mut self, s: &State, lines: u32) {
         let (mut onward, mut led) = (Onward::default(), 0);
         let stop = self.tree.root().0 + lines;
         loop {
             let n = self.tree.root().0;
-            if self.cfg.lead_at > 0 && n >= self.cfg.lead_at && (led == 0 || n >= 2 * led) {
+            if self.lead && n >= LEAD_AT && (led == 0 || n >= 2 * led) {
                 led = n;
-                let (e, cfg) = (self.e, self.cfg.clone());
-                self.edit(|l| lead_turns(e, None, &cfg, s, l, &mut onward));
+                let (e, net, offers) = (self.e, self.net, self.offers);
+                self.edit(|l| lead_turns(e, net, &offers, s, l, &mut onward));
             }
             if n >= stop { break; }
-            let next = if self.cfg.lead_at == 0 { stop } else if led == 0 { self.cfg.lead_at } else { 2 * led };
+            let next = if !self.lead { stop } else if led == 0 { LEAD_AT } else { 2 * led };
             self.tree.send(next.min(stop));
             self.tree.wait();
         }
@@ -106,8 +105,8 @@ impl<'a> Search<'a> {
     /// The turns are played.
     fn advance(&mut self, turns: &[RawTurn; 2]) -> bool {
         if !self.place(turns).is_some_and(|pair| self.tree.step(pair, 1000)) { return false; }
-        let (even, wide) = (self.cfg.even, self.cfg.even_root);
-        self.edit(|l| widen(l, even, wide));
+        let wide = self.offers.even_root;
+        self.edit(|l| widen(l, wide));
         true
     }
     fn root(&self) -> Root { self.lists().map(|l| l.iter().map(|a| (a.turn(), a.n)).collect()) }
@@ -123,7 +122,7 @@ fn positions(e: &Engine, games: std::ops::Range<i64>, every: usize) -> Vec<State
         if g % 3 > 0 { s.since = Since::new(g as usize % 2); }
         for t in 0..40 {
             if t % every == every / 2 { all.push(s); }
-            let pair = [0, 1].map(|x| { turns_full(e, &s, x, &[None; 3], 0, &mut buf); buf[rng.below(buf.len())] });
+            let pair = [0, 1].map(|x| { turns(e, &s, x, &mut buf); buf[rng.below(buf.len())] });
             e.step(&mut s, &pair);
             if s.result.is_some() { break; }
         }
@@ -134,18 +133,18 @@ fn positions(e: &Engine, games: std::ops::Range<i64>, every: usize) -> Vec<State
 /// The same lines as `lines`: from a new tree, and from the one that the next tick goes on with.
 fn the_same_lines(map: &str) {
     let _one = one_at_a_time();
-    let (e, net, cfg, lines) = (Engine::shipped(map), net_of(map), config(map), 900);
+    let (e, net, offers, lines) = (Engine::shipped(map), net_of(map), offers_of(map), 900);
     let near = nearly(&net);
-    let f = forest(&e, &cfg, 1, 256);
+    let f = forest(&e, 1, 256);
     let mind = f.mind(&net).unwrap();
     let (mut all, mut kept, mut same, mut off, mut yard, mut worst) = (0, 0, [0; 2], 0.0, 0.0, 0f64);
     for (i, start) in positions(&e, 0..6, 10).into_iter().enumerate() {
         let mut s = start;
-        let mut theirs = [live(&e, &net, &cfg), live(&e, &near, &cfg)];
-        theirs.iter_mut().for_each(|l| l.plant(0, &s, &cfg).unwrap());
-        let mut ours = Search::new(&e, &mind, i, &net, &cfg, &s);
+        let mut theirs = [live(&e, &net), live(&e, &near)];
+        theirs.iter_mut().for_each(|l| l.plant(0, &s, &offers).unwrap());
+        let mut ours = Search::new(&e, &mind, i, &net, &offers, true, &s);
         for tick in 0..2 {
-            for l in &mut theirs { assert_eq!(l.run(lines, None, 1, Some(&Lead { e: &e, cfg: &cfg, root: &s, net: None })), Ok(lines)); }
+            for l in &mut theirs { assert_eq!(l.run(lines, None, 1, Some(&Lead { e: &e, offers: &offers, root: &s, net: &net })), Ok(lines)); }
             let had = ours.tree.root().0;
             ours.run(&s, lines);
             assert_eq!(ours.tree.root().0, had + lines, "{map} position {i} tick {tick}");
@@ -157,7 +156,7 @@ fn the_same_lines(map: &str) {
             assert!((ours.value() - theirs[0].value()).abs() < 0.05, "{map} position {i} tick {tick}: value {} and {} in `lines`", ours.value(), theirs[0].value());
             // (the turn may be a shot ahead that one of them has not)
             let pair = best(&want);
-            if tick > 0 || theirs.iter_mut().any(|l| !l.advance(&pair, &cfg)) || !ours.advance(&pair) { break; }
+            if tick > 0 || theirs.iter_mut().any(|l| !l.advance(&pair, &offers)) || !ours.advance(&pair) { break; }
             kept += 1;
             e.step(&mut s, &pair);
             if s.result.is_some() { break; }
@@ -181,19 +180,19 @@ fn the_same_lines_as_the_live_search_on_arena() { the_same_lines("arena-21"); }
 /// as nearly as the yardstick.
 fn pairs_get_their_lines(map: &str) {
     let _one = one_at_a_time();
-    let (e, net, cfg, lines) = (Engine::shipped(map), net_of(map), config(map), 900);
+    let (e, net, offers, lines) = (Engine::shipped(map), net_of(map), offers_of(map), 900);
     let near = nearly(&net);
-    let f = forest(&e, &cfg, 8, 256);
+    let f = forest(&e, 8, 256);
     let mind = f.mind(&net).unwrap();
     let (mut n, mut off, mut yard) = (0, 0.0, 0.0);
     for (i, s) in positions(&e, 0..4, 10).into_iter().enumerate() {
-        let mut theirs = [live(&e, &net, &cfg), live(&e, &near, &cfg)];
-        let lead = Lead { e: &e, cfg: &cfg, root: &s, net: None };
+        let mut theirs = [live(&e, &net), live(&e, &near)];
+        let lead = Lead { e: &e, offers: &offers, root: &s, net: &net };
         for l in &mut theirs {
-            l.plant(0, &s, &cfg).unwrap();
+            l.plant(0, &s, &offers).unwrap();
             assert_eq!(l.run(lines, None, 1, Some(&lead)), Ok(lines));
         }
-        let mut ours = Search::new(&e, &mind, i, &net, &cfg, &s);
+        let mut ours = Search::new(&e, &mind, i, &net, &offers, true, &s);
         ours.run(&s, lines);
         // the six likeliest turns of each against each other, as far as all three trees have them
         let roots = [live_root(&theirs[0]), live_root(&theirs[1]), ours.root()];
@@ -246,7 +245,7 @@ fn pairs_get_their_lines_on_arena() { pairs_get_their_lines("arena-21"); }
 fn networks_side_by_side() {
     let _one = one_at_a_time();
     let map = "pillars-21";
-    let (e, cfg, lines) = (Engine::shipped(map), PvConfig { lead_at: 0, ..config(map) }, 900);
+    let (e, offers, lines) = (Engine::shipped(map), offers_of(map), 900);
     let mut rng = Rng::new(11);
     let six: Vec<PvNet> = (0..6).map(|k| {
         let mut n = net_of(map);
@@ -254,7 +253,7 @@ fn networks_side_by_side() {
         n.widened()
     }).collect();
     let at = positions(&e, 0..8, 40);
-    let f = forest(&e, &cfg, 8, 1024);
+    let f = forest(&e, 8, 1024);
     // (with six networks new places are taken, and used again)
     let mut last: Option<Vec<_>> = None;
     for together in [true, false, true] {
@@ -262,7 +261,7 @@ fn networks_side_by_side() {
         let one = |i: usize| {
             let (s, k) = (&at[i / six.len()], i % six.len());
             let read = minds[k].plot(i).read(&[(*s, 0), (*s, 1)]).unwrap();
-            let mut a = Search::new(&e, &minds[k], i, &six[k], &cfg, s);
+            let mut a = Search::new(&e, &minds[k], i, &six[k], &offers, false, s);
             a.run(s, lines);
             (a.root(), a.value().to_bits(), read.concat().iter().map(|v| v.to_bits()).collect::<Vec<u32>>())
         };
@@ -302,14 +301,14 @@ fn swapped(s: &State) -> State {
 fn no_side_is_favored() {
     let _one = one_at_a_time();
     for map in ["arena-21", "columns-21", "pillars-21"] {
-        let (e, net, cfg) = (Engine::shipped(map), net_of(map), PvConfig { lead_at: 0, ..config(map) });
+        let (e, net, offers) = (Engine::shipped(map), net_of(map), offers_of(map));
         for most in [1, 8] {
-            let f = forest(&e, &cfg, most, 256);
+            let f = forest(&e, most, 256);
             let mind = f.mind(&net).unwrap();
             let (all, mut same, mut off) = (positions(&e, 0..6, 8), 0, 0.0);
             for (i, s) in all.iter().enumerate() {
                 let [a, b] = [*s, swapped(s)].map(|s| {
-                    let mut l = Search::new(&e, &mind, i, &net, &cfg, &s);
+                    let mut l = Search::new(&e, &mind, i, &net, &offers, false, &s);
                     l.run(&s, 1500);
                     (l.root(), l.value())
                 });

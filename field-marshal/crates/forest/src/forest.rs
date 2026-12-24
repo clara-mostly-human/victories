@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES};
 use victris_engine::State;
-use victris_gpusearch::tree::GAct;
+use victris_engine::offers::{EVEN, PULL, UNSEEN};
+use victris_gpusearch::chip::GAct;
 use victris_gpusearch::{GAims, GArea, GPos, GRules, GShot, RawTables, Tables, CAPIN, GF, LISTS, OUT};
 
 pub const LINES_MOST: usize = 8192;
@@ -182,11 +183,11 @@ struct Inbox { new: Mutex<Post>, more: Condvar }
 #[derive(Default)]
 pub struct Did { pub waves: AtomicU64, pub lines: AtomicU64, pub hands: AtomicU64, pub trees: AtomicU64, pub read: AtomicU64, pub had: AtomicU64, pub idle: AtomicU64, pub busy: AtomicU64, pub bad: AtomicU64, pub steps: Mutex<(u64, Vec<f64>)> }
 
-pub struct Forest { pub how: How, pub tables: Tables, even: f32, shared: Shared, room: Mutex<Room>, inbox: Vec<Arc<Inbox>>, pub did: Vec<Arc<Did>>, pub broke: Arc<AtomicBool>, pub full: AtomicU64, pub dropped: AtomicU64, pub steps: AtomicU64, fill: [AtomicU64; 7], nets: Box<dyn Nets>, taken: Mutex<Taken>, threads: Mutex<Vec<std::thread::JoinHandle<()>>> }
+pub struct Forest { pub how: How, pub tables: Tables, shared: Shared, room: Mutex<Room>, inbox: Vec<Arc<Inbox>>, pub did: Vec<Arc<Did>>, pub broke: Arc<AtomicBool>, pub full: AtomicU64, pub dropped: AtomicU64, pub steps: AtomicU64, fill: [AtomicU64; 7], nets: Box<dyn Nets>, taken: Mutex<Taken>, threads: Mutex<Vec<std::thread::JoinHandle<()>>> }
 
 impl Forest {
     /// `chips`: one a stream.
-    pub fn open(how: How, tables: Tables, shared: Shared, chips: Vec<Box<dyn Chip>>, nets: Box<dyn Nets>, c: f32, fpu: f32, even: f32) -> Arc<Forest> {
+    pub fn open(how: How, tables: Tables, shared: Shared, chips: Vec<Box<dyn Chip>>, nets: Box<dyn Nets>) -> Arc<Forest> {
         assert!(sizes_agree(), "a struct is laid out otherwise in C++");
         assert!(how.lines <= LINES_MOST && how.most >= 1 && how.ring.is_power_of_two() && how.ring >= 4 * LINES_MOST && chips.len() == how.streams);
         // (each network's rows begin at a whole tile)
@@ -198,10 +199,10 @@ impl Forest {
             let (box_, d, b) = (Arc::new(Inbox::default()), Arc::new(Did::default()), broke.clone());
             inbox.push(box_.clone());
             did.push(d.clone());
-            let ask = FAsk { c, fpu, even, share: how.share, ring: how.ring as u32, known_mask: how.ring as u32 - 1, ..FAsk::default() };
+            let ask = FAsk { c: PULL, fpu: UNSEEN, even: EVEN, share: how.share, ring: how.ring as u32, known_mask: how.ring as u32 - 1, ..FAsk::default() };
             threads.push(std::thread::Builder::new().name(format!("forest {i}")).spawn(move || run(how, ask, shared, chip, &box_, &d, &b)).unwrap());
         }
-        Arc::new(Forest { how, tables, even, shared, room: Mutex::new(Room { free: BTreeMap::from([(0, units)]), slots: (0..how.trees as u32).rev().collect(), left: units, least: units }), inbox, did, broke, full: AtomicU64::new(0), dropped: AtomicU64::new(0), steps: AtomicU64::new(0), fill: Default::default(), nets, taken: Mutex::new(Taken { places: vec![(false, 0); how.nets], ever: 0 }), threads: Mutex::new(threads) })
+        Arc::new(Forest { how, tables, shared, room: Mutex::new(Room { free: BTreeMap::from([(0, units)]), slots: (0..how.trees as u32).rev().collect(), left: units, least: units }), inbox, did, broke, full: AtomicU64::new(0), dropped: AtomicU64::new(0), steps: AtomicU64::new(0), fill: Default::default(), nets, taken: Mutex::new(Taken { places: vec![(false, 0); how.nets], ever: 0 }), threads: Mutex::new(threads) })
     }
     fn pack(&self, s: &State) -> Result<GPos, String> {
         let (g, far) = self.tables.packed(s)?;
@@ -499,7 +500,7 @@ impl Tree {
         all.iter().filter(|d| d.parent == 0 && d.state == 0).map(|d| (d.pair, (d.v + d.w) / (1 + d.n) as f32, 1 + d.n)).collect()
     }
     /// The position that this pair of turns leads to becomes the root, with all that is under it and room for `lines` more. Its lists are whole, with the shares that a
-    /// position further down has (`PvConfig::even`). false, and nothing changed: no two lines came there.
+    /// position further down has (`offers::EVEN`). false, and nothing changed: no two lines came there.
     pub fn step(&mut self, pair: u32, lines: u32) -> bool {
         unsafe {
             let all = std::slice::from_raw_parts(self.node(0), self.t.nodes as usize);
@@ -516,7 +517,7 @@ impl Tree {
                     return if d.more[x] == 0 { first.to_vec() } else { [first, std::slice::from_raw_parts(self.acts(d.more[x]), there(&d, x) - STEP)].concat() };
                 }
                 let (mut code, mut prior) = ([0; LISTS], [0.0; LISTS]);
-                let n = fo_list(&self.f.tables.raw(), self.pos(d.grown as usize - 1), x as u32, &self.t.aim, self.rows(id).add(x * ROW), self.f.even, code.as_mut_ptr(), prior.as_mut_ptr()) as usize;
+                let n = fo_list(&self.f.tables.raw(), self.pos(d.grown as usize - 1), x as u32, &self.t.aim, self.rows(id).add(x * ROW), EVEN, code.as_mut_ptr(), prior.as_mut_ptr()) as usize;
                 let mut l: Vec<GAct> = code[..n].iter().zip(prior).map(|(c, prior)| GAct { code: *c, prior, ..GAct::default() }).collect();
                 for a in first {
                     let to = l.iter_mut().find(|t| t.code == a.code).expect("a turn that is not on the list");
@@ -757,14 +758,14 @@ impl Chip for Alone {
     fn told(&self, place: usize, n: usize) -> Vec<u8> { unsafe { std::slice::from_raw_parts(self.answers[place].as_ptr() as *const u8, n * ROW) }.to_vec() }
     fn count(&self) -> FCount { unsafe { *self.at.count } }
 }
-/// A forest on the processor. The numbers are the search's own (`PvConfig::c`, `fpu`, `even`).
-pub fn alone(how: How, mut tables: Tables, c: f32, fpu: f32, even: f32) -> Arc<Forest> {
+/// A forest on the processor.
+pub fn alone(how: How, mut tables: Tables) -> Arc<Forest> {
     let nets: Known = Arc::new(Mutex::new(vec![None; how.nets]));
     tables.told = true;
     let store = vec![0u64; how.store / 8].leak().as_mut_ptr() as *mut u8;
     let trees = vec![FTree::default(); how.trees].leak().as_mut_ptr();
     let shared = Shared { store, trees };
     let chips = (0..how.streams).map(|_| Box::new(Alone::new(&tables, nets.clone(), shared, &how)) as Box<dyn Chip>).collect();
-    Forest::open(how, tables, shared, chips, Box::new(nets), c, fpu, even)
+    Forest::open(how, tables, shared, chips, Box::new(nets))
 }
 const _: () = assert!(TAIL == 80);

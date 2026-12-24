@@ -1,9 +1,10 @@
 //! The kernels' functions as C++ against the engine: every position after a turn, every input of the
 //! network and every list of turns, over whole games of drawn turns on each map.
 
+use victris_engine::dice::Rng;
+use victris_engine::dodge::{feet, ways_past};
 use victris_engine::geom::{chebyshev, DIR_VEC, P};
 use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, DODGE, IN, INTO};
-use victris_engine::pvsearch::{feet, ways_past, Rng};
 use victris_engine::state::Projectile;
 use victris_engine::{Engine, RawTurn};
 use victris_gpusearch::corenet::{half, whole};
@@ -114,7 +115,7 @@ fn as_the_engine(map: &str) {
                     assert!((a.prior - prior).abs() < 1e-6 && same && a.n == 0 && a.w == 0.0, "{map} game {g} tick {} fighter {f} turn {i}: {:?} v {:?} {prior}", s.tick, a, RawTurn::unpack(code));
                     other += (a.code != code) as usize;
                 }
-                // the shares as `pvsearch` works them out, the largest first
+                // the shares as `offers::read_by` works them out, the largest first
                 let kinds: Vec<usize> = lists[f].iter().map(class_of).collect();
                 let raw: Vec<f32> = kinds.iter().map(|k| out[f * OUT + 1 + k] - (kinds.iter().filter(|o| *o == k).count() as f32).ln()).collect();
                 let top = raw.iter().copied().fold(f32::MIN, f32::max);
@@ -200,7 +201,7 @@ fn shots_as_the_engine(map: &str) {
     assert!(bounces > 10_000);
 }
 
-/// A shot ahead of the other fighter that gets there off a wall aims at a point up to 30 tiles off the tile that the step leads to (`pvsearch`, `shot_aim_off_wall`).
+/// A shot ahead of the other fighter that gets there off a wall aims at a point up to 30 tiles off the tile that the step leads to (`offers::lead_turns`, `shot_aim_off_wall`).
 /// Where the other steps onto the same tile, both stay where they are, and the point may be 31 tiles off: the kernels have to know that direction too.
 #[test]
 fn a_stopped_step_shoots_as_in_the_engine() {
@@ -238,7 +239,7 @@ fn a_stopped_step_shoots_as_in_the_engine() {
 #[test]
 fn no_kernel_divides_a_whole_number_by_such_a_constant() {
     let mut bad = Vec::new();
-    for (file, text) in [("gs.h", include_str!("../src/gs.h")), ("net.metal", include_str!("../src/net.metal")), ("lists.metal", include_str!("../src/lists.metal")), ("tree.h", include_str!("../src/tree.h")), ("flow.metal", include_str!("../src/flow.metal"))] {
+    for (file, text) in [("gs.h", include_str!("../src/gs.h")), ("net.metal", include_str!("../src/net.metal")), ("lists.metal", include_str!("../src/lists.metal")), ("batch.h", include_str!("../src/batch.h")), ("batch.metal", include_str!("../src/batch.metal"))] {
         for (i, line) in text.lines().enumerate() {
             let code = line.split("//").next().unwrap();
             for (at, _) in code.match_indices(['/', '%']) {

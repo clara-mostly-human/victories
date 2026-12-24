@@ -394,7 +394,6 @@ void gs_cores_make(const CoresJob* j, unsigned from, unsigned to) {
             const GAsk& a = j->asks[i + k / 2];
             if (k % 2 == 0) {
                 if (a.from != NONE) step(c, j->pos[a.from], j->pos[a.id], a.code[0], a.code[1]);
-                j->got[i + k / 2].name = GName{0, 0};
                 j->got[i + k / 2].result = (uint)j->pos[a.id].result | (j->pos[a.id].flags != 0 ? 256u : 0u);
             }
             board_of(c, j->pos[a.id], (int)(k % 2), r[k]);

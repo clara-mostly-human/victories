@@ -1,6 +1,6 @@
 //! The last choice of a move as the game it is: both fighters choose at the same moment, so where the right turn hangs on the other's, one turn sent every
 //! time is a turn that can be read. The most searched turns of both sides are set against each other in a small table, the table is solved, and the turn is
-//! drawn from the solution (`Playbook::tree_pv_mix`).
+//! drawn from the solution.
 //!
 //! What sets this apart from the two forms that lost in November 2026 and were deleted: those left the search's own turn wherever another one
 //! came out ahead by a little, and a pair that few lines went through comes out ahead by a little as a rule, because the price of a spent dash or push shows
@@ -14,7 +14,6 @@
 //! turns, nor the best answer to one of ours. So once a mix is found, every turn of the other gets lines against it, and one that takes more than any in the
 //! table goes in (`choose`).
 
-use crate::pvsearch::outcome;
 use crate::state::State;
 use crate::turn::RawTurn;
 use crate::Engine;
@@ -168,7 +167,7 @@ fn ends(e: &Engine, root: &State, lists: &Lists, me: usize, i: usize, j: usize) 
     let (a, b) = if me == 0 { (i, j) } else { (j, i) };
     let mut s = *root;
     e.step(&mut s, &[lists[0][a].0, lists[1][b].0]);
-    outcome(&s).map(|v| if me == 0 { v } else { -v })
+    s.outcome().map(|v| if me == 0 { v } else { -v })
 }
 
 /// A search that takes more lines for pairs of the root's turns.
@@ -293,7 +292,7 @@ mod tests {
 
     #[test]
     fn neither_side_of_a_solved_table_can_do_better() {
-        let mut rng = crate::pvsearch::Rng::new(1);
+        let mut rng = crate::dice::Rng::new(1);
         for _ in 0..200 {
             let m: Vec<f32> = (0..54).map(|_| rng.unit() as f32 - 0.5).collect();
             let turned: Vec<f32> = (0..54).map(|k| -m[k % 6 * 9 + k / 6]).collect();

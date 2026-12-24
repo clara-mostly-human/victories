@@ -7,8 +7,25 @@ use victris_engine::map::PadKind;
 use victris_engine::observe::can_see;
 use victris_engine::replay::parse_replay;
 use victris_engine::events::Event;
-use victris_engine::geom::P;
-use victris_engine::goalmodel::dist_map;
+use victris_engine::geom::{add, DIR_VEC, P};
+use victris_engine::Engine;
+
+/// Steps from every tile to `target` (u16::MAX where it cannot be reached).
+fn dist_map(e: &Engine, target: P) -> Vec<u16> {
+    let idx = |p: P| (p[1] * e.map.w + p[0]) as usize;
+    let mut d = vec![u16::MAX; (e.map.w * e.map.h) as usize];
+    d[idx(target)] = 0;
+    let mut next = std::collections::VecDeque::from([target]);
+    while let Some(p) = next.pop_front() {
+        for dir in 0..8u8 {
+            let from = add(p, DIR_VEC[((dir + 4) % 8) as usize]);
+            if !e.map.in_bounds(from) || e.map.is_wall(from) || e.map.step_blocked(from, dir) || d[idx(from)] != u16::MAX { continue; }
+            d[idx(from)] = d[idx(p)] + 1;
+            next.push_back(from);
+        }
+    }
+    d
+}
 
 fn main() {
     let mut a: Vec<String> = std::env::args().skip(1).collect();

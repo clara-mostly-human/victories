@@ -3,12 +3,10 @@
 //! Once a minute it looks at the repository and the store and does the next thing due:
 //!
 //! 1. A new commit that changes how the bot plays (`BOT_PATHS`) is built into a release.
-//! 2. That candidate plays the live release in the arena gate (a child process, low
+//! 2. That candidate plays the live release (`fleet duel`, a child process, low
 //!    priority, under the load guard). A candidate with the same bot code as the live
 //!    release skips the gate.
 //! 3. A candidate that passes goes on the ladder with the canary bot.
-//!    Before the gate, the habits yardstick runs on each new build (our policy in the top
-//!    bots' positions), and the result is left in the release folder as `habits.txt`.
 //! 4. Its ladder evidence against the live release is worked out every ten minutes.
 //! 5. The scouts are kept on a fleet build of the commit the flagship runs, so experiments
 //!    always stand on the proven base. They are not moved while an experiment is running.
@@ -31,8 +29,6 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct Autopilot {
     gate: Option<(String, Child)>,
-    /// the habits yardstick running for a release
-    habits: Option<(String, Child)>,
     /// commits whose build failed, so a broken commit is tried once
     failed_builds: HashSet<String>,
     said: HashMap<String, String>,
@@ -131,24 +127,6 @@ impl Autopilot {
                     }
                 };
                 log_line(root, "PIPELINE", &text);
-            }
-        }
-
-        // The habits child, if one is running.
-        if let Some((id, child)) = self.habits.as_mut() {
-            if let Ok(Some(_)) = child.try_wait() {
-                let id = id.clone();
-                self.habits = None;
-                let path = data_dir(root).join("releases").join(&id).join("habits.txt");
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                let heads: Vec<&str> = text.lines().filter(|l| l.contains(" decisions with the opponent in sight")).collect();
-                if heads.is_empty() {
-                    // Leave a file behind so a broken run is not started again every minute.
-                    let _ = std::fs::write(&path, format!("{text}\n(the habits run produced no result)\n"));
-                    log_line(root, "PIPELINE", &format!("habits for {id} produced no result; see {}", path.display()));
-                } else {
-                    log_line(root, "PIPELINE", &format!("habits for {id} are in {}: {}", path.display(), heads.join("; ")));
-                }
             }
         }
 
@@ -276,42 +254,14 @@ impl Autopilot {
             }
         }
 
-        // The habits yardstick for the newest build that has the tool and no result yet:
-        // our policy in the top bots' positions. It runs before the gate, never beside it.
-        let builds = fleet_builds(&store);
-        if let Some(b) = builds.first() {
-            let dir = std::path::PathBuf::from(&b.path);
-            let out = dir.join("habits.txt");
-            let paused = crate::online::pause_file(root).exists();
-            if dir.join("habits").is_file() && !out.exists() && self.habits.is_none() && self.gate.is_none() && !paused && !cfg.habits_bots.is_empty() {
-                let script = r#"out="$1"; bin="$2"; corpus="$3"; shift 3; for b in "$@"; do /usr/sbin/taskpolicy -b /usr/bin/nice -n 15 "$bin" --bot "$b" --limit 60 --threads 2 "$corpus"; echo; done > "$out.part" 2>&1; mv "$out.part" "$out""#;
-                let child = Command::new("/bin/sh")
-                    .current_dir(root)
-                    .args(["-c", script, "habits"])
-                    .arg(&out)
-                    .arg(dir.join("habits"))
-                    .arg(root.join("replays").join("corpus"))
-                    .args(&cfg.habits_bots)
-                    .stdin(Stdio::null())
-                    .spawn();
-                match child {
-                    Ok(c) => {
-                        log_line(root, "PIPELINE", &format!("habits started for {} against {}", b.id, cfg.habits_bots.join(", ")));
-                        self.habits = Some((b.id.clone(), c));
-                    }
-                    Err(e) => self.say(root, "habits", format!("cannot start habits for {}: {e}", b.id)),
-                }
-            }
-        }
-
         // 4. The newest candidate meets the live release in the arena.
         let builds = fleet_builds(&store);
         if let Some(cand) = builds.first().filter(|c| c.status == "built" && c.gate.is_none()) {
             match (&live, &live_sha) {
                 (None, _) => self.say(root, "gate", format!("{} is waiting: no live release to gate against", cand.id)),
                 (Some(l), Some(sha)) if release::same_search(root, sha, &cand.git_sha) == Some(true) => {
-                    // Same engine, tracker, policy and playbooks: the arena has no network and
-                    // no ladder, so it could not tell the two apart.
+                    // Same engine, tracker, mind and bots' files: games here have no network and
+                    // no ladder, so they could not tell the two apart.
                     let _ = store.set_release_json(&cand.id, "gate", &json!({ "verdict": "same", "against": l.id, "note": "same search as the live release; no gate needed" }));
                     let _ = store.set_release_status(&cand.id, "gated");
                     log_line(root, "PIPELINE", &format!("{} has the same search as the live release {} (client changes only): no gate needed", cand.id, l.id));
@@ -325,10 +275,7 @@ impl Autopilot {
                         log_line(root, "PIPELINE", &format!("arena gate of {old} stopped: {} is newer", cand.id));
                         self.gate = None;
                     }
-                    // The habits yardstick goes first where the build has it.
-                    let dir = std::path::PathBuf::from(&cand.path);
-                    let habits_due = dir.join("habits").is_file() && !dir.join("habits.txt").exists() && !cfg.habits_bots.is_empty();
-                    if self.gate.is_none() && self.habits.is_none() && !habits_due {
+                    if self.gate.is_none() {
                         let log = std::fs::File::create(data_dir(root).join(format!("gate-{}.log", cand.id))).map_err(|e| e.to_string())?;
                         let err = log.try_clone().map_err(|e| e.to_string())?;
                         let child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
@@ -406,7 +353,7 @@ impl Autopilot {
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
-        for (_, child) in self.gate.iter_mut().chain(self.habits.iter_mut()) {
+        if let Some((_, child)) = &mut self.gate {
             let _ = child.kill();
             let _ = child.wait();
         }

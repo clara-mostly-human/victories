@@ -186,8 +186,10 @@ One search can fill the whole chip, and up to five bots search at once. `fleet c
 moment, how much of the GPU, the Neural Engine and the fast cores each of them uses. At the start of each move a bot
 says what it sees, and begins at once with all it can use; the router
 answers with its part, and works every part out again whenever a move begins or ends. A bot that asks alone gets
-everything. The code is `field-marshal/crates/fleet/src/chip/`; the bot's side is `crates/bot/src/chip.rs`, and what a search
-reads before each hand-over is `crates/gpusearch/src/share.rs`.
+everything. The code is `field-marshal/crates/fleet/src/chip/`.
+
+**No bot asks it yet.** It never went live, and the bot's side of it (`crates/bot/src/chip.rs`, `crates/gpusearch/src/share.rs`, last in ba9309937) was
+written for the search before this one. In the one search its place is before each batch that goes to the chip (`gpusearch/src/lines.rs`).
 
 What hangs on a move, in points (Mike, 2026-12-22: opponent within three tiles before out of sight, even
 or behind before 20 hp ahead, idle bots give their share up):
@@ -213,8 +215,7 @@ still when that is nothing.
     fleet chip report --since 2h # lines and part of the chip by situation, from the log
     fleet chip replay <log ...>  # the same moves under other settings (--rules f, --way even|clock)
 
-To put a bot on it, the `default` of its playbooks file needs `"chip_router": true` (read when the process starts). Bots that don't
-report still count: the router reads from the store who is in a match and leaves an equal part and a core for each.
+Bots that don't report still count: the router reads from the store who is in a match and leaves an equal part and a core for each.
 
 Nothing waits for the router. Without one, or when it dies or hangs, every bot hands over all it can and
 looks for it again every second; the GPU then shares itself out evenly. A bot that dies frees its part at once.
@@ -223,19 +224,18 @@ Settings are `"chip"` in `fleet/bots.json`, read again every second (`Rules` in 
 (`"even"`: the same for everybody), `"tilt"` (how sharply points count, 1), `"floor"` (0.05), `"fast"` (fast cores, 4),
 `"can"` (how much of the GPU one search can use by itself, 1; what it cannot use goes to the others) and `"lines_ms"` (lines a
 millisecond of a search that has it all, until the bots' own reports show it). The log has a line for every move,
-`data/chip/<day>T<hour>.jsonl`, kept for 7 days. A bot's own log has `gpu` (its part) in each tick line
-that took a search, and `gpu` and `time_under_quarter_half_over` under `chip` in the match line.
+`data/chip/<day>T<hour>.jsonl`, kept for 7 days.
 
 ## The autopilot
 
 `com.victris.fleet-autopilot` runs the pipeline by itself, one step a minute, and writes a
 `PIPELINE` line for everything it does:
 
-1. A commit on `main` that changes `field-marshal/crates/bot`, `crates/engine` or `playbooks`
-   is built into a release about two minutes after it lands.
-2. The newest build plays the live release in the arena gate, as a low-priority child under
+1. A commit on `main` that changes `field-marshal/crates/bot`, `crates/engine`, `crates/gpusearch`
+   or `playbooks` is built into a release about two minutes after it lands.
+2. The newest build plays the live release (`fleet duel`), as a low-priority child under
    the load guard. A build with the same search as the live one (only `session.rs`,
-   `main.rs`, `fleet_hook.rs` or `lib.rs` differ) skips the gate: the arena could not tell
+   `main.rs`, `fleet_hook.rs` or `lib.rs` differ) skips the gate: games here could not tell
    them apart.
 3. The newest build that passed, or was promoted, goes on the canary.
 4. Ladder evidence for what is on the canary is worked out every ten minutes.
@@ -264,6 +264,10 @@ ladder's public list says (which is how foot-soldier's games and all opponent ra
 Games against our own bots are left out unless `--all` is given.
 
 ## Experiments
+
+**Of the bots before the one search.** Its bots have no settings that an arm could vary, so they take part in no experiment. A change to how a bot plays is
+judged by the play test and by its games on the ladder as a version of its own. What follows holds for the builds that are still on the ladder, and goes with
+them.
 
 An experiment names target opponents and two or more arms. Each arm is a set of playbook
 settings laid over the bot's own playbook for that opponent (`{}` is the control). When a bot
@@ -308,24 +312,21 @@ up), so the names are a list: `"baseline_playbooks"` in `fleet/bots.json`, or
 `--baseline-playbook a,b` for one reading. `--control-only` keeps to the control arm. For
 the closed `tempo-on-off`, whose default was matrix-5 alone, pass `--baseline-playbook matrix-5`.
 
-In the client this is the `Strategist` trait in `crates/bot/src/session.rs`: asked once at
-`hello`, told the result at `end`. `marshal --fleet-db <file> [--experiments]` plugs the fleet
-in; without the flag a bot plays its playbooks file exactly as before. The search code never
-sees any of this, only the playbook.
+`marshal --fleet-db <file>` writes every match to the store (`crates/bot/src/fleet_hook.rs`). A failure there never reaches the match.
 
 ## Releases
 
-A release is a frozen build of one commit (`marshal`, `arena`, the playbooks file) in
-`data/releases/<id>/`. Uncommitted work is never part of one.
+A release is a frozen build of one commit (`marshal` and `playbooks/`, the file of a bot that has
+none of its own) in `data/releases/<id>/`. Uncommitted work is never part of one.
 
     fleet release build [--ref HEAD]          # export the commit, build, run the tests
-    fleet release gate <id> [--against <id>]  # arena: build against build until decided
+    fleet release gate <id> [--against <id>]  # build against build until decided
     fleet release canary <id>                 # put it on the ladder with the canary and scout bots
     fleet release evidence <id>               # its ladder games against the live release's
     fleet release promote <id>                # make it live; deploys to managed flagships
     fleet release list
 
-- The arena gate plays the candidate against the live release with `fleet duel` (below).
+- The gate plays the candidate against the live release with `fleet duel` (below).
   A sequential test stops it as soon as the candidate is shown to score 56% or shown not to
   beat 50% (`--s0`, `--s1`, `--games`, `--workers`).
 - Arena wins overstate ladder gains, so a gated release then has to earn ladder evidence on

@@ -5,7 +5,6 @@
 //! is the one used on the ladder.
 
 use crate::mind::{Mind, Till};
-use crate::policy::{decide, Decision, Playbook};
 use crate::tracker::{Sync, Tracker};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -14,7 +13,6 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use victris_engine::geom::DIR_NAMES;
 use victris_engine::hash::canonical_json;
-use victris_engine::mixturn::Mixed;
 use victris_engine::observe::View;
 use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 
@@ -37,51 +35,6 @@ pub const FATAL_CODES: [&str; 15] = [
     "ladder_unavailable",
 ];
 
-/// Which playbook to use against whom. The default plays everyone not named.
-#[derive(Clone, Debug, Default)]
-pub struct Playbooks {
-    pub default: Playbook,
-    pub by_opponent: HashMap<String, Playbook>,
-    /// the settings as written in the file, kept so a strategist's settings can be laid over them
-    raw_default: Value,
-    raw_by_opponent: HashMap<String, Value>,
-}
-
-impl Playbooks {
-    /// `{"default": {...}, "opponents": {"<bot name>": {"name": "...", ...}}}`; every field optional.
-    pub fn from_json(v: &Value) -> Playbooks {
-        let mut p = Playbooks::default();
-        if let Some(d) = v.get("default") {
-            p.default = Playbook::from_json(d.get("name").and_then(Value::as_str).unwrap_or(&Playbook::default().name), d);
-            p.raw_default = d.clone();
-        }
-        if let Some(o) = v.get("opponents").and_then(Value::as_object) {
-            for (opponent, settings) in o {
-                let name = settings.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("vs-{opponent}"));
-                p.by_opponent.insert(opponent.clone(), Playbook::from_json(&name, settings));
-                p.raw_by_opponent.insert(opponent.clone(), settings.clone());
-            }
-        }
-        p
-    }
-    pub fn pick(&self, opponent: &str) -> &Playbook {
-        self.by_opponent.get(opponent).unwrap_or(&self.default)
-    }
-    /// The playbook for `opponent` with `settings` laid over it, under a new name.
-    pub fn pick_with(&self, opponent: &str, name: &str, settings: &Value) -> Playbook {
-        let mut merged = match self.raw_by_opponent.get(opponent).unwrap_or(&self.raw_default) {
-            Value::Object(o) => o.clone(),
-            _ => serde_json::Map::new(),
-        };
-        if let Some(over) = settings.as_object() {
-            for (k, v) in over {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        Playbook::from_json(name, &Value::Object(merged))
-    }
-}
-
 /// What is known about a match when it starts.
 #[derive(Clone, Debug, Default)]
 pub struct MatchInfo {
@@ -93,30 +46,35 @@ pub struct MatchInfo {
     pub seed: Option<i64>,
 }
 
-/// The strategy hook. A strategist is asked once per match, at `hello`, and told the result
-/// at `end`. It is how the fleet's experiment plan reaches the bot: the search and the
-/// policy know nothing about it, they only see the playbook it picked.
-///
-/// Both calls happen outside the tick loop. An implementation must return quickly and must
-/// not panic; the session treats `None` as "play what the playbooks file says".
-pub trait Strategist {
-    /// Playbook name and settings for this match. The settings are laid over the playbook
-    /// the file gives for this opponent. `base` is the name of that playbook.
-    fn assign(&mut self, m: &MatchInfo, base: &str) -> Option<(String, Value)>;
+/// Who hears of every match as it begins and as it ends (the fleet's store: `fleet_hook`). Both calls happen outside the tick loop. They must return quickly
+/// and must not panic.
+pub trait Listener {
+    /// `plays`: what decides (`Config::plays`).
+    fn begun(&mut self, m: &MatchInfo, plays: &str);
     /// `line` is the match line as written to the log (result, reason, timings, damage).
-    fn finish(&mut self, m: &MatchInfo, line: &Value);
+    fn ended(&mut self, m: &MatchInfo, line: &Value);
+}
+
+/// How long the bot thinks for a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// so many milliseconds at most, and less where the match's clock asks for it
+    Ms(u64),
+    /// so many lines, however long they take: for games on a machine that has no time to compare by
+    Lines(u32),
 }
 
 pub struct Config {
     pub bot: String,
     pub version: String,
     pub ladder_id: Option<String>,
-    pub playbooks: Playbooks,
+    /// what decides, in a few words for the log and the fleet's store: the networks and what works them out
+    pub plays: String,
+    pub pace: Pace,
     pub log_dir: Option<PathBuf>,
     /// stop after this many matches
     pub max_matches: Option<u32>,
-    /// picks the playbook per match and hears the result; `None` plays the playbooks file
-    pub strategist: Option<Box<dyn Strategist>>,
+    pub listener: Option<Box<dyn Listener>>,
     /// wait this long after a match before queueing again (0: at once)
     pub requeue_delay: std::time::Duration,
 }
@@ -126,7 +84,6 @@ struct Match {
     opponent: String,
     map: String,
     info: MatchInfo,
-    playbook: Playbook,
     /// `None` when the match's rules or map could not be loaded: we play idle turns
     tracker: Option<Tracker>,
     last_turn: Option<(i32, RawTurn)>,
@@ -134,13 +91,13 @@ struct Match {
     /// from when the last observation came in until our answer to it went out: its wait behind other frames, and our thinking
     held: Option<std::time::Duration>,
     sims: u64,
-    /// learned-search lines grown between ticks (pondering)
+    /// lines while waiting for the next frame
     pondered: u64,
     /// observations answered at once because a newer one was already queued, and ones whose
     /// think was cut by the time they had waited behind another
     frames_behind: u32,
     frames_waited: u32,
-    /// decisions with a search root, and the fresh lines and reused visits summed over them
+    /// turns that were thought of, and their new lines and those that the tree had already, together
     searched: u32,
     fresh_sum: u64,
     reused_sum: u64,
@@ -203,10 +160,7 @@ pub struct Session {
     /// set by the frame loop before `handle`: how long this frame waited behind others, in
     /// ms, or u64::MAX when a newer observation is already queued (see Tracker::think_cap_ms)
     pub frame_wait_ms: u64,
-    /// new lines of the search that decided the last turn; none when no search did
-    pub last_lines: Option<u64>,
-    /// What decides, for a bot whose file names its networks and nothing else (`mind::file`), and how many milliseconds it has. None: a playbook does.
-    pub mind: Option<(Mind, u64)>,
+    mind: Mind,
 }
 
 fn utc_day() -> String {
@@ -267,27 +221,6 @@ pub fn turn_from_json(v: &Value, e: &victris_engine::Engine) -> RawTurn {
 /// How long the bot thinks on at a time while it waits for the next frame.
 const A_PART: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// The turn of a bot with a mind, and what is told of it: its lines, those that the tree had already, and how it was drawn. `early`: gets a first turn to
-/// play if this one comes too late.
-fn by_mind(mind: &mut Mind, t: &Tracker, ms: u64, tick: i32, mut early: Option<&mut Box<dyn FnMut(String)>>) -> (Decision, Option<(u32, u32, Option<Mixed>)>) {
-    let begun = Instant::now();
-    let mut first = |turn: RawTurn| {
-        let Some(emit) = early.as_mut() else { return };
-        let mut frame = turn_json(tick, &turn, &t.engine);
-        frame["provisional"] = json!(true);
-        emit(frame.to_string());
-    };
-    let thought = mind.think(t, Till::Time(begun + std::time::Duration::from_millis(t.think_cap_ms(ms))), Some(&mut first));
-    t.charge_think(begun.elapsed());
-    match thought {
-        None => (Decision { turn: RawTurn::IDLE, sims: 0, score: 0.0, note: "no thought" }, None),
-        Some(h) => {
-            let score = if t.me == 0 { h.value } else { -h.value } as f64;
-            (Decision { turn: h.turn, sims: h.lines + h.kept, score, note: if t.enemy_visible { "seen" } else { "unseen" } }, Some((h.lines, h.kept, h.mixed)))
-        }
-    }
-}
-
 /// Paths where two JSON values differ, for the truth check's report.
 fn diff_paths(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
     if out.len() >= 8 || a == b {
@@ -317,8 +250,8 @@ fn diff_paths(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
 }
 
 impl Session {
-    pub fn new(cfg: Config) -> Session {
-        Session { cfg, cur: None, played: 0, wins: 0, losses: 0, draws: 0, stop_after_match: false, refusals: 0, remote: None, slow_streak: 0, early: None, log: None, log_day: String::new(), gateway_connection: None, frame_wait_ms: 0, last_lines: None, mind: None }
+    pub fn new(cfg: Config, mind: Mind) -> Session {
+        Session { cfg, cur: None, played: 0, wins: 0, losses: 0, draws: 0, stop_after_match: false, refusals: 0, remote: None, slow_streak: 0, early: None, log: None, log_day: String::new(), gateway_connection: None, frame_wait_ms: 0, mind }
     }
 
     pub fn queue_frame(&self) -> String {
@@ -333,35 +266,14 @@ impl Session {
         self.cur.is_some()
     }
 
-    /// Pondering: after a turn is sent, while the next observation is on its way, the learned
-    /// search keeps growing the tree its last decision kept (the opponent's likely replies to
-    /// the turn we sent), so the next decision starts deeper. Up to `lines` search lines,
-    /// stopping at `until`. Returns the lines searched: 0 when there is nothing to ponder (the
-    /// playbook has no `tree_pv_dir`, the last decision did not come from the learned search,
-    /// or the opponent was out of sight). Must run on the thread that called `decide`, where
-    /// the kept tree lives. A panic in it costs nothing but this pondering.
-    pub fn ponder(&mut self, lines: u32, until: Option<Instant>) -> u32 {
+    /// After a turn is sent, while the next observation is on its way, the search goes on below it, so that the next turn begins with more. Up to `lines` of
+    /// them, for a few milliseconds. Returns how many: 0 when there is nothing to go on with. A panic in it costs nothing but these lines.
+    pub fn ponder(&mut self, lines: u32) -> u32 {
         let Some(m) = self.cur.as_mut() else { return 0 };
-        let Some(tracker) = m.tracker.as_ref() else { return 0 };
-        let (playbook, mind) = (&m.playbook, self.mind.as_mut());
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mind {
-            // (the wait for the next frame is cut into short parts)
-            Some((mind, _)) => mind.ponder(u32::MAX, Some(until.unwrap_or_else(|| Instant::now() + A_PART))),
-            None => crate::policy::pv_ponder(tracker, playbook, lines, until),
-        })) {
-            Ok(n) => {
-                m.pondered += n as u64;
-                n
-            }
-            Err(_) => 0,
-        }
-    }
-
-    /// Whether `ponder` has something to grow now: the most cores it can use, or none.
-    pub fn to_ponder(&self) -> Option<usize> {
-        let m = self.cur.as_ref()?;
-        if let Some((mind, _)) = &self.mind { return mind.ponders().then_some(1); }
-        crate::policy::pv_to_ponder(m.tracker.as_ref()?)
+        let mind = &mut self.mind;
+        let n = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mind.ponder(lines, Some(Instant::now() + A_PART)))).unwrap_or(0);
+        m.pondered += n as u64;
+        n
     }
 
     fn log(&mut self, mut line: Value) {
@@ -459,7 +371,7 @@ impl Session {
                 self.note("gateway_sync", json!({ "why": msg.get("why"), "match": msg.get("match"), "tick": msg.get("tick") }));
                 if msg.get("match").map(Value::is_null).unwrap_or(true) {
                     self.cur = None;
-                    crate::chip::over();
+                    self.mind.forget();
                 }
                 vec![]
             }
@@ -506,23 +418,9 @@ impl Session {
                 seat: msg.get("bot_id").and_then(Value::as_i64),
                 seed: msg.get("seed_public").and_then(Value::as_i64),
             };
-            let base = self.cfg.playbooks.pick(&opponent).clone();
-            let assigned = self.cfg.strategist.as_mut().filter(|_| self.mind.is_none()).and_then(|s| s.assign(&info, &base.name));
-            let mut playbook = match assigned {
-                Some((name, settings)) => self.cfg.playbooks.pick_with(&opponent, &name, &settings),
-                None => base,
-            }
-            .on_map(&map);
-            // (the match's own seed is told to both sides, so a drawn turn needs dice the other can't know)
-            if playbook.tree_pv_mix > 0.0 {
-                playbook.tree_pv_wander_seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), &id);
-            }
+            if let Some(l) = self.cfg.listener.as_mut() { l.begun(&info, &self.cfg.plays); }
             let tracker = match Tracker::new(msg) {
-                Ok(t) => {
-                    let mut t = t.with(&playbook);
-                    if let Some((mind, _)) = &self.mind { mind.begin(&mut t); }
-                    Some(t)
-                }
+                Ok(t) => Some(t),
                 Err(e) => {
                     // Rules or a map this build cannot load: play safe (idle) and say so loudly.
                     self.note("safe_mode", json!({ "match": id, "why": e }));
@@ -530,18 +428,16 @@ impl Session {
                 }
             };
             self.log(json!({
-                "t": "hello", "match": id, "opponent": opponent, "playbook": playbook.name, "map": map,
+                "t": "hello", "match": id, "opponent": opponent, "playbook": self.cfg.plays, "map": map,
                 "seat": msg.get("bot_id"), "seed": msg.get("seed_public"),
                 "rules_version": msg.get("rules").and_then(|r| r.get("version")),
                 "rules_hash": tracker.as_ref().map(|t| t.engine.rules.hash.clone()),
             }));
-            crate::chip::game(&id, &map, &opponent);
             self.cur = Some(Match {
                 id,
                 opponent,
                 map,
                 info,
-                playbook,
                 tracker,
                 last_turn: None,
                 think_us: Vec::new(),
@@ -654,49 +550,33 @@ impl Session {
             }
         };
         let prev = m.last_turn.filter(|(t, _)| *t + 1 == tick).map(|(_, turn)| turn);
-        // A bug in the tracker or the policy must cost one idle tick, never the match.
-        let playbook = m.playbook.clone();
+        // A bug in the tracker or the search must cost one idle tick, never the match.
+        let (mind, pace) = (&mut self.mind, self.cfg.pace);
         let mut early = self.early.take();
-        let mind = &mut self.mind;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let sync = tracker.observe(&view, events, prev);
-            if let Some((mind, ms)) = mind {
-                let (d, seen) = by_mind(mind, tracker, *ms, tick, early.as_mut());
-                return (sync, d, seen);
-            }
-            if let Some(emit) = early.as_mut() {
-                // The quick answer: the plain heuristic, without the search. It costs a
-                // fraction of a millisecond and is what gets played if the search is late.
-                if playbook.search {
-                    let mut quick = playbook.clone();
-                    quick.search = false;
-                    let q = decide(tracker, &view, &quick);
-                    let mut frame = turn_json(tick, &q.turn, &tracker.engine);
-                    frame["provisional"] = json!(true);
-                    emit(frame.to_string());
-                    // Test hook: ARENA_TEST_LATE_MS makes every 25th decision this late, to
-                    // show the gateway playing the fallback. Never set on the ladder.
-                    if tick % 25 == 0 {
-                        if let Some(ms) = std::env::var("ARENA_TEST_LATE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
-                            std::thread::sleep(std::time::Duration::from_millis(ms));
-                        }
-                    }
-                }
-            }
-            // The search leaves its root in LAST_ROOT: fresh lines and the visits carried from
-            // the kept tree, for the tick line (cleared first, so a decision without a search
-            // shows none).
-            crate::policy::LAST_ROOT.with(|l| *l.borrow_mut() = None);
-            let d = decide(tracker, &view, &playbook);
-            let seen = crate::policy::LAST_ROOT.with(|l| l.borrow().as_ref().map(|r| (r.sims, r.reused, r.mixed.clone())));
-            (sync, d, seen)
+            let begun = Instant::now();
+            let till = match pace {
+                Pace::Ms(ms) => Till::Time(begun + std::time::Duration::from_millis(tracker.think_cap_ms(ms))),
+                Pace::Lines(n) => Till::Lines(n),
+            };
+            // (a first turn, to be played if this one comes too late)
+            let mut first = |turn: RawTurn| {
+                let Some(emit) = early.as_mut() else { return };
+                let mut frame = turn_json(tick, &turn, &tracker.engine);
+                frame["provisional"] = json!(true);
+                emit(frame.to_string());
+            };
+            let thought = mind.think(tracker, till, Some(&mut first));
+            tracker.charge_think(begun.elapsed());
+            (sync, thought)
         }));
         self.early = early;
-        let (sync, decision, root_seen) = match result {
+        let (sync, thought) = match result {
             Ok(x) => x,
             Err(_) => {
                 m.panics += 1;
-                if let Some((mind, _)) = &mut self.mind { mind.forget(); }
+                self.mind.forget();
                 tracker.belief = None; // start again from the next observation
                 m.last_turn = Some((tick, RawTurn::IDLE));
                 self.note("panic", json!({ "tick": tick }));
@@ -748,32 +628,33 @@ impl Session {
             }
         }
 
-        let turn = turn_json(tick, &decision.turn, &tracker.engine);
-        m.last_turn = Some((tick, decision.turn));
+        let send = thought.as_ref().map_or(RawTurn::IDLE, |h| h.turn);
+        let turn = turn_json(tick, &send, &tracker.engine);
+        m.last_turn = Some((tick, send));
         let us = received.elapsed().as_micros() as u32;
         m.think_us.push(us);
-        m.sims += decision.sims as u64;
+        // (its value from our side)
+        let lines = thought.as_ref().map_or(0, |h| h.lines + h.kept);
+        let score = thought.as_ref().map_or(0.0, |h| if tracker.me == 0 { h.value } else { -h.value } as f64);
+        let why = if thought.is_none() { "no thought" } else if tracker.enemy_visible { "seen" } else { "unseen" };
+        m.sims += lines as u64;
         let mut line = json!({
-            "t": "tick", "match": m.id, "tick": tick, "us": us, "sync": sync.name(), "sims": decision.sims,
-            "why": decision.note, "score": (decision.score * 100.0).round() / 100.0, "turn": turn,
+            "t": "tick", "match": m.id, "tick": tick, "us": us, "sync": sync.name(), "sims": lines,
+            "why": why, "score": (score * 100.0).round() / 100.0, "turn": turn,
             "hp": [view.me.hp, view.enemy.as_ref().map(|e| e.hp)], "enemy_seen": view.enemy.is_some(),
             "budget_ms": msg.get("self").and_then(|s| s.get("budget_ms_left")),
             "truth_diff": truth_note,
         });
-        if let Some((fresh, reused, mixed)) = root_seen.as_ref() {
-            // the turn was drawn (`tree_pv_mix`): what for, and how often the turn sent before comes
-            if let Some(x) = mixed.as_ref().filter(|x| x.shares.len() > 1) {
+        if let Some(h) = &thought {
+            // the turn was drawn: what for, and how often the most searched one comes
+            if let Some(x) = h.mixed.as_ref().filter(|x| x.shares.len() > 1) {
                 line["mixed"] = json!([(x.gain * 1000.0).round() / 1000.0, (x.shares[0].1 * 100.0).round() / 100.0, x.shares.len()]);
             }
-            line["fresh"] = json!(fresh);
-            line["reused"] = json!(reused);
+            line["fresh"] = json!(h.lines);
+            line["reused"] = json!(h.kept);
             m.searched += 1;
-            m.fresh_sum += *fresh as u64;
-            m.reused_sum += *reused as u64;
-        }
-        self.last_lines = root_seen.as_ref().map(|r| r.0 as u64);
-        if let Some(gpu) = root_seen.and_then(|_| crate::chip::last_move()) {
-            line["gpu"] = json!(gpu);
+            m.fresh_sum += h.lines as u64;
+            m.reused_sum += h.kept as u64;
         }
         let net_cap = tracker.net_cap_ms.get();
         if net_cap > 0 {
@@ -794,10 +675,7 @@ impl Session {
     }
 
     fn on_end(&mut self, msg: &Value) -> Vec<Out> {
-        // The learned search's trees for this match are no use any more: drop them now (they
-        // live on this thread, the one that decides), so a finished match holds no memory.
-        crate::policy::pv_forget();
-        if let Some((mind, _)) = &mut self.mind { mind.forget(); }
+        self.mind.forget();
         self.played += 1;
         let result = msg.get("result").and_then(Value::as_str).unwrap_or("?").to_string();
         match result.as_str() {
@@ -806,7 +684,6 @@ impl Session {
             _ => self.draws += 1,
         }
         let mut slow = false;
-        let chip = crate::chip::over();
         if let Some(mut m) = self.cur.take() {
             m.think_us.sort_unstable();
             let pct = |p: f64| m.think_us.get(((m.think_us.len() as f64 - 1.0) * p).max(0.0) as usize).copied().unwrap_or(0);
@@ -826,14 +703,13 @@ impl Session {
             diffs.sort_by(|a, b| b.1.cmp(a.1));
             let line = json!({
                 "t": "match", "match": m.id, "opponent": m.opponent, "opponent_version": msg.get("opponent_version"),
-                "playbook": m.playbook.name, "map": m.map, "result": result, "reason": msg.get("reason"),
+                "playbook": self.cfg.plays, "map": m.map, "result": result, "reason": msg.get("reason"),
                 "final_tick": msg.get("final_tick"), "rating_change": msg.get("rating_change"), "voided": msg.get("voided"),
                 "replay_url": msg.get("replay_url"),
                 "think_us": { "p50": pct(0.5), "p99": pct(0.99), "max": m.think_us.last() },
                 "sims": m.sims, "pondered": m.pondered, "frames_behind": m.frames_behind, "frames_waited": m.frames_waited, "net_capped": m.net_capped, "fresh_avg": if m.searched > 0 { json!((m.fresh_sum as f64 / m.searched as f64).round()) } else { Value::Null }, "reused_avg": if m.searched > 0 { json!((m.reused_sum as f64 / m.searched as f64).round()) } else { Value::Null }, "rejected_parts": m.rejected, "server_refusals": m.server_refusals, "panics": m.panics,
                 "min_budget_ms": if m.min_budget_ms == i64::MAX { Value::Null } else { json!(m.min_budget_ms) },
                 "charge_ms": if m.charges.is_empty() { Value::Null } else { json!({ "p50": charge(0.5), "p99": charge(0.99), "lost_turns": lost }) },
-                "chip": chip,
                 "remote": self.remote,
                 "slow_connection": slow,
                 "tracking": m.tracker.as_ref().map(|t| t.stats.to_json()),
@@ -844,18 +720,15 @@ impl Session {
                 } else { Value::Null },
             });
             eprintln!(
-                "[{}] {} vs {} on {} ({}, tick {}) playbook {}",
+                "[{}] {} vs {} on {} ({}, tick {})",
                 self.cfg.bot,
                 result,
                 m.opponent,
                 m.map,
                 msg.get("reason").and_then(Value::as_str).unwrap_or("?"),
-                msg.get("final_tick").and_then(Value::as_i64).unwrap_or(-1),
-                m.playbook.name
+                msg.get("final_tick").and_then(Value::as_i64).unwrap_or(-1)
             );
-            if let Some(st) = self.cfg.strategist.as_mut() {
-                st.finish(&m.info, &line);
-            }
+            if let Some(l) = self.cfg.listener.as_mut() { l.ended(&m.info, &line); }
             self.log(line);
         }
         if self.stop_after_match || self.cfg.max_matches.map(|n| self.played >= n).unwrap_or(false) {
