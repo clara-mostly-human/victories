@@ -6,7 +6,7 @@ use crate::crossing::onepass::OnePass;
 use crate::geom::{DIR_VEC, P};
 use crate::habits::may;
 use crate::movemap::{turn_of, GOS};
-use crate::patterns::{look, Forest, WIDE};
+use crate::patterns::{look, Forest, Row, WIDE};
 use crate::setupbook::weapons;
 use crate::state::State;
 use crate::turn::{AttackIn, TargetIn};
@@ -18,6 +18,8 @@ const WEAPONS: usize = 4;
 const AIMS: usize = GOS + 1;
 /// A turn less likely than this is left out.
 const RARE: f32 = 0.004;
+/// How many moves of the other's a weapon is aimed at in `Guess::both`.
+const AIMED: usize = 2;
 
 pub struct Guess {
     weapon: Forest,
@@ -95,49 +97,33 @@ impl Guess {
         Ok(Guess { weapon: lot(long[0], WIDE, WEAPONS)?, go: lot(long[1], WIDE + 1, GOS)?, aim: lot(long[2], WIDE + 2, AIMS)? })
     }
 
-    /// The turns fighter `i` may make now and their odds, the likeliest first, `most` at most and no more than make up `share` of all; as if there were no others.
-    pub fn turns(&self, o: &OnePass, e: &Engine, s: &State, i: usize, near: &[u8], share: f32, most: usize) -> Vec<(RawTurn, f32)> {
+    /// Every weapon and move (as the map is folded over) fighter `i` may use now, with the odds of both together. `row`: what the position looks like to it.
+    fn plain(&self, e: &Engine, s: &State, i: usize, row: &Row) -> Vec<(usize, usize, f32)> {
         let f = &s.fighters[i];
-        let (at, other) = (f.pos, s.fighters[1 - i].pos);
-        let mut row = look(o, e, s, i, near).to_vec();
-        row.extend([0.0, 0.0]);
-        let [gun, push, frost] = weapons(e);
+        let mut row: Vec<f32> = [&row[..], &[0.0]].concat();
         // (the weapons as the lessons have them: by their number in the rules)
         let ready = |w: usize| w == 0 || f.cd_attack[w - 1] == 0;
-        let can: Vec<usize> = (0..GOS).filter(|g| may(e, s, i, *g)).collect();
-        let mut out: Vec<(RawTurn, f32)> = Vec::new();
+        let can: Vec<usize> = (0..GOS).filter(|g| may(e, s, i, *g)).map(|g| folded(e, f.pos, g)).collect();
+        let mut out = Vec::new();
         for (w, p) in odds(&self.weapon.answers(&row[..WIDE], WEAPONS), ready) {
             if p < RARE {
                 continue;
             }
             row[WIDE] = w as f32;
-            for (g, q) in odds(&self.go.answers(&row[..WIDE + 1], GOS), |g| can.contains(&folded(e, at, g))) {
-                let (t, pq) = (turn_of(folded(e, at, g)), p * q);
-                if pq < RARE {
-                    continue;
-                }
-                let with = |target: TargetIn| RawTurn { attack: AttackIn::Named { attack: (w - 1) as u8, target }, ..t };
-                if w == 0 {
-                    out.push((t, pq));
-                } else if w - 1 == push {
-                    out.push((with(TargetIn::Missing), pq));
-                } else {
-                    debug_assert!(w - 1 == gun || w - 1 == frost);
-                    row[WIDE + 1] = g as f32;
-                    let from = o.c.landing(folded(e, at, g), at);
-                    // (one that hits nobody is spent all the same: away from the other)
-                    let away = [0, 1].map(|k| (2 * from[k] - other[k]).clamp(0, [e.map.w, e.map.h][k] as i32 - 1));
-                    for (a, r) in odds(&self.aim.answers(&row, AIMS), |_| true) {
-                        let to = if a < GOS { o.c.landing(folded(e, at, a), other) } else { away };
-                        let turn = if to == from { t } else { with(TargetIn::Tile(to)) };
-                        match out.iter_mut().find(|x| x.0 == turn) {
-                            Some(x) => x.1 += pq * r,
-                            None => out.push((turn, pq * r)),
-                        }
-                    }
-                }
-            }
+            out.extend(odds(&self.go.answers(&row, GOS), |g| can.contains(&g)).into_iter().map(|(g, q)| (w, g, p * q)).filter(|x| x.2 >= RARE));
         }
+        out
+    }
+
+    /// The turns fighter `i` may make now and their odds, the likeliest first, `most` at most and no more than make up `share` of all; as if there were no others.
+    pub fn turns(&self, o: &OnePass, e: &Engine, s: &State, i: usize, near: &[u8], share: f32, most: usize) -> Vec<(RawTurn, f32)> {
+        let (at, other) = (s.fighters[i].pos, s.fighters[1 - i].pos);
+        let row = look(o, e, s, i, near);
+        let mut aims = [&row[..], &[0.0, 0.0]].concat();
+        let mut out = made(o, e, at, other, &self.plain(e, s, i, &row), |w, g| {
+            (aims[WIDE], aims[WIDE + 1]) = (w as f32, g as f32);
+            odds(&self.aim.answers(&aims, AIMS), |_| true).into_iter().map(|(a, r)| (if a < GOS { folded(e, at, a) } else { a }, r)).collect()
+        });
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut sum = 0.0;
         let all: f32 = out.iter().map(|x| x.1).sum();
@@ -147,6 +133,56 @@ impl Guess {
         out.iter_mut().for_each(|x| x.1 /= all);
         out
     }
+
+    /// The turns of both and their odds, their weapons aimed at the likeliest `AIMED` moves of the one they are meant for: a fraction of the work of `turns`, for the many
+    /// positions of a search. `rows`: what the position looks like to each.
+    pub fn both(&self, o: &OnePass, e: &Engine, s: &State, rows: [&Row; 2]) -> [Vec<(RawTurn, f32)>; 2] {
+        let plain = [0, 1].map(|i| self.plain(e, s, i, rows[i]));
+        [0, 1].map(|i| {
+            let (at, other) = (s.fighters[i].pos, s.fighters[1 - i].pos);
+            let mut goes = [0.0f32; GOS];
+            plain[1 - i].iter().for_each(|x| goes[folded(e, other, x.1)] += x.2);
+            let mut likely: Vec<(usize, f32)> = goes.into_iter().enumerate().filter(|x| x.1 > 0.0).collect();
+            likely.sort_by(|a, b| b.1.total_cmp(&a.1));
+            likely.truncate(AIMED);
+            let all: f32 = likely.iter().map(|x| x.1).sum();
+            likely.iter_mut().for_each(|x| x.1 /= all);
+            let mut out = made(o, e, at, other, &plain[i], |_, _| likely.clone());
+            let all: f32 = out.iter().map(|x| x.1).sum();
+            out.iter_mut().for_each(|x| x.1 /= all);
+            out
+        })
+    }
+}
+
+/// The turns of a fighter at `at` from its weapons and moves (`Guess::plain`), each weapon aimed at where the `other`'s moves lead it by `aims` (of a weapon and a move: a move of the
+/// other's, or `GOS` for none, and its odds).
+fn made(o: &OnePass, e: &Engine, at: P, other: P, plain: &[(usize, usize, f32)], mut aims: impl FnMut(usize, usize) -> Vec<(usize, f32)>) -> Vec<(RawTurn, f32)> {
+    let [gun, push, frost] = weapons(e);
+    let mut out: Vec<(RawTurn, f32)> = Vec::new();
+    for &(w, g, pq) in plain {
+        let t = turn_of(folded(e, at, g));
+        let with = |target: TargetIn| RawTurn { attack: AttackIn::Named { attack: (w - 1) as u8, target }, ..t };
+        if w == 0 {
+            out.push((t, pq));
+        } else if w - 1 == push {
+            out.push((with(TargetIn::Missing), pq));
+        } else {
+            debug_assert!(w - 1 == gun || w - 1 == frost);
+            let from = o.c.landing(folded(e, at, g), at);
+            // (one that hits nobody is spent all the same: away from the other)
+            let away = [0, 1].map(|k| (2 * from[k] - other[k]).clamp(0, [e.map.w, e.map.h][k] as i32 - 1));
+            for (a, r) in aims(w, g) {
+                let to = if a < GOS { o.c.landing(a, other) } else { away };
+                let turn = if to == from { t } else { with(TargetIn::Tile(to)) };
+                match out.iter_mut().find(|x| x.0 == turn) {
+                    Some(x) => x.1 += pq * r,
+                    None => out.push((turn, pq * r)),
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The odds of the answers there can be, from what the trees say of each.

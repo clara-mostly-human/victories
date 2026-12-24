@@ -15,7 +15,8 @@ use victris_engine::geom::{chebyshev, P};
 use victris_engine::mapped;
 use victris_engine::movemap::{facts::Facts, turn_of, Wait, GOS};
 use victris_engine::guess::Guess;
-use victris_engine::patterns::{Patterns, LIKELY};
+use victris_engine::patterns::{look, Patterns, LIKELY, WIDE};
+use victris_engine::pvsearch::{Judge, PvConfig, Search};
 use victris_engine::searcher::go_name;
 use victris_engine::setuppack::Pack;
 use victris_engine::state::{Area, State};
@@ -26,9 +27,16 @@ use victris_engine::{Engine, RawTurn};
 const EXACT: u32 = 3;
 /// How far from the edge of our frost the other counts as near it, in tiles.
 const OURS_NEAR: i32 = 1;
+/// `Layers::further`: how much worse than the position a way counts that no line went through (of 1, a sure win), and how many lines outweigh that.
+const UNTRIED: f32 = 0.2;
+const DOUBT: f32 = 3.0;
+/// The ways the search had none of.
+const ELSE: (usize, Option<usize>) = (usize::MAX, None);
+/// What the judge's points are of a sure win.
+const SURE: f32 = 50.0;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 40] = ["met", "guess", "heals", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 41] = ["met", "lines", "guess", "heals", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -51,6 +59,9 @@ pub struct Layers {
     turns: usize,
     /// how much it counts, out of the other's sight, what coming into it brings by the patterns (`Patterns::met`)
     met: f32,
+    /// what judges the positions of the search turn after turn (`further`), and how many lines it has; 0: no search
+    judge: Option<Patterns>,
+    lines: u32,
 }
 
 /// What the exact solver says of a turn: as it is, with us not able to dash after it, and with them not able to.
@@ -65,6 +76,30 @@ pub struct Judged {
 pub enum Tables {
     Plain(Vec<u8>),
     Packed(&'static [u8]),
+}
+
+/// The judge of the search turn after turn: what positions brought in played games, and what is played in them.
+struct ByPatterns<'a> {
+    l: &'a Layers,
+    judge: &'a Patterns,
+    guess: &'a Guess,
+    near: Vec<u8>,
+}
+
+impl Judge for ByPatterns<'_> {
+    fn value(&self, s: &State) -> (f32, Box<[f32]>) {
+        let rows = [0, 1].map(|x| look(&self.l.o, self.l.e, s, x, &self.near));
+        let [a, b] = [0, 1].map(|x: usize| self.judge.worth(&rows[x]));
+        (((a - b) / 2.0 / SURE).tanh(), rows.concat().into())
+    }
+
+    fn turns(&self, s: &State, rows: &[f32], root: bool) -> [Vec<(RawTurn, f32)>; 2] {
+        if root {
+            return [0, 1].map(|x| self.guess.turns(&self.l.o, self.l.e, s, x, &self.near, 1.0, usize::MAX));
+        }
+        let (a, b) = rows.split_at(WIDE);
+        self.guess.both(&self.l.o, self.l.e, s, [a, b].map(|r| r.try_into().unwrap()))
+    }
 }
 
 /// A turn worked out.
@@ -106,6 +141,9 @@ impl Layers {
         }
         if let Ok(b) = read(".patterns") {
             l.patterns = Some(Patterns::read(&b)?);
+        }
+        if let Ok(b) = read(".judge") {
+            l.judge = Some(Patterns::read(&b)?);
         }
         if let Ok(b) = read(".guess") {
             l.guess = Some(Guess::read(&b)?);
@@ -149,7 +187,7 @@ impl Layers {
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
         o.ring = Some(Ring::of(e, c));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, turns: 0, met: 0.0 };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, turns: 0, met: 0.0, judge: None, lines: 0 };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -210,6 +248,7 @@ impl Layers {
             "like" => self.shares.like = v[0],
             "guess" => self.turns = v[0] as usize,
             "met" => self.met = v[0],
+            "lines" => (self.lines, self.shares.further) = (v[0] as u32, v[1]),
             "press" => o.press = v[0],
             "walk" => o.walk = v[0] != 0.0,
             "deep" => o.deep = v[0] as usize,
@@ -222,8 +261,12 @@ impl Layers {
     pub fn turn(&self, s: &State, x: usize, secs: f64, threads: usize) -> Option<Played> {
         let ((found, ahead), (exact, took)) = std::thread::scope(|sc| {
             let exact = sc.spawn(|| self.judge(s, x, secs, threads));
-            let found = self.ahead(s, x, threads);
-            (found, exact.join().unwrap())
+            let further = sc.spawn(|| self.further(s, x));
+            let (mut found, ms) = self.ahead(s, x, threads);
+            let further = further.join().unwrap();
+            let of = |way| further.iter().find(|f| f.0 == way).map(|f| f.1);
+            found.iter_mut().flat_map(|t| &mut t.list).for_each(|w| w.further = of((w.go, w.attack)).or(of(ELSE)).unwrap_or(0.0));
+            ((found, ms), exact.join().unwrap())
         });
         Some(self.join(s, x, found?, exact.as_ref(), [ahead, took]))
     }
@@ -279,6 +322,25 @@ impl Layers {
         }
     }
 
+    /// What `Search` makes of every way fighter `x` has, both going on turn after turn: points of a hundred games won, 50 a sure win. A way few lines went through counts as a bit
+    /// worse than the position, the more so the fewer.
+    pub fn further(&self, s: &State, x: usize) -> Vec<((usize, Option<usize>), f32)> {
+        let Some((judge, guess)) = self.judge.as_ref().zip(self.guess.as_ref()).filter(|_| self.lines > 0) else { return Vec::new() };
+        let by = ByPatterns { l: self, judge, guess, near: near_waits(self.o.c.m) };
+        let mut search = Search::judged(self.e, &by, PvConfig::default());
+        search.iterate(s, self.lines);
+        let now = if x == 0 { search.value() } else { -search.value() } - UNTRIED;
+        let mut out: Vec<((usize, Option<usize>), u32, f32)> = Vec::new();
+        for (t, n, won) in &search.root()[x] {
+            let way = (crate::go_of(t), attack_of(t));
+            match out.iter_mut().find(|o| o.0 == way) {
+                Some(o) => (o.1, o.2) = (o.1 + n, o.2 + won * *n as f32),
+                None => out.push((way, *n, won * *n as f32)),
+            }
+        }
+        out.into_iter().map(|(way, n, sum)| (way, SURE * (sum + DOUBT * now) / (n as f32 + DOUBT))).chain([(ELSE, SURE * now)]).collect()
+    }
+
     /// What the look many ticks ahead says, and the milliseconds it took.
     pub fn ahead(&self, s: &State, x: usize, threads: usize) -> (Option<Turn>, f64) {
         let t0 = Instant::now();
@@ -306,8 +368,8 @@ impl Layers {
                 }
                 (w.gives, w.mixed) = (risk.map(|r| (r.gives, r.turn, r.exact)), risk.map_or(0.0, |r| r.mixed));
             }
-            settle(&mut found.list, &self.shares);
         }
+        settle(&mut found.list, &self.shares);
         let turn = played(&self.o, self.e, s, x, &found.list[0], &found.replies);
         Played { turn, found, ms, ticks: exact.map_or(0, |a| a.ticks) }
     }
@@ -342,7 +404,7 @@ impl Layers {
         };
         let usual = self.o.usual(self.e, s, x);
         let ways: Vec<Value> = p.found.list.iter().map(|w| {
-            json!({ "go": go_name(w.go), "attack": name(w.attack), "aim": w.aim, "total": round(w.total()), "tactics": round(w.tactics), "nudge": round(w.nudge), "like": round(w.like), "ours": round(w.ours), "theirs": round(w.theirs),
+            json!({ "go": go_name(w.go), "attack": name(w.attack), "aim": w.aim, "total": round(w.total()), "tactics": round(w.tactics), "nudge": round(w.nudge), "like": round(w.like), "further": round(w.further), "ours": round(w.ours), "theirs": round(w.theirs),
                 "gives": w.gives.map(|g| round(g.0)), "mixed": round(w.mixed), "saves": w.saves.map(round), "gives exactly": w.gives.map(|g| g.2), "start": w.start.is_some(),
                 "usual": (usual[w.go] * 1e4).round() / 1e4, "habit": p.found.habit.iter().find(|q| q.0 == w.go).map(|q| (q.1 * 1e4).round() / 1e4) })
         }).collect();

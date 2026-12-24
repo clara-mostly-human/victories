@@ -583,6 +583,16 @@ pub struct Search<'a> {
     /// caller before a search from a new root (None: `Known::start`). A root kept from an
     /// earlier search keeps what was known along the line that led to it.
     pub root_known: Option<Known>,
+    /// `judged`: what values the positions and gives the turn shares in place of the network
+    judge: Option<&'a dyn Judge>,
+}
+
+/// What a position is worth and what the two are likely to do there, from something else than the network (`Search::judged`).
+pub trait Judge: Sync {
+    /// for fighter 0, -1 lost to 1 won, and what `turns` wants to know of the position again
+    fn value(&self, s: &State) -> (f32, Box<[f32]>);
+    /// the turns each may play and their shares; `root`: of the position on the board, for which there is more time
+    fn turns(&self, s: &State, kept: &[f32], root: bool) -> [Vec<(RawTurn, f32)>; 2];
 }
 
 /// A second network and the seat it gives the turn shares for.
@@ -1459,7 +1469,7 @@ const ON_ITS_WAY: f32 = 1.0;
 
 impl<'a> Search<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, cfg: PvConfig) -> Search<'a> {
-        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], tactics: None }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, onward: Default::default(), model: None, root_known: None }
+        Search { e, net, cfg, aim: Aims { tiles: [[None; 3]; 2], corner: [0; 2], tactics: None }, nodes: Vec::new(), index: Index::default(), path: Vec::new(), pass: Pass::default(), x: Inputs::default(), buf: Vec::new(), depth_hist: [0; 64], led: 0, onward: Default::default(), model: None, root_known: None, judge: None }
     }
 
     /// Searches with fighter `seat`'s turn shares taken from `net` (a fixed opponent whose
@@ -1468,6 +1478,15 @@ impl<'a> Search<'a> {
     pub fn model_opponent(&mut self, net: &'a PvNet, seat: usize) {
         self.model = Some((net, seat));
         self.clear();
+    }
+
+    /// A search by `judge` alone, without a network. One line at a time only.
+    pub fn judged(e: &'a Engine, judge: &'a dyn Judge, cfg: PvConfig) -> Search<'a> {
+        static NONE: std::sync::OnceLock<PvNet> = std::sync::OnceLock::new();
+        assert!(cfg.lead_at == 0 && !cfg.known, "the lead shots and what is known need the network");
+        let mut s = Search::new(e, NONE.get_or_init(|| PvNet::blank("", 1, 1, 0)), cfg);
+        s.judge = Some(judge);
+        s
     }
 
     /// Takes the tree out, to keep while the search itself (which borrows the engine and the
@@ -1500,12 +1519,23 @@ impl<'a> Search<'a> {
     }
 
     fn sight(&mut self, s: &State, known: Option<Known>) -> Node {
+        if let Some(j) = self.judge {
+            let (v, rest) = j.value(s);
+            return Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: Some(rest), known: None };
+        }
         sight_at(self.e, self.net, self.model, s, known, self.aim, &mut self.x, &mut self.pass)
     }
 
     /// Makes the turn lists of position `node`, which stands at `s`.
     fn lists(&mut self, node: usize, s: &State, even: f32) {
         if let Some(rest) = self.nodes[node].rest.take() {
+            if let Some(j) = self.judge {
+                self.nodes[node].acts = j.turns(s, &rest, node == 0).map(|l| {
+                    let flat = even / l.len() as f32;
+                    l.iter().filter_map(|(t, p)| Act::new(t, (1.0 - even) * p + flat)).collect()
+                });
+                return;
+            }
             self.nodes[node].acts = lists_at(self.e, self.net, self.model, s, even, self.aim, &rest, &mut self.pass, &mut self.buf);
         }
     }
@@ -1911,6 +1941,7 @@ impl<'a> Search<'a> {
     }
 
     fn run(&mut self, root: &State, count: u32, threads: usize, until: Option<std::time::Instant>, first: Option<FirstTurns>) -> u32 {
+        assert!(self.judge.is_none() || threads <= 1, "a judged search has one thread");
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Mutex;
@@ -2068,7 +2099,7 @@ impl<'a> Search<'a> {
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Mutex;
-        assert!(!self.cfg.known && self.model.is_none());
+        assert!(!self.cfg.known && self.model.is_none() && self.judge.is_none());
         let mut first = first;
         let Batching { flight, least, deep, patience, grace, loss, by_pair, again, cap, cores } = how;
         // whether thread `i` (the owner is 0) may work now
@@ -3071,6 +3102,38 @@ pub fn pick(visits: &[(RawTurn, u32)], wander: f64, rng: &mut Rng) -> RawTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_judged_search_goes_by_its_judge() {
+        // whoever is further to the east is ahead, and both may do anything they can: they dash there
+        struct East(Engine);
+        impl Judge for East {
+            fn value(&self, s: &State) -> (f32, Box<[f32]>) {
+                ((s.fighters[0].pos[0] - s.fighters[1].pos[0]) as f32 / 21.0, vec![7.0].into())
+            }
+            fn turns(&self, s: &State, kept: &[f32], root: bool) -> [Vec<(RawTurn, f32)>; 2] {
+                assert_eq!((kept, root), (&[7.0f32][..], s.tick == 0));
+                [0, 1].map(|x| {
+                    let l: Vec<RawTurn> = (0..GOS).filter(|g| crate::habits::may(&self.0, s, x, *g)).map(crate::movemap::turn_of).collect();
+                    let share = 1.0 / l.len() as f32;
+                    l.into_iter().map(|t| (t, share)).collect()
+                })
+            }
+        }
+        let e = Engine::shipped("columns-21");
+        let (s, by) = (e.new_match(1), East(e.clone()));
+        let mut search = Search::judged(&e, &by, PvConfig::default());
+        search.iterate(&s, 600);
+        assert_eq!(search.visits(), 600);
+        for x in [0, 1] {
+            let go = crate::stayout::go_of(&search.best(x));
+            let (mut n, mut both) = (s, [RawTurn::IDLE; 2]);
+            both[x] = crate::movemap::turn_of(go);
+            e.step(&mut n, &both);
+            let far = n.fighters[x].pos[0] - s.fighters[x].pos[0];
+            assert!(far >= 2, "fighter {x} goes {go}, {far} tiles east");
+        }
+    }
+
     /// `select_wide` picks the turn `select_plain` picks, with ties and turns never tried among them.
     #[test]
     #[cfg(target_arch = "aarch64")]

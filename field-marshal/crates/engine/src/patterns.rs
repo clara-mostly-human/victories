@@ -148,15 +148,18 @@ fn likely(replies: &[(usize, f32)], share: f32, most: usize) -> Vec<(usize, f32)
     l
 }
 
-/// The hp a turn of `x` and one of the other's bring at once, and the position after it, if both live.
-pub fn after(e: &Engine, s: &State, x: usize, ours: RawTurn, theirs: RawTurn) -> (f32, Option<State>) {
+/// What a win is worth beside the hp, where the patterns count in points of a hundred games won and an even position is worth none.
+const WIN: f32 = 50.0;
+
+/// The hp a turn of `x` and one of the other's bring at once, and the position after it; where that ends the game, whether `x` has won it (1), lost it (-1) or neither.
+pub fn after(e: &Engine, s: &State, x: usize, ours: RawTurn, theirs: RawTurn) -> (f32, Result<State, f32>) {
     let mut turns = [theirs; 2];
     turns[x] = ours;
     let mut n = *s;
     e.step(&mut n, &turns);
     let lost = [x, 1 - x].map(|i| (s.fighters[i].hp - n.fighters[i].hp) as f32);
-    let on = n.result.is_none() && n.fighters.iter().all(|f| f.alive);
-    (lost[1] - lost[0], on.then_some(n))
+    let won = |winner: u8| if winner as usize == x + 1 { 1.0 } else { -1.0 };
+    (lost[1] - lost[0], n.result.map_or(Ok(n), |r| Err(r.winner.map_or(0.0, won))))
 }
 
 /// The turns `x` has: every move it can make, alone and with each weapon that is ready, the gun and the frost where the other stands, the gun also where its likeliest move `h` takes it.
@@ -308,7 +311,7 @@ impl Patterns {
             let ours = played(o, e, s, x, w, replies);
             likely.iter().map(|(h, p)| {
                 let (hp, n) = after(e, s, x, ours, *h);
-                p * (hp + n.map_or(0.0, |n| self.worth(&look(o, e, &n, x, &near))))
+                p * (hp + n.map_or_else(|won| WIN * won, |n| self.worth(&look(o, e, &n, x, &near))))
             }).sum()
         }).collect()
     }
@@ -386,6 +389,17 @@ mod tests {
         assert_eq!([met[0], met[1], met[5]], [0.0, -1.5, -1.5]);
         // (and one that comes out itself is met by standing still)
         assert_eq!(meets(&e, &s, 0, &[([5, 3], there[0].1, 1.0)], |n| if n.fighters[0].cd_move > 0 { -3.0 } else { 3.0 })[0], 3.0);
+    }
+
+    #[test]
+    fn a_kill_is_a_win() {
+        let e = Engine::shipped("columns-21");
+        let mut s = e.new_match(1);
+        (s.fighters[0].pos, s.fighters[1].pos, s.fighters[1].hp) = ([10, 4], [10, 5], 5);
+        let push = RawTurn { attack: AttackIn::Named { attack: weapons(&e)[1] as u8, target: TargetIn::Missing }, ..RawTurn::IDLE };
+        assert_eq!(after(&e, &s, 0, push, RawTurn::IDLE).1.err(), Some(1.0));
+        assert_eq!(after(&e, &s, 1, RawTurn::IDLE, push).1.err(), Some(-1.0));
+        assert!(after(&e, &s, 0, RawTurn::IDLE, RawTurn::IDLE).1.is_ok());
     }
 
     #[test]
