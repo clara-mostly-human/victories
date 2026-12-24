@@ -1,7 +1,7 @@
 //! A network on one processor core, many boards at once (`corenet.c`): what the search's own core does for boards that wait for the
 //! Neural Engine while it has nothing else to do.
 
-use crate::OUT;
+use crate::{Tables, OUT};
 use victris_engine::pvnet::{PvNet, CLASSES, IN};
 
 #[repr(C)]
@@ -46,6 +46,16 @@ pub(crate) fn last_layer(net: &PvNet) -> (Vec<f32>, Vec<f32>) {
     bias.resize(OUT, 0.0);
     (last, bias)
 }
+/// A network's weights as the kernels read them: all of them in one buffer, the biases in another; the score and the kinds of turn
+/// side by side.
+pub fn layers(net: &PvNet, t: &Tables) -> (Vec<u16>, Vec<f32>) {
+    let (l, h1, h2) = (net.layout(), net.h1, net.h2);
+    let (last, out) = last_layer(net);
+    let bias = [&net.w[l.b1..l.b1 + h1], &net.w[l.b2..l.b2 + h2], &out].concat();
+    let halves: Vec<u16> = net.w[l.t1..l.b1].iter().chain(&t.rows(net)).chain(&net.w[l.t2..l.b2]).chain(&last).map(|v| half(*v)).collect();
+    (halves, bias)
+}
+
 /// f32 to the nearest half float.
 pub fn half(v: f32) -> u16 {
     let b = v.to_bits();

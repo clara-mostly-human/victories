@@ -19,6 +19,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 @protocol MTLFunction
 @end
 @protocol MTLComputePipelineState
+@property(readonly) NSUInteger threadExecutionWidth;
 @end
 @protocol MTLLibrary
 - (id<MTLFunction>)newFunctionWithName:(NSString*)n;
@@ -35,6 +36,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 @end
 @protocol MTLComputeCommandEncoder
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;
+- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i;
 - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)p;
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;
@@ -58,6 +60,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
 - (void)addResidencySet:(id<MTLResidencySet>)s;
 @end
 @protocol MTLDevice
+@property(readonly) uint64_t recommendedMaxWorkingSetSize;
 - (id<MTLCommandQueue>)newCommandQueue;
 - (id<MTLSharedEvent>)newSharedEvent;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o;
