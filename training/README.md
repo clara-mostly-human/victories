@@ -15,7 +15,7 @@ the training games, this folder can go.
 | `ownleak` | looks in finished games for a side that knew more than it saw |
 | `owndiff` | compares two games files, turn by turn |
 | `choices MAP NET LINES MANY OUT FILE.own...` | writes positions with every turn's lines, mean and table share, for another search to be checked against |
-| `padstarts MAP OUT NEARER TURNS...` | boards of our own games before a pad refills, for games to begin on |
+| `padstarts MAP OUT NEARER TURNS...` | boards of our own games before a pad refills, in low-hp fights and late in a game (tick 440 to 499), for games to begin on |
 | `steptest` | solves turns as a table of moves and says how far a search is from it |
 
 ## What a map's folder says
@@ -35,7 +35,7 @@ the training games, this folder can go.
 | `by_table` | on | none | the lesson's value from the root solved as a table |
 | `mix.txt` | 12000 | 12000 | the final move is drawn from the solved mix |
 | `rivals.txt` | 30 of 100 games | 20 of 100 | attackers as the other side |
-| `starts.txt` | columns 25 of 100 | 40 of 100 | games that begin before a pad refills |
+| `starts.txt` | columns 35 of 100 | 40 of 100 | games that begin before a pad refills or in a low-hp fight; late boards come after columns 270 and pillars 230 |
 
 Never put a network, a game log or a real opponent's replay in this folder.
 

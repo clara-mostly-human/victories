@@ -35,6 +35,25 @@ fn main() {
     let turn = |h: &str| RawTurn::unpack(u32::from_str_radix(h, 16).expect("a turn"));
     let games: Vec<String> = a[3..].iter().flat_map(|f| std::fs::read_to_string(f).unwrap().lines().filter(|l| l.split(' ').next() == Some(map)).map(str::to_string).collect::<Vec<_>>()).collect();
     let mut out = std::fs::File::create(&a[1]).unwrap();
+    // "late" (asked Dec 24, 00:15Z: 3% of the training's games reach tick 480): a turn from tick 440 to 469 and one from 470 to 499 of every game that gets there; SEAT has more hp
+    let mut late: [Vec<String>; 2] = Default::default();
+    for l in &games {
+        let w: Vec<&str> = l.split(' ').filter(|x| !x.is_empty()).collect();
+        let mut s = e.new_match(w[2].parse().unwrap());
+        let salt = w[1].parse::<u64>().unwrap().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for (t, x) in w[3..].iter().enumerate() {
+            if s.result.is_some() { break }
+            if [440 + (salt >> 40) as i32 % 30, 470 + (salt >> 20 & 0xffff) as i32 % 30].contains(&s.tick) {
+                let i = (s.fighters[1].hp > s.fighters[0].hp || s.fighters[1].hp == s.fighters[0].hp && salt >> 63 == 1) as usize;
+                late[i].push(format!("late {t} {i} {} {} {}", w[2], w[1], w[3..3 + t].join(" ")));
+            }
+            let (f, g) = x.split_once(',').unwrap();
+            e.step(&mut s, &[turn(f), turn(g)]);
+        }
+    }
+    let most = late[0].len().min(late[1].len());
+    for i in 0..most { for f in &late { writeln!(out, "{}", f[i]).unwrap(); } }
+    println!("late: boards {} and {}, {} written", late[0].len(), late[1].len(), 2 * most);
     for (kind, name) in [(PadKind::Power, "power-pad"), (PadKind::Health, "health-pad"), (PadKind::Health, "low-hp")] {
         let pads: Vec<(usize, _)> = e.map.pads.iter().enumerate().filter(|(_, p)| p.kind == kind).map(|(i, p)| (i, steps(&e, p.pos))).collect();
         let mut found: [Vec<String>; 2] = Default::default();
