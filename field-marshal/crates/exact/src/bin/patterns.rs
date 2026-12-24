@@ -30,7 +30,7 @@ use victris_engine::ownlog::{Game, BEFORE};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{PvConfig, Search};
 use victris_engine::patterns::{after, look, turns, WIDE};
-use victris_engine::state::{FState, NO_BUFF};
+use victris_engine::state::{FState, State, NO_BUFF};
 use victris_engine::tactics::{attack_of, by_habit};
 use victris_engine::RawTurn;
 use victris_exact::go_of;
@@ -44,6 +44,19 @@ const PAD: usize = 86 - WIDE;
 /// Over how many ticks after a turn of the self-play its searches are asked what they made of it.
 const SAID: usize = 20;
 
+/// The position of which fighter 0 knows `a` and fighter 1 `b`: of each what is its own.
+fn joined(a: &State, b: &State) -> State {
+    let mut s = *a;
+    s.fighters[1] = b.fighters[1];
+    let own = |s: &State, x: u8| -> (Vec<_>, Vec<_>) { (s.projectiles().iter().filter(|p| p.owner == x).copied().collect(), s.areas().iter().filter(|p| p.owner == x).copied().collect()) };
+    let [(p, q), (v, w)] = [own(a, 0), own(b, 1)];
+    let (p, q) = ([p, v].concat(), [q, w].concat());
+    (s.n_projectiles, s.n_areas) = (p.len().min(s.projectiles.len()) as u8, q.len().min(s.areas.len()) as u8);
+    p.iter().zip(&mut s.projectiles).for_each(|(p, to)| *to = *p);
+    q.iter().zip(&mut s.areas).for_each(|(p, to)| *to = *p);
+    s
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let number = |n: &str, or: usize| args.windows(2).find(|a| a[0] == n).map_or(or, |a| a[1].parse().unwrap());
@@ -54,6 +67,7 @@ fn main() {
     let (part, next) = (number("--part", 2), AtomicUsize::new(0));
     let near = near_waits(l.o.c.m);
     let known = number("--known", 0) > 0;
+    let dark = number("--dark", 0) > 0;
     let value = args.windows(2).any(|a| a[0] == "--value" && a[1] == "1");
     let net = args.windows(2).find(|a| a[0] == "--net").map(|a| PvNet::load(std::path::Path::new(&a[1])).expect("cannot read the network"));
     let write = |rows: &[f32]| {
@@ -160,12 +174,22 @@ fn main() {
             let mut said = vec![[f32::NAN; 2]; last + 1];
             g.recs.iter().for_each(|r| said[r.tick as usize][r.me as usize & 1] = r.q.unwrap_or(f32::NAN));
             let mut all = Vec::new();
-            for r in g.recs.iter().filter(|r| r.kind != BEFORE && (r.tick as usize + r.me as usize) % part == 0 && r.s.fighters.iter().all(|f| f.alive) && can_see(&l.e.rules, &l.e.map, r.s.fighters[0].pos, r.s.fighters[1].pos)) {
+            let mut by = vec![[None; 2]; last + 1];
+            g.recs.iter().for_each(|r| by[r.tick as usize][r.me as usize & 1] = Some(&r.s));
+            for r in g.recs.iter().filter(|r| r.kind != BEFORE && (r.tick as usize + r.me as usize) % part == 0 && r.s.fighters.iter().all(|f| f.alive)) {
+                let sees = |s: &State| can_see(&l.e.rules, &l.e.map, s.fighters[0].pos, s.fighters[1].pos);
+                // (out of sight the position as it really was, each side's half from its own lessons)
+                let was = match by[r.tick as usize] {
+                    [Some(a), Some(b)] if dark => Some(joined(a, b)).filter(|s| !sees(s)),
+                    _ => None,
+                };
+                if was.is_none() && !sees(&r.s) { continue }
+                let was = was.as_ref().unwrap_or(&r.s);
                 let (t, x) = (r.tick as usize, r.me as usize);
                 let lead = |t: usize| { let h = hp[t.min(last + 1)]; h[x] - h[1 - x] };
                 if lead(t).is_nan() { continue }
                 all.extend([(k * 1000 + n) as f32, t as f32, lead(t + 12) - lead(t), lead(t + 24) - lead(t)]);
-                all.extend(look(&l.o, l.e, &r.s, x, &near));
+                all.extend(look(&l.o, l.e, was, x, &near));
                 let (sign, won) = (if x == 0 { 1.0 } else { -1.0 }, g.z.signum() as f32);
                 let next: Vec<f32> = (t + 1..=t + SAID).map(|t| said.get(t).map_or(won, |q| q[x])).filter(|q| !q.is_nan()).collect();
                 let then = |n: usize| { let h = hp[(t + n).min(last + 1)]; [h[x], h[1 - x]] };

@@ -50,6 +50,7 @@ pub mod setuppack;
 pub mod setups;
 pub mod shots;
 pub mod costs;
+pub mod courses;
 pub mod stayout;
 pub mod state;
 pub mod step;

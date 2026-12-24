@@ -10,11 +10,12 @@ use victris_engine::cooling::Cooling;
 use victris_engine::heals::Heals;
 use victris_engine::healths::Healths;
 use victris_engine::late::Late;
+use victris_engine::courses::{Courses, Mind};
 use victris_engine::crossing::{onepass::{afar::Afar, hot::Hot, oneturn::near_waits, icy::Icy, padtables::{self, PadTables}, ring::Ring, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
 use victris_engine::geom::{chebyshev, P};
 use victris_engine::mapped;
 use victris_engine::movemap::{facts::Facts, turn_of, Wait, GOS};
-use victris_engine::guess::Guess;
+use victris_engine::guess::{Guess, RARE};
 use victris_engine::patterns::{look, Patterns, LIKELY, WIDE};
 use victris_engine::pvsearch::{Judge, PvConfig, Search};
 use victris_engine::searcher::go_name;
@@ -56,12 +57,16 @@ pub struct Layers {
     patterns: Option<Patterns>,
     /// what the other does this very turn, its weapon too, and how many of its turns the positions are looked at with (0: the habits' moves, no weapon)
     guess: Option<Guess>,
+    /// a smaller one for the many positions of the search over plans (weapon and move alone)
+    quick: Option<Guess>,
     turns: usize,
     /// how much it counts, out of the other's sight, what coming into it brings by the patterns (`Patterns::met`)
     met: f32,
     /// what judges the positions of the search turn after turn (`further`), and how many lines it has; 0: no search
     judge: Option<Patterns>,
     lines: u32,
+    /// the ticks its lines go on for, over plans in place of single turns (`Courses`); 0: turn after turn
+    onward: i32,
 }
 
 /// What the exact solver says of a turn: as it is, with us not able to dash after it, and with them not able to.
@@ -79,7 +84,7 @@ pub enum Tables {
 }
 
 /// The judge of the search turn after turn: what positions brought in played games, and what is played in them.
-struct ByPatterns<'a> {
+pub struct ByPatterns<'a> {
     l: &'a Layers,
     judge: &'a Patterns,
     guess: &'a Guess,
@@ -98,7 +103,21 @@ impl Judge for ByPatterns<'_> {
             return [0, 1].map(|x| self.guess.turns(&self.l.o, self.l.e, s, x, &self.near, 1.0, usize::MAX));
         }
         let (a, b) = rows.split_at(WIDE);
-        self.guess.both(&self.l.o, self.l.e, s, [a, b].map(|r| r.try_into().unwrap()))
+        self.guess.both(&self.l.o, self.l.e, s, [a, b].map(|r| Some(r.try_into().unwrap())), RARE)
+    }
+}
+
+impl Mind for ByPatterns<'_> {
+    fn worth(&self, s: &State) -> f32 {
+        self.value(s).0
+    }
+
+    fn turns(&self, s: &State, who: [bool; 2], root: bool) -> [Vec<(RawTurn, f32)>; 2] {
+        if root {
+            return Judge::turns(self, s, &[], true);
+        }
+        let rows = [0, 1].map(|x| who[x].then(|| look(&self.l.o, self.l.e, s, x, &self.near)));
+        self.l.quick.as_ref().unwrap_or(self.guess).both(&self.l.o, self.l.e, s, rows.each_ref().map(Option::as_ref), RARE)
     }
 }
 
@@ -145,6 +164,9 @@ impl Layers {
         if let Ok(b) = read(".judge") {
             l.judge = Some(Patterns::read(&b)?);
         }
+        if let Ok(b) = read(".quick") {
+            l.quick = Some(Guess::read(&b)?);
+        }
         if let Ok(b) = read(".guess") {
             l.guess = Some(Guess::read(&b)?);
         }
@@ -187,7 +209,7 @@ impl Layers {
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
         o.ring = Some(Ring::of(e, c));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, turns: 0, met: 0.0, judge: None, lines: 0 };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, quick: None, turns: 0, met: 0.0, judge: None, lines: 0, onward: 0 };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -248,7 +270,7 @@ impl Layers {
             "like" => self.shares.like = v[0],
             "guess" => self.turns = v[0] as usize,
             "met" => self.met = v[0],
-            "lines" => (self.lines, self.shares.further) = (v[0] as u32, v[1]),
+            "lines" => (self.lines, self.shares.further, self.onward) = (v[0] as u32, v[1], v.get(2).map_or(0, |x| *x as i32)),
             "press" => o.press = v[0],
             "walk" => o.walk = v[0] != 0.0,
             "deep" => o.deep = v[0] as usize,
@@ -325,13 +347,18 @@ impl Layers {
     /// What `Search` makes of every way fighter `x` has, both going on turn after turn: points of a hundred games won, 50 a sure win. A way few lines went through counts as a bit
     /// worse than the position, the more so the fewer.
     pub fn further(&self, s: &State, x: usize) -> Vec<((usize, Option<usize>), f32)> {
-        let Some((judge, guess)) = self.judge.as_ref().zip(self.guess.as_ref()).filter(|_| self.lines > 0) else { return Vec::new() };
-        let by = ByPatterns { l: self, judge, guess, near: near_waits(self.o.c.m) };
-        let mut search = Search::judged(self.e, &by, PvConfig::default());
-        search.iterate(s, self.lines);
-        let now = if x == 0 { search.value() } else { -search.value() } - UNTRIED;
+        let Some(by) = self.mind().filter(|_| self.lines > 0) else { return Vec::new() };
+        let (now, root): (f32, Vec<(RawTurn, u32, f32)>) = if self.onward > 0 {
+            let t = Courses { e: self.e, c: self.o.c, mind: &by, ticks: self.onward, ends: true }.search(s, self.lines);
+            (t.value(), t.root()[x].iter().map(|a| (a.turn, a.n, a.mean())).collect())
+        } else {
+            let mut search = Search::judged(self.e, &by, PvConfig::default());
+            search.iterate(s, self.lines);
+            (search.value(), search.root()[x].clone())
+        };
+        let now = if x == 0 { now } else { -now } - UNTRIED;
         let mut out: Vec<((usize, Option<usize>), u32, f32)> = Vec::new();
-        for (t, n, won) in &search.root()[x] {
+        for (t, n, won) in &root {
             let way = (crate::go_of(t), attack_of(t));
             match out.iter_mut().find(|o| o.0 == way) {
                 Some(o) => (o.1, o.2) = (o.1 + n, o.2 + won * *n as f32),
@@ -339,6 +366,11 @@ impl Layers {
             }
         }
         out.into_iter().map(|(way, n, sum)| (way, SURE * (sum + DOUBT * now) / (n as f32 + DOUBT))).chain([(ELSE, SURE * now)]).collect()
+    }
+
+    /// What the patterns of played games say of positions, where there are any.
+    pub fn mind(&self) -> Option<ByPatterns<'_>> {
+        Some(ByPatterns { l: self, judge: self.judge.as_ref()?, guess: self.guess.as_ref()?, near: near_waits(self.o.c.m) })
     }
 
     /// What the look many ticks ahead says, and the milliseconds it took.

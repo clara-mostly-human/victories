@@ -17,7 +17,7 @@ const WEAPONS: usize = 4;
 /// Which move of the other's it goes for (`aimed`), or none.
 const AIMS: usize = GOS + 1;
 /// A turn less likely than this is left out.
-const RARE: f32 = 0.004;
+pub const RARE: f32 = 0.004;
 /// How many moves of the other's a weapon is aimed at in `Guess::both`.
 const AIMED: usize = 2;
 
@@ -97,8 +97,8 @@ impl Guess {
         Ok(Guess { weapon: lot(long[0], WIDE, WEAPONS)?, go: lot(long[1], WIDE + 1, GOS)?, aim: lot(long[2], WIDE + 2, AIMS)? })
     }
 
-    /// Every weapon and move (as the map is folded over) fighter `i` may use now, with the odds of both together. `row`: what the position looks like to it.
-    fn plain(&self, e: &Engine, s: &State, i: usize, row: &Row) -> Vec<(usize, usize, f32)> {
+    /// Every weapon and move (as the map is folded over) fighter `i` may use now, with the odds of both together, but for weapons rarer than `rare`. `row`: what the position looks like to it.
+    fn plain(&self, e: &Engine, s: &State, i: usize, row: &Row, rare: f32) -> Vec<(usize, usize, f32)> {
         let f = &s.fighters[i];
         let mut row: Vec<f32> = [&row[..], &[0.0]].concat();
         // (the weapons as the lessons have them: by their number in the rules)
@@ -106,7 +106,7 @@ impl Guess {
         let can: Vec<usize> = (0..GOS).filter(|g| may(e, s, i, *g)).map(|g| folded(e, f.pos, g)).collect();
         let mut out = Vec::new();
         for (w, p) in odds(&self.weapon.answers(&row[..WIDE], WEAPONS), ready) {
-            if p < RARE {
+            if p < rare {
                 continue;
             }
             row[WIDE] = w as f32;
@@ -120,7 +120,7 @@ impl Guess {
         let (at, other) = (s.fighters[i].pos, s.fighters[1 - i].pos);
         let row = look(o, e, s, i, near);
         let mut aims = [&row[..], &[0.0, 0.0]].concat();
-        let mut out = made(o, e, at, other, &self.plain(e, s, i, &row), |w, g| {
+        let mut out = made(o, e, at, other, &self.plain(e, s, i, &row, RARE), |w, g| {
             (aims[WIDE], aims[WIDE + 1]) = (w as f32, g as f32);
             odds(&self.aim.answers(&aims, AIMS), |_| true).into_iter().map(|(a, r)| (if a < GOS { folded(e, at, a) } else { a }, r)).collect()
         });
@@ -135,9 +135,9 @@ impl Guess {
     }
 
     /// The turns of both and their odds, their weapons aimed at the likeliest `AIMED` moves of the one they are meant for: a fraction of the work of `turns`, for the many
-    /// positions of a search. `rows`: what the position looks like to each.
-    pub fn both(&self, o: &OnePass, e: &Engine, s: &State, rows: [&Row; 2]) -> [Vec<(RawTurn, f32)>; 2] {
-        let plain = [0, 1].map(|i| self.plain(e, s, i, rows[i]));
+    /// positions of a search. `rows`: what the position looks like to each; one without does not choose and is taken to stay. Weapons rarer than `rare` are left out.
+    pub fn both(&self, o: &OnePass, e: &Engine, s: &State, rows: [Option<&Row>; 2], rare: f32) -> [Vec<(RawTurn, f32)>; 2] {
+        let plain = [0, 1].map(|i| rows[i].map_or_else(|| vec![(0, 0, 1.0)], |row| self.plain(e, s, i, row, rare)));
         [0, 1].map(|i| {
             let (at, other) = (s.fighters[i].pos, s.fighters[1 - i].pos);
             let mut goes = [0.0f32; GOS];
