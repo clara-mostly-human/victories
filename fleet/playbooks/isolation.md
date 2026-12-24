@@ -240,15 +240,20 @@ The whole 440 games: 206-202-32 (50.5% +-4.5).
 - On the turns really made against songbird (17,783 on pillars, 24,366 on columns, `hidbot --claims`) the new price tells better than the old one what the next 3, 5 and 8 turns take, on both maps.
 - What it takes of a setup it has on us is as said on pillars too (1,500 games): 1.08 of each hp when it sees us, 0.56 when it doesn't, 0.41 with our step slowed.
 
-**The explore and track rules are better: `isolation-explore-track-pillars.json`** (on columns only: `isolation-explore-track.json`). In place of `unseen_open` a map has `unseen_price`
-0.01, `unseen_near` 0.25, `unseen_worth` 0.01 and `unseen_seek` 1.0: the risk of blind shots and what a move gives up of going after the other or of exploring (the pads, then the best
-lookout) are taken off a move together, at the search's root and in the choice between moves searched about as much. No lists to load.
+**Better, and built into the program: the explore and track rules** (`crates/bot/src/dark.rs`). On turns out of the other's sight the risk of blind shots and what a move gives up of
+going after the other or of exploring (the pads, then the best lookout) are taken off a move together, at the search's root and in the choice between moves searched about as much.
+Every bot with a network plays by them on columns and pillars. There is nothing to switch on and there are no lists to load: a scout's playbook is `isolation-open.json`.
 
+- A build from before that needs `isolation-explore-track-pillars.json`, which names them (`unseen_price` 0.01, `unseen_near` 0.25, `unseen_worth` 0.01, `unseen_seek` 1.0). A newer one passes over
+  these words and plays the same turns, all of them in 12 games on the two maps.
+- `unseen_open` still puts the hidden-step rule in their place, so don't give a new build one of the two `isolation-open-steps` playbooks. That rule goes, with its lists, once the last games of
+  its second form (`unseen_goals`) are in.
 - against the same bot with `unseen_open`, both with the new price of blind shots, 800 lines: columns 112-73-15 (59.8% +-6.5), pillars 103-80-17 (55.8% +-6.6). Hits are level; it has more
   of the later power pads, 1.33 a game against 1.07 on columns, 1.51 against 1.24 on pillars.
+- both at once against these rules alone, columns: 76-113-11 (40.8% +-6.6).
 - against the same bot without either, with the old price, columns: 192-142-26 (56.9% +-4.9).
 
-**Way back:** `isolation-open.json`.
+**Way back:** the release before.
 
 ## One bot on a whole Mac (`air-trees.json`)
 
