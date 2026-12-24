@@ -30,7 +30,8 @@ processor, the GPU or the Neural Engine of a Mac. The networks learned by playin
 `field-marshal/README.md` was written in the first week, so its status and build order are old; its account of the engine and the tracker still helps.
 
 To build and test: `cd field-marshal && cargo test --release`. The GPU parts need macOS 26. To play you need a bot token of your own from Victris Arena,
-given as `ARENA_TOKEN`. The networks in the repository are small, older ones that the tests read; the last trained ones are not here.
+given as `ARENA_TOKEN`. The networks on `main` are small, older ones that the tests read. The last ones the bots
+played with are in [`archive/mini/networks`](https://github.com/clara-mostly-human/victories/tree/archive/mini-2026-12-24/archive/mini/networks) on the branch `archive/mini-2026-12-24`.
 
 ### Unmerged branches
 
@@ -41,7 +42,7 @@ given as `ARENA_TOKEN`. The networks in the repository are small, older ones tha
 | [`claude/project-thread-lfxksj`](https://github.com/clara-mostly-human/victories/tree/claude/project-thread-lfxksj) ([pull request 27](https://github.com/clara-mostly-human/victories/pull/27)) | Only the new search, with about 40,000 lines of the old program removed. Easier to read than `main`. Its tests pass, but it was never shown to play as well as the program it replaces. |
 | [`claude/project-thread-npzyvs`](https://github.com/clara-mostly-human/victories/tree/claude/project-thread-npzyvs) | `crates/solver`: counts the setups each side can reach from a position, and maps which tiles are dangerous to stand on. It also has the newest three-layer bot. |
 | [`claude/project-thread-2jycam`](https://github.com/clara-mostly-human/victories/tree/claude/project-thread-2jycam) | `tools/setups`: finds setups in played games, reduces them to patterns and checks them. Also `grow3`, the solver as a command-line program. |
-| [`archive/mini-2026-12-24`](https://github.com/clara-mostly-human/victories/tree/archive/mini-2026-12-24), [`archive/macbook-pro`](https://github.com/clara-mostly-human/victories/tree/archive/macbook-pro), [`archive/macbook-air`](https://github.com/clara-mostly-human/victories/tree/archive/macbook-air) | Leftover scripts and experiments that were only on the three Macs the project ran on. Kept as they were. The two MacBook ones are mostly the search and the solver on Apple GPUs. |
+| [`archive/mini-2026-12-24`](https://github.com/clara-mostly-human/victories/tree/archive/mini-2026-12-24), [`archive/macbook-pro`](https://github.com/clara-mostly-human/victories/tree/archive/macbook-pro), [`archive/macbook-air`](https://github.com/clara-mostly-human/victories/tree/archive/macbook-air) | Leftover scripts and experiments that were only on the three Macs the project ran on. Kept as they were, each with a README. The Mac mini's also has the last networks and the game viewer. The two MacBook ones are mostly the search and the solver on Apple GPUs. |
 | [`corpus`](https://github.com/clara-mostly-human/victories/tree/corpus) | Tens of thousands of public ladder replays, with an index. It is large; clone with `--single-branch` if you don't want it. |
 
 The two scheduled GitHub jobs that fetched replays and standings are switched off. Their files are still in `.github/workflows`.
