@@ -240,13 +240,13 @@ The whole 440 games: 206-202-32 (50.5% +-4.5).
 - On the turns really made against songbird (17,783 on pillars, 24,366 on columns, `hidbot --claims`) the new price tells better than the old one what the next 3, 5 and 8 turns take, on both maps.
 - What it takes of a setup it has on us is as said on pillars too (1,500 games): 1.08 of each hp when it sees us, 0.56 when it doesn't, 0.41 with our step slowed.
 
-**On columns the explore and track rules are better: `isolation-explore-track.json`.** In place of `unseen_open` that map has `unseen_price` 0.01, `unseen_near` 0.25, `unseen_worth` 0.01
-and `unseen_seek` 1.0: the risk of blind shots and what a move gives up of going after the other or of exploring (the pads, then the best lookout) are taken off a move together, at the
-search's root and in the choice between moves searched about as much. No lists to load. Pillars is as in `isolation-open-steps-pillars.json` until the same match is in there.
+**The explore and track rules are better: `isolation-explore-track-pillars.json`** (on columns only: `isolation-explore-track.json`). In place of `unseen_open` a map has `unseen_price`
+0.01, `unseen_near` 0.25, `unseen_worth` 0.01 and `unseen_seek` 1.0: the risk of blind shots and what a move gives up of going after the other or of exploring (the pads, then the best
+lookout) are taken off a move together, at the search's root and in the choice between moves searched about as much. No lists to load.
 
-- columns, against the same bot with `unseen_open`: 112-73-15 (59.8% +-6.5), both with the new price of blind shots, 800 lines. Hits are level; it has more of the later power pads,
-  1.33 a game against 1.07.
-- columns, against the same bot without either, with the old price: 192-142-26 (56.9% +-4.9).
+- against the same bot with `unseen_open`, both with the new price of blind shots, 800 lines: columns 112-73-15 (59.8% +-6.5), pillars 103-80-17 (55.8% +-6.6). Hits are level; it has more
+  of the later power pads, 1.33 a game against 1.07 on columns, 1.51 against 1.24 on pillars.
+- against the same bot without either, with the old price, columns: 192-142-26 (56.9% +-4.9).
 
 **Way back:** `isolation-open.json`.
 
