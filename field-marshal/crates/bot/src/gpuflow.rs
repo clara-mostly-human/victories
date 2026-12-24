@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
-use victris_engine::mixturn::{How, Mixed, Table};
+use victris_engine::mixturn::{self, How, Mixed};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::{Engine, RawTurn, State};
@@ -410,6 +410,17 @@ pub struct Mix {
     pub back: Duration,
 }
 
+/// The tree as `mixturn` asks it, with so many batches out at once.
+struct Under<'a> {
+    tree: &'a mut Tree,
+    out: usize,
+}
+impl mixturn::Pairs for Under<'_> {
+    type Lost = Lost;
+    fn fill(&mut self, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<Instant>) -> Result<u32, Lost> { self.tree.fill_pairs(pairs, floor, lines, until, self.out) }
+    fn pair(&mut self, i: usize, j: usize) -> (f32, u32) { self.tree.pair(i, j) }
+}
+
 /// Why a search found nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nothing {
@@ -537,12 +548,9 @@ impl Seat {
             let root = tree.root();
             let earned = tree.earned(cfg);
             let value = tree.value();
-            let tree = std::cell::RefCell::new(&mut *tree);
-            let cell = |i: usize, j: usize| tree.borrow_mut().pair(i, j);
-            if let Some(t) = Table::of(e, s, &root, m.me, &m.how, &cell) {
-                let filled = tree.borrow_mut().fill_pairs(&t.pairs(), m.how.floor, pairs, until, out);
-                whole = filled.is_ok();
-                mixed = t.solve(&m.how, &cell).filter(|_| whole);
+            match mixturn::choose(e, s, &root, m.me, &m.how, &mut Under { tree: &mut *tree, out }, pairs, until) {
+                Ok(m) => mixed = m,
+                Err(Lost) => whole = false,
             }
             said = Some((root, earned, value));
         }

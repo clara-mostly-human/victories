@@ -2961,12 +2961,10 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let mut mixed = None;
             if pb.tree_pv_mix > 0.0 {
                 let how = pb.mix_how();
-                let table = victris_engine::mixturn::Table::of(e, &s, &root, me, &how, &|i, j| search.pair(i, j));
-                if let Some(table) = table {
-                    let (lines, until) = if pb.tree_iters > 0 { (pb.tree_iters.saturating_sub(done), None) } else { (u32::MAX, Some(started + std::time::Duration::from_millis(deadline))) };
-                    done += search.fill_pairs(&s, &table.pairs(), how.floor, lines, until);
-                    mixed = table.solve(&how, &|i, j| search.pair(i, j));
-                }
+                let (lines, until) = if pb.tree_iters > 0 { (pb.tree_iters.saturating_sub(done), None) } else { (u32::MAX, Some(started + std::time::Duration::from_millis(deadline))) };
+                let mut under = OnePair { search: &mut search, root: &s, done: 0 };
+                let Ok(m) = victris_engine::mixturn::choose(e, &s, &root, me, &how, &mut under, lines, until);
+                (mixed, done) = (m, done + under.done);
             }
             let Some((turn, q)) = pv_turn(t, pb, &s, &root, mixed.as_ref()) else { return idle };
             let wide = |x: usize| root[x].iter().map(|a| (a.0, a.1, a.2 as f64)).collect::<Vec<_>>();
@@ -4100,6 +4098,22 @@ pub(crate) fn setup_book(pb: &Playbook, e: &Engine) -> Option<&'static victris_e
 
 fn allowed(gos: victris_engine::stayout::Gos, t: &RawTurn) -> bool {
     gos == 0 || gos >> victris_engine::stayout::go_of(t) & 1 != 0
+}
+
+/// The search one line at a time as `mixturn` asks it.
+struct OnePair<'a, 'b> {
+    search: &'a mut victris_engine::pvsearch::Search<'b>,
+    root: &'a State,
+    done: u32,
+}
+impl victris_engine::mixturn::Pairs for OnePair<'_, '_> {
+    type Lost = std::convert::Infallible;
+    fn fill(&mut self, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<Instant>) -> Result<u32, Self::Lost> {
+        let did = self.search.fill_pairs(self.root, pairs, floor, lines, until);
+        self.done += did;
+        Ok(did)
+    }
+    fn pair(&mut self, i: usize, j: usize) -> (f32, u32) { self.search.pair(i, j) }
 }
 
 /// The turn the learned search plays from its root in sight, and what it is worth: the one most lines
