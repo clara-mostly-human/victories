@@ -3,6 +3,8 @@
 //!   compare games NETS MAP FIRST GAMES LINES > GAMES.txt        whole games of that search with itself, LINES a move; each is one fighter's knowledge (`State::since`)
 //!   compare look NETS MAP GAMES.txt FROM MANY WAY.. > SAID.txt  what each way says of MANY places (`places`) from number FROM on, every COMPARE_STEP=1st of them,
 //!                                                               or only those whose numbers are in COMPARE_ONLY="3 17 20"
+//!   compare play NETS MAP FIRST GAMES WAY WAY                   whole games of the first way against the second, each start twice with the seats swapped; both know all. A line
+//!                                                               GAME for each: its number, the first way's points, hp of both, ticks, ms a move of both; the score at the end
 //! WAY: `s330000` the processor, one line after the other, so many new lines a tick; `j2000000` the same with a new tree at the last tick, the judge; `g600000` the GPU as the live bots have it (2 batches out, 2,048 lines waiting);
 //!      `e330000` the Neural Engine with five threads that make its batches (4 batches out, 2,048 waiting, up to 8 lines as one; models in the folder COMPARE_MODELS); `@450` in place of
 //!      the lines: so many ms. Letters behind it: `o2` batches out, `w2048` lines waiting, `t8` lines as one, `b1024` boards a batch, `n512` thousand boards kept,
@@ -139,6 +141,44 @@ fn think(side: &mut Side, e: &Engine, before: Option<&State>, s: &State, lines: 
     }
 }
 
+/// The turn that a way sends as fighter `me`: by chance in the first ticks, so that no two games are alike, then the one most lines went through.
+fn sent(root: &Root, me: usize, tick: i32, rng: &mut Rng) -> RawTurn {
+    pick(&root[me].iter().map(|a| (a.0, a.1)).collect::<Vec<_>>(), if tick < 12 { 1.0 } else { 0.0 }, rng)
+}
+/// Whole games of the first way against the second. Returns the first one's points, a game each.
+pub fn play(e: &Engine, net: &PvNet, first: usize, games: usize, ways: &[String]) -> Vec<f64> {
+    let lines = ways.iter().map(|w| w[1..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<u32>().expect("lines")).collect::<Vec<_>>();
+    let mut sides: Vec<Side> = ways.iter().zip(&lines).map(|(w, l)| side(e, net, w, (3 * *l as usize).clamp(60_000, 1_200_000))).collect();
+    let mut points = Vec::new();
+    for k in first..first + games {
+        let mut s = start(e, k / 2);
+        let mut rng = [0, 1].map(|x| Rng::new((k / 2 * 2 + x) as u64 + 77));
+        let (mut before, mut ms, mut moves) = (None, [0.0; 2], 0);
+        while s.result.is_none() {
+            let mut pair = [RawTurn::IDLE; 2];
+            if can_act(&s) {
+                moves += 1;
+                for (w, side) in sides.iter_mut().enumerate() {
+                    let (me, begun) = ((w + k) % 2, Instant::now());
+                    let did = think(side, e, before.as_ref(), &s, lines[w], None);
+                    ms[w] += begun.elapsed().as_secs_f64() * 1e3;
+                    pair[me] = sent(&did.root, me, s.tick, &mut rng[me]);
+                }
+            }
+            before = can_act(&s).then_some(s);
+            e.step(&mut s, &pair);
+        }
+        let me = k % 2;
+        points.push(match s.result.unwrap().winner { Some(w) if w as usize == me + 1 => 1.0, Some(_) => 0.0, None => 0.5 });
+        let each = ms.map(|t| t / moves.max(1) as f64);
+        println!("GAME {k} {} hp {} {} ticks {} ms {:.0} {:.0}", points[points.len() - 1], s.fighters[me].hp, s.fighters[1 - me].hp, s.tick, each[0], each[1]);
+    }
+    let (many, sum) = (points.len() as f64, points.iter().sum::<f64>());
+    let off = (points.iter().map(|p| (p - sum / many).powi(2)).sum::<f64>() / many).sqrt() * 1.96 / many.sqrt();
+    println!("SCORE {} against {}: {:.1}% +-{:.1} of {many} games", ways[0], ways[1], 100.0 * sum / many, 100.0 * off);
+    points
+}
+
 fn main() {
     victris_gpusearch::rank::fast();
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -163,6 +203,10 @@ fn main() {
             }
             println!();
         }
+        return;
+    }
+    if a[0] == "play" {
+        play(&e, &net, n(3), n(4), &a[5..7]);
         return;
     }
     let games: Vec<Game> = std::fs::read_to_string(&a[3]).expect("the games").lines().filter_map(|l| {

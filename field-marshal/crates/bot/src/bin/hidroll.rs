@@ -294,9 +294,8 @@ fn main() {
                     continue;
                 }
                 let t = [0, 1].map(|j| {
-                    let (mut t, pb) = (Tracker::for_engine(r.engine.clone(), j, r.seed), &books[0]);
-                    (t.shot_origin, t.heard_shot, t.unseen_deeds, t.healing) = (pb.track_shot_origin, pb.track_heard_shot, pb.track_unseen, pb.track_healing);
-                    t.dark = marshal::dark::begin(if j != *i { &other } else { rule.as_ref().map_or(pb, |r| &r.0[0]) }, &r.engine);
+                    let mut t = Tracker::for_engine(r.engine.clone(), j, r.seed).with(&books[0]);
+                    t.dark = marshal::dark::begin(if j != *i { &other } else { rule.as_ref().map_or(&books[0], |r| &r.0[0]) }, &r.engine);
                     t
                 });
                 let mut now = Now { s: r.engine.new_match(r.seed), t, prev: [None; 2], events: Vec::new() };

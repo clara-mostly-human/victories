@@ -232,7 +232,8 @@ fn a_move_ends_on_time_when_no_answer_comes() {
 #[test]
 fn a_late_answer_costs_only_its_own_batch() {
     static LATE: AtomicU32 = AtomicU32::new(0);
-    let how = FlowHow { most: 512, known: 1 << 12, ..FlowHow::with_room(60_000) };
+    // (it keeps no values: the network has to be asked about every position, the first one too)
+    let how = FlowHow { most: 512, known: 0, ..FlowHow::with_room(60_000) };
     let (net, e, cfg) = (net("columns-21"), Engine::shipped("columns-21"), PvConfig::default());
     let mut nets = Nets::new([&net], 64);
     nets.late = Some(&LATE);
@@ -243,7 +244,8 @@ fn a_late_answer_costs_only_its_own_batch() {
     // the first answer about a new position
     LATE.store(150, Relaxed);
     let begun = Instant::now();
-    assert!(f.plant_by(0, &s, &cfg, Some(begun + ms(450))).is_ok() && begun.elapsed() >= ms(150), "given up after {:?}", begun.elapsed());
+    let r = f.plant_by(0, &s, &cfg, Some(begun + ms(450)));
+    assert!(r.is_ok() && begun.elapsed() >= ms(150), "{r:?} after {:?}", begun.elapsed());
     assert!(f.run(u32::MAX, Some(begun + ms(450)), 4, None).unwrap() > 0);
     // one in the middle of a move
     f.plant(0, &s, &cfg).unwrap();

@@ -59,7 +59,12 @@ struct Bot {
     child: Child,
     to: ChildStdin,
     from: Receiver<(Instant, String)>,
+    /// whether it has answered a `hello` yet
+    up: bool,
 }
+
+/// What a program gets for its first answer: on the ladder a bot is there only once it has started, which no match waits for.
+const STARTS: Duration = Duration::from_secs(60);
 
 impl Drop for Bot {
     fn drop(&mut self) {
@@ -81,12 +86,19 @@ impl Bot {
                 }
             }
         });
-        Ok(Bot { child, to, from })
+        Ok(Bot { child, to, from, up: false })
     }
 
     fn send(&mut self, frame: &Value) {
         let _ = writeln!(self.to, "{frame}");
         let _ = self.to.flush();
+    }
+
+    /// Waits until it is ready for the match that `hello` told it of at `sent`.
+    fn ready(&mut self, sent: Instant, startup_ms: i32) -> bool {
+        let may = Duration::from_millis(startup_ms as u64);
+        self.up = self.reply(sent + if self.up { may } else { may.max(STARTS) }, |v| v["type"] == "ready").is_some();
+        self.up
     }
 
     /// The next frame that `is` takes and when it came, or None if there is none before `until`. Others are passed over,
@@ -156,9 +168,9 @@ fn play(map: usize, seed: i64, seat: usize, bots: &mut [Bot; 2], id: &str) -> Re
     for f in 0..2 {
         bots[who[f]].send(&hello(map, seed, f, id));
     }
-    for (b, name) in bots.iter().zip(["NEW", "OLD"]) {
+    for (b, name) in bots.iter_mut().zip(["NEW", "OLD"]) {
         // A bot that cannot even start would lose every game to a file that is not there: that is no result.
-        b.reply(began + ms(limits.startup_ms), |v| v["type"] == "ready").ok_or_else(|| format!("{name} did not answer `hello`"))?;
+        if !b.ready(began, limits.startup_ms) { return Err(format!("{name} did not answer `hello`")); }
     }
     let mut s = e.new_match(seed);
     let mut told: [Vec<Value>; 2] = Default::default();
@@ -319,7 +331,7 @@ pub fn speed(side: &Side) -> Result<Vec<(String, f64)>, String> {
         let mut s: State = e.new_match(1);
         let mut rng = 0x9e37_79b9_7f4a_7c15 + map as u64;
         bot.send(&hello(map, 1, 0, &format!("speed-{map}")));
-        bot.reply(Instant::now() + Duration::from_millis(limits.startup_ms as u64), |v| v["type"] == "ready").ok_or("the bot did not answer `hello`")?;
+        if !bot.ready(Instant::now(), limits.startup_ms) { return Err("the bot did not answer `hello`".into()); }
         let mut told = Vec::new();
         while s.result.is_none() && s.tick < TICKS {
             let mut o = View::from_state(&e, &s, 0).to_json(&e);

@@ -87,11 +87,12 @@ fn main() {
             warm(chip, 100);
             let batches = 300;
             let mut t = Instant::now();
+            // (`done` has to be asked about the place of the oldest batch: any other one's answers may not be written yet)
             for i in 0..batches + out {
                 // (the lists' parts are full after a while)
                 if i % 60 == 0 {
-                    for _ in 0..if i == 0 { 0 } else { out } {
-                        chip.done(0, PATIENT).unwrap();
+                    for k in 0..if i == 0 { 0 } else { out } {
+                        chip.done((i + k) % SLOTS, PATIENT).unwrap();
                     }
                     let took = t.elapsed();
                     chip.clear();
@@ -100,11 +101,11 @@ fn main() {
                         chip.start((i + k) % SLOTS, n);
                     }
                 }
-                chip.done(0, PATIENT).unwrap();
+                chip.done(i % SLOTS, PATIENT).unwrap();
                 chip.start((i + out) % SLOTS, n);
             }
-            for _ in 0..out {
-                chip.done(0, PATIENT).unwrap();
+            for k in 0..out {
+                chip.done((batches + out + k) % SLOTS, PATIENT).unwrap();
             }
             let each = t.elapsed().as_secs_f64() / batches as f64;
             line += &format!("  {:.0} ({:.2}M)", each * 1e6, n as f64 / each / 1e6);
@@ -144,12 +145,12 @@ fn main() {
         for (k, end) in ends.iter().enumerate() {
             let mut done = 0;
             while t0.elapsed() < Duration::from_millis(*end) {
-                chip.done(0, PATIENT).unwrap();
+                chip.done(i % SLOTS, PATIENT).unwrap();
                 (i, done) = (i + 1, done + 1);
                 // (the lists' parts are full after a while: all are waited for, and they start again)
                 if i % 60 == 0 {
-                    for _ in 1..out {
-                        chip.done(0, PATIENT).unwrap();
+                    for k in 0..out - 1 {
+                        chip.done((i + k) % SLOTS, PATIENT).unwrap();
                     }
                     chip.clear();
                     for k in 0..out - 1 {
@@ -161,8 +162,8 @@ fn main() {
             line += &format!("  {} to {end} ms: {:.0} ", if k == 0 { 0 } else { ends[k - 1] }, at.elapsed().as_secs_f64() * 1e6 / done.max(1) as f64);
             at = Instant::now();
         }
-        for _ in 0..out {
-            chip.done(0, PATIENT).unwrap();
+        for k in 0..out {
+            chip.done((i + k) % SLOTS, PATIENT).unwrap();
         }
         println!("{line}");
     }
