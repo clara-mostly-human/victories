@@ -307,7 +307,7 @@ fn what_stays_with_the_waves_is_found_again() {
             let r = q.root();
             let best = [0, 1].map(|x| r[x].iter().max_by_key(|a| a.1).unwrap().0);
             // (after a wait there is room for the whole next move)
-            if t % 2 == 0 { pondered += q.ponder(0, &best[0], 2000, None, 2).unwrap().unwrap_or(0); }
+            if t % 2 == 0 { pondered += q.ponder(0, &best[0], 3000, None, 2).unwrap().unwrap_or(0); }
             own += q.agree().unwrap();
             moved = [moved[0], moved[1] + q.waves.moved.0 - was, moved[2] + q.flow.moved.0];
             let old = s;

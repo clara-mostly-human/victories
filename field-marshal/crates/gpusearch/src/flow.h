@@ -496,8 +496,9 @@ PART static void flow_weigh(Flow& f, uint node) {
         for (uint j = 0; j < len[1]; j++)
             if (l[1][j].n > 0 && (float)l[1][j].n < 0.01f * n) pair(often[0][p], j, false, true);
     // (a line under way counts as its turns' averages until it ends, which are not the same for both fighters: what that comes to stays, the line takes it back)
-    double open = d.w;
-    for (uint i = 0; i < len[1]; i++) open += l[1][i].w;
+    double open = 0.0;
+    for (uint x = 0; x < 2; x++)
+        for (uint i = 0; i < len[x]; i++) open += l[x][i].w;
     // (both fighters' turns come to the same worth of the position, but for what is not known: the middle of the two)
     double w[2] = {0.0, 0.0};
     for (uint x = 0; x < 2; x++)
@@ -505,9 +506,9 @@ PART static void flow_weigh(Flow& f, uint node) {
             if (l[x][i].n > 0 && all[x][i] > 0.0f) l[x][i].w = std::max(-1.0f, std::min(1.0f, sum[x][i] / all[x][i])) * (float)l[x][i].n;
             w[x] += l[x][i].w;
         }
-    double off = 0.5 * (w[0] + w[1]) / n;
+    double off = 0.5 * (w[0] + w[1] - open) / n;
     for (uint x = 0; x < 2; x++)
-        for (uint i = 0; i < len[x]; i++) l[x][i].w -= (float)((x == 0 ? off : off - open / n) * l[x][i].n);
+        for (uint i = 0; i < len[x]; i++) l[x][i].w -= (float)(off * l[x][i].n);
     d.w = (float)(0.5 * (w[0] - w[1]));
 }
 static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) {
