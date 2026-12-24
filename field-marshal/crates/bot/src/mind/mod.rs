@@ -13,19 +13,17 @@ use crate::dark;
 use crate::tracker::Tracker;
 use std::time::{Duration, Instant};
 use victris_engine::mixturn::{self, How, Mixed};
-use victris_engine::pvsearch::PvConfig;
+use victris_engine::offers::Offers;
 use victris_engine::state::FState;
 use victris_engine::{RawTurn, State};
-use victris_gpusearch::flow::{Chip, Lead, Lost, Not};
-use victris_gpusearch::lines::Lines;
+use victris_gpusearch::chip::{Chip, Lost};
+use victris_gpusearch::lines::{Lead, Lines, Not};
 use victris_gpusearch::rank;
 
 /// The last part of a turn's lines, or of its time, goes to the pairs of both fighters' best turns: from them comes how often to send which (`mixturn`), so that
 /// an opponent that reads us wins little by it.
 const LAST: f64 = 0.07;
 const MIX: How = How { most: 6, answers: 3, least: 0.02, floor: 1000, handicap: 0.02, gain: 0.05, read: 0.7 };
-/// Shots ahead of a moving target are looked for from so many lines on.
-const LEAD_AT: u32 = 256;
 /// A turn that the rules take from us gets this part of the time when the opponent is out of sight: only for where it can be next.
 const BLOCKED: u32 = 8;
 /// With less time than this left the places that are still to be searched, which are the least likely ones, are not.
@@ -102,10 +100,10 @@ struct Found {
     kept: u32,
 }
 
-/// What is on offer in the tree, on top of the network's own turns. The open map's network was taught without two of these.
-fn offers(map: &str) -> PvConfig {
+/// What is on offer in the tree. The open map's network was taught without two of these.
+fn offers(map: &str) -> Offers {
     let open = map == "arena-21";
-    PvConfig { lead_at: LEAD_AT, lanes: true, corner: if open { [0; 2] } else { [3; 2] }, dodge: !open, reach: true, whole: true, ..PvConfig::default() }
+    Offers { corner: !open, dodge: !open, ..Offers::default() }
 }
 
 /// A number from 0 to 1, always the same one for a turn of a match and a secret.
@@ -127,11 +125,6 @@ impl Mind {
     pub fn new(opened: Opened, aside: Option<Opened>, secret: u64) -> Mind {
         Mind { maps: opened.maps, tree: opened.tree, out: opened.out, leaves: opened.leaves, aside: aside.map(|a| a.tree), rest: None, secret, last: None }
     }
-    /// A match on the map of `t` begins: what the tracker keeps for this mind.
-    pub fn begin(&self, t: &mut Tracker) {
-        (t.shot_origin, t.heard_shot, t.unseen_deeds, t.healing) = (true, true, true, true);
-        t.dark = dark::begin(&t.engine);
-    }
     /// Nothing of the last turn is of use any more: its match is over, or something went wrong in it.
     pub fn forget(&mut self) { self.last = None; }
 
@@ -143,10 +136,10 @@ impl Mind {
         let map = self.maps.iter().position(|m| *m == t.engine.map.name)?;
         let (me, blocked) = (t.me, s.fighters[t.me].state != FState::Idle);
         let last = self.last.take().filter(|l| (l.seed, l.me, l.tick + 1) == (t.seed, me, s.tick));
-        let cfg = offers(&t.engine.map.name);
+        let offers = offers(&t.engine.map.name);
         let (thought, guesses) = if t.enemy_visible {
             let from = last.as_ref().filter(|l| l.kept).map(|l| l.guesses[0].at);
-            let f = self.search(t, map, &s, &cfg, from.as_ref(), till, true, first)?;
+            let f = self.search(t, map, &s, &offers, from.as_ref(), till, true, first)?;
             let turn = chosen(t, &f, dice(self.secret, t.seed, s.tick, me));
             let theirs = f.root[1 - me].iter().map(|a| (a.0, a.1)).collect();
             let lists = f.root.map(|l| l.into_iter().map(|a| (a.0, a.1 as f32, a.2)).collect());
@@ -159,7 +152,7 @@ impl Mind {
                 Till::Lines(n) => Till::Lines((n / BLOCKED).max(1)),
                 Till::Time(end) => Till::Time(now + end.saturating_duration_since(now) / BLOCKED),
             };
-            self.pooled(t, map, &s, &cfg, places, till, first)?
+            self.pooled(t, map, &s, &offers, places, till, first)?
         };
         self.last = Some(Last { seed: t.seed, me, tick: s.tick, ours: thought.turn, guesses, kept: t.enemy_visible });
         Some(thought)
@@ -169,11 +162,11 @@ impl Mind {
     /// What the other's shots from out of sight cost a move, and what it gives up of going after the other or exploring, makes it dearer in the search, and
     /// decides between moves that are searched about as much (`dark`).
     #[allow(clippy::too_many_arguments)]
-    fn pooled(&mut self, t: &Tracker, map: usize, s: &State, cfg: &PvConfig, places: Vec<(State, f32)>, till: Till, mut first: Option<&mut dyn FnMut(RawTurn)>) -> Option<(Thought, Vec<Guess>)> {
+    fn pooled(&mut self, t: &Tracker, map: usize, s: &State, offers: &Offers, places: Vec<(State, f32)>, till: Till, mut first: Option<&mut dyn FnMut(RawTurn)>) -> Option<(Thought, Vec<Guess>)> {
         let me = t.me;
         let risks = dark::risks(t);
-        let mut cfg = *cfg;
-        if let Some(risks) = &risks { cfg.root_price[me].iter_mut().zip(risks).for_each(|(p, hp)| *p += hp * dark::HP); }
+        let mut offers = *offers;
+        if let Some(risks) = &risks { offers.price[me].iter_mut().zip(risks).for_each(|(p, hp)| *p += hp * dark::HP); }
         let begun = Instant::now();
         let mut ours: Vec<(RawTurn, f32, f32)> = Vec::new();
         let mut guesses: Vec<Guess> = Vec::new();
@@ -185,7 +178,7 @@ impl Mind {
                 Till::Time(end) if lines > 0 && Instant::now() + TOO_SHORT > end => break,
                 Till::Time(end) => Till::Time(begun + end.saturating_duration_since(begun).mul_f32(spent.min(1.0))),
             };
-            let Some(f) = self.search(t, map, &at, &cfg, None, part, false, first.take()) else { break };
+            let Some(f) = self.search(t, map, &at, &offers, None, part, false, first.take()) else { break };
             let all = f.root[me].iter().map(|a| a.1 as f32).sum::<f32>().max(1.0);
             for a in &f.root[me] {
                 let part = weight * a.1 as f32 / all;
@@ -208,11 +201,11 @@ impl Mind {
 
     /// Lines from one position. `from`: the position whose tree is kept, which goes on where the game went into it. `mix`: the last part of them goes to the pairs.
     #[allow(clippy::too_many_arguments)]
-    fn search(&mut self, t: &Tracker, map: usize, root: &State, cfg: &PvConfig, from: Option<&State>, till: Till, mix: bool, mut first: Option<&mut dyn FnMut(RawTurn)>) -> Option<Found> {
+    fn search(&mut self, t: &Tracker, map: usize, root: &State, offers: &Offers, from: Option<&State>, till: Till, mix: bool, mut first: Option<&mut dyn FnMut(RawTurn)>) -> Option<Found> {
         if self.rest.is_none_or(|r| Instant::now() >= r) && self.tree.recover() {
             // (what the other one needs of the time if this one's chip gives no answer)
             let part = if self.aside.is_some() { 0.5 } else { 1.0 };
-            match grown(&mut self.tree, self.out, t, map, root, cfg, from.filter(|_| self.rest.is_none()), till, part, mix, &mut first) {
+            match grown(&mut self.tree, self.out, t, map, root, offers, from.filter(|_| self.rest.is_none()), till, part, mix, &mut first) {
                 Ok(found) => {
                     self.rest = None;
                     return Some(found);
@@ -228,7 +221,7 @@ impl Mind {
         // (its tree is the wrong one for the next turn: what is kept then begins anew)
         let aside = self.aside.as_mut()?;
         aside.recover();
-        grown(aside, 1, t, map, root, cfg, None, till, 1.0, mix, &mut first).ok()
+        grown(aside, 1, t, map, root, offers, None, till, 1.0, mix, &mut first).ok()
     }
 
     /// The turn that was sent, where it is another than the one that was thought of.
@@ -268,15 +261,15 @@ impl mixturn::Pairs for Under<'_> {
 
 /// The search itself. `part`: the chip has that much of the time to give its first answer.
 #[allow(clippy::too_many_arguments)]
-fn grown(tree: &mut Tree, out: usize, t: &Tracker, map: usize, root: &State, cfg: &PvConfig, from: Option<&State>, till: Till, part: f64, mix: bool, first: &mut Option<&mut dyn FnMut(RawTurn)>) -> Result<Found, Not> {
+fn grown(tree: &mut Tree, out: usize, t: &Tracker, map: usize, root: &State, offers: &Offers, from: Option<&State>, till: Till, part: f64, mix: bool, first: &mut Option<&mut dyn FnMut(RawTurn)>) -> Result<Found, Not> {
     let e = &t.engine;
     let now = Instant::now();
     tree.due(match till { Till::Lines(_) => None, Till::Time(end) => Some(now + end.saturating_duration_since(now).mul_f64(part)) });
-    let kept = if from.is_some_and(|old| tree.advance_to(e, old, root, cfg)) {
-        tree.aim(root, cfg);
+    let kept = if from.is_some_and(|old| tree.advance_to(e, old, root, offers)) {
+        tree.aim(offers);
         tree.visits()
     } else {
-        tree.plant(map, root, cfg)?;
+        tree.plant(map, root, offers)?;
         0
     };
     // (the most searched turn so far, or without a line the network's own first)
@@ -294,7 +287,7 @@ fn grown(tree: &mut Tree, out: usize, t: &Tracker, map: usize, root: &State, cfg
     };
     let lost = |_: Lost| Not::Lost;
     let before = tree.visits();
-    tree.run(lines, stop, out, Some(&Lead { e, cfg, root, net: None })).map_err(lost)?;
+    tree.run(lines, stop, out, Some(&Lead { e, offers, root, net: None })).map_err(lost)?;
     // (what is said of the root is from before the lines for the pairs, which go where they are sent)
     let (lists, value) = (tree.root(), tree.value());
     let mut mixed = None;
@@ -318,7 +311,6 @@ mod tests {
         let mut mind = Mind::new(chips::opened(&nets, On::Processor(1), 40_000, flag).unwrap(), other, 1);
         let e = Engine::shipped("columns-21");
         let mut t = Tracker::for_engine(e.clone(), 0, 3);
-        mind.begin(&mut t);
         let (mut s, mut sent) = (e.new_match(3), None);
         (0..ticks).map(|tick| {
             flag.store(silent.contains(&tick), Relaxed);
@@ -359,7 +351,6 @@ mod tests {
         let mut mind = Mind::new(chips::opened(&nets, On::Processor(1), 40_000, &FLAG).unwrap(), None, 1);
         let e = Engine::shipped("columns-21");
         let (s, mut t) = (e.new_match(3), Tracker::for_engine(e.clone(), 0, 3));
-        mind.begin(&mut t);
         t.observe(&View::from_state(&e, &s, 0), &[], None);
         std::thread::scope(|sc| {
             sc.spawn(|| {

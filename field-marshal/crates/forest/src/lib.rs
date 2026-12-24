@@ -13,11 +13,11 @@ pub mod forest;
 pub mod metal;
 
 /// A forest on this machine (`Forest::mind` gives it a network): on its GPU where there is one that this was built for, else on the processor (which is for
-/// tests: a search there is faster without it). `c`, `fpu` and `even` are the search's own (`PvConfig`).
-pub fn open(how: forest::How, e: &victris_engine::Engine, c: f32, fpu: f32, even: f32) -> Result<std::sync::Arc<forest::Forest>, String> {
+/// tests: a search there is faster without it).
+pub fn open(how: forest::How, e: &victris_engine::Engine) -> Result<std::sync::Arc<forest::Forest>, String> {
     let t = victris_gpusearch::Tables::new(e, true)?;
     #[cfg(forest_metal)]
-    return metal::open(how, t, c, fpu, even);
+    return metal::open(how, t);
     #[cfg(not(forest_metal))]
-    Ok(forest::alone(how, t, c, fpu, even))
+    Ok(forest::alone(how, t))
 }

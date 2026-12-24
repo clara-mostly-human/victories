@@ -1,6 +1,6 @@
 //! One bot, two brains: a stronger one on another Mac, and the local one for when it is late.
 //!
-//! With a `link` in the playbook file (`{"link": {"address": "host:port", "wait_ms": 620}, ..}`,
+//! With a `link` in the bot's file (`{"link": {"address": "host:port", "wait_ms": 620}, ..}`,
 //! several addresses by commas)
 //! the bot process behind the gateway decides nothing itself. It starts itself once more
 //! without the link (`--local`) as the local brain, keeps a connection to the other Mac's

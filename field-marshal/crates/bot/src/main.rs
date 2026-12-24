@@ -1,26 +1,27 @@
 //! marshal: one ladder bot process.
 //!
 //!   marshal --bot <name> [--version v1] [--url wss://victrisarena.com/bot] [--matches N]
-//!           [--playbooks file.json] [--log-dir dir] [--token-file path] [--ladder id]
-//!           [--fleet-db file [--release id] [--experiments] [--ours name,name]]
+//!           --playbooks file.json [--log-dir dir] [--token-file path] [--ladder id]
+//!           [--fleet-db file [--release id] [--ours name,name]]
 //!           [--prefer-address ip,ip] [--requeue-delay-ms N]
 //!   --stdio --provisional: before each decision, also write a quick fallback turn marked
 //!           "provisional": true (the gateway holds it in case the real one is late)
-//!   --think-ms N: how long a bot thinks whose file names its networks and nothing else (`mind::file`; 450)
-//!   --local: play from this process although the playbook has a `link` to another Mac
+//!   --playbooks: the bot's file, which says where its networks are and what works them out (`mind::file`)
+//!   --think-ms N: how long it thinks for a turn (450)
+//!   --lines N: it searches N lines a turn, however long they take: for games on a machine that is too slow or too busy to go by time
+//!   --local: play from this process although the file has a `link` to another Mac
 //!   marshal --bot <name> --stdio      read server frames on stdin, write replies on stdout (tests)
 //!
 //! The token comes from ARENA_TOKEN, else from --token-file, else from <repo>/bots/<name>.
 //! It is never printed or logged. SIGTERM or Ctrl-C finishes the current match, then exits.
 //!
-//! With --fleet-db every match is written to the fleet's shared results store, and with
-//! --experiments the playbook for a target opponent comes from the fleet's experiment plan.
+//! With --fleet-db every match is written to the fleet's shared results store.
 //!
 //! Exit codes: 0 done or stopped, 1 a ladder error that reconnecting cannot fix, 2 bad
 //! arguments or no token, 3 another process is already running this bot, 4 the ladder
 //! refused the version label (the supervisor starts us again under a new one).
 
-use marshal::session::{Config, Out, Playbooks, Session};
+use marshal::session::{Config, Out, Pace, Session};
 use std::io::{BufRead, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -42,15 +43,13 @@ struct Args {
     ladder: Option<String>,
     fleet_db: Option<PathBuf>,
     release: Option<String>,
-    experiments: bool,
     ours: Vec<String>,
     prefer: Vec<std::net::IpAddr>,
     requeue_delay_ms: u64,
     provisional: bool,
-    /// the local brain of a linked bot: the playbook's `link` is passed over
+    /// the local brain of a linked bot: the file's `link` is passed over
     local: bool,
-    /// how long a bot with a mind thinks (`mind::file`): for tests
-    think_ms: u64,
+    pace: Pace,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -66,13 +65,12 @@ fn parse_args() -> Result<Args, String> {
         ladder: std::env::var("ARENA_LADDER").ok(),
         fleet_db: None,
         release: None,
-        experiments: false,
         ours: Vec::new(),
         prefer: std::env::var("ARENA_PREFER_ADDRESS").map(|t| fleet::net::parse_addresses(&t)).unwrap_or_default(),
         requeue_delay_ms: 0,
         provisional: false,
         local: false,
-        think_ms: 450,
+        pace: Pace::Ms(450),
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -89,10 +87,12 @@ fn parse_args() -> Result<Args, String> {
             "--stdio" => a.stdio = true,
             "--fleet-db" => a.fleet_db = Some(val()?.into()),
             "--release" => a.release = Some(val()?),
-            "--experiments" => a.experiments = true,
+            // (a fleet from before says so of its scouts: there is nothing to try out in a bot's file any more)
+            "--experiments" => {}
             "--provisional" => a.provisional = true,
             "--local" => a.local = true,
-            "--think-ms" => a.think_ms = val()?.parse().map_err(|_| "--think-ms needs a number")?,
+            "--think-ms" => a.pace = Pace::Ms(val()?.parse().map_err(|_| "--think-ms needs a number")?),
+            "--lines" => a.pace = Pace::Lines(val()?.parse().map_err(|_| "--lines needs a number")?),
             "--prefer-address" => a.prefer = fleet::net::parse_addresses(&val()?),
             "--requeue-delay-ms" => a.requeue_delay_ms = val()?.parse().map_err(|_| "--requeue-delay-ms needs a number")?,
             "--ours" => a.ours = val()?.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -151,9 +151,8 @@ fn run_stdio(mut session: Session, provisional: bool) {
     }
     // Not locked for the whole run: the fallback above writes in the middle of a decision.
     let mut out = std::io::stdout();
-    // Frames are read on a thread of their own, so this thread can ponder between ticks and
-    // still see the next frame within a few milliseconds of its arrival. Deciding and
-    // pondering stay on this thread: the learned search keeps its tree in a thread local.
+    // Frames are read on a thread of their own, so this thread can think on between ticks and
+    // still see the next frame within a few milliseconds of its arrival.
     // Each frame carries the moment it arrived. After a stall on the connection the ladder's
     // frames come in a burst: a frame with a newer observation behind it is answered at once
     // (the ladder has moved past it), and the newest gets what is left of the think time
@@ -223,9 +222,6 @@ fn run_stdio(mut session: Session, provisional: bool) {
             if let Some(x) = ponder_until_next_frame(&mut session, &rx) {
                 queued.push_back(x);
             }
-        } else if queued.is_empty() && session.in_match() {
-            // (a word from the gateway came in the middle of the wait: no more pondering)
-            marshal::chip::rest(None);
         }
     }
 }
@@ -238,49 +234,19 @@ fn is_observation(line: &str) -> bool {
 /// How long the bot thinks on after its turn when no frame comes.
 const PONDER: Duration = Duration::from_millis(1500);
 
-/// Grows the learned search's kept tree in short slices until the next frame arrives (or
-/// there is nothing to ponder, or 1.5 s have gone by without a frame), and returns that frame.
-/// Each slice is sized to take about 1 to 2 ms, so a frame waits at most a couple of milliseconds.
+/// Goes on with the search in short parts until the next frame arrives (or there is nothing to go on with, or 1.5 s have gone by without a frame), and returns
+/// that frame.
 fn ponder_until_next_frame(session: &mut Session, rx: &std::sync::mpsc::Receiver<(Instant, String)>) -> Option<(Instant, String)> {
-    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     let started = Instant::now();
-    let mut slice: u32 = 16;
-    // After a turn that took no search there is nothing to grow, and our part of the chip is free.
-    let Some(most) = session.to_ponder() else {
-        marshal::chip::rest(session.last_lines);
-        return None;
-    };
-    marshal::chip::ponder(most, PONDER.as_millis() as u64, session.last_lines);
-    loop {
+    while started.elapsed() < PONDER {
         match rx.try_recv() {
             Ok(line) => return Some(line),
-            Err(TryRecvError::Disconnected) => return None,
-            Err(TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        if started.elapsed() > PONDER {
-            marshal::chip::rest(None);
-            return None;
-        }
-        // Others are on the clock: nothing until the frame comes, or the router says otherwise.
-        if marshal::chip::stands_still() {
-            match rx.recv_timeout(Duration::from_micros(500)) {
-                Ok(line) => return Some(line),
-                Err(RecvTimeoutError::Disconnected) => return None,
-                Err(RecvTimeoutError::Timeout) => continue,
-            }
-        }
-        let t = Instant::now();
-        if session.ponder(slice, None) == 0 {
-            marshal::chip::rest(None);
-            return None;
-        }
-        let took = t.elapsed();
-        if took < Duration::from_millis(1) {
-            slice = (slice * 2).min(512);
-        } else if took > Duration::from_millis(2) {
-            slice = (slice / 2).max(2);
-        }
+        if session.ponder(u32::MAX) == 0 { return None; }
     }
+    None
 }
 
 fn set_timeouts(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, read: Duration) {
@@ -366,9 +332,6 @@ fn run_connection(session: &mut Session, url: &str, token: &str, stop: &AtomicBo
                         }
                     }
                 }
-                if session.in_match() {
-                    marshal::chip::rest(session.last_lines); // (no pondering on a connection of our own)
-                }
             }
             Ok(Message::Close(_)) => return Closed::Dropped("server closed the connection".into()),
             Ok(_) => last_heard = Instant::now(), // ping, pong or binary
@@ -410,65 +373,39 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut mind = None;
-    let mut playbooks = match &args.playbooks {
-        None => Playbooks::default(),
-        Some(p) => match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
-            Ok(v) => {
-                if marshal::mind::file::is_one(&v) {
-                    match marshal::mind::file::read(&v) {
-                        Ok(m) => mind = Some((m, args.think_ms)),
-                        Err(why) => {
-                            eprintln!("marshal: {}: {why}", p.display());
-                            std::process::exit(2);
-                        }
-                    }
-                }
-                // Two brains: this process only passes the frames on (see `marshal::link`).
-                if let Some(link) = marshal::link::Link::from_json(&v).filter(|_| args.stdio && !args.local) {
-                    let mut near = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "marshal".into()));
-                    near.args(std::env::args_os().skip(1)).arg("--local");
-                    std::process::exit(marshal::link::run(&link, &args.bot, near, args.log_dir.clone()));
-                }
-                Playbooks::from_json(&v)
-            }
-            Err(e) => {
-                eprintln!("marshal: cannot read playbooks {}: {e}", p.display());
-                std::process::exit(2);
-            }
-        },
+    let wrong = |why: String| -> ! {
+        eprintln!("marshal: {why}");
+        std::process::exit(2);
     };
-    if mind.is_some() { playbooks.default.name = "one search".into(); }
-    if playbooks.default.chip_router {
-        match marshal::chip::sock_path(args.fleet_db.as_deref()) {
-            Some(path) => marshal::chip::start(path, &args.bot),
-            None => eprintln!("marshal: chip_router needs --fleet-db, to find the router"),
-        }
+    let Some(path) = &args.playbooks else { wrong("--playbooks <the bot's file> is required".into()) };
+    let of = |e: String| format!("{}: {e}", path.display());
+    let file: serde_json::Value = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())).unwrap_or_else(|e| wrong(of(e)));
+    // Two brains: this process only passes the frames on (see `marshal::link`).
+    if let Some(link) = marshal::link::Link::from_json(&file).filter(|_| args.stdio && !args.local) {
+        let mut near = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "marshal".into()));
+        near.args(std::env::args_os().skip(1)).arg("--local");
+        std::process::exit(marshal::link::run(&link, &args.bot, near, args.log_dir.clone()));
     }
-    // (a few seconds' work, which the first match need not wait for)
-    for pb in [&playbooks.default].into_iter().filter(|_| mind.is_none()).chain(playbooks.by_opponent.values()) {
-        marshal::policy::warm(pb);
-        marshal::policy::read_ahead(pb);
-    }
+    let (mind, plays) = marshal::mind::file::read(&file).unwrap_or_else(|e| wrong(of(e)));
     let cfg = Config {
         bot: args.bot.clone(),
         version: args.version.clone(),
         ladder_id: args.ladder.clone(),
-        playbooks,
+        plays,
+        pace: args.pace,
         log_dir: args.log_dir.clone(),
         max_matches: args.matches,
         requeue_delay: Duration::from_millis(args.requeue_delay_ms),
-        strategist: args.fleet_db.as_ref().map(|db| {
-            Box::new(marshal::fleet_hook::FleetHook::new(db.clone(), &args.bot, &args.version, args.release.clone(), args.experiments, args.ours.clone()))
-                as Box<dyn marshal::session::Strategist>
+        listener: args.fleet_db.as_ref().map(|db| {
+            Box::new(marshal::fleet_hook::FleetHook::new(db.clone(), &args.bot, &args.version, args.release.clone(), args.ours.clone())) as Box<dyn marshal::session::Listener>
         }),
     };
-    let mut session = Session::new(cfg);
-    session.mind = mind;
+    let session = Session::new(cfg, mind);
     if args.stdio {
         run_stdio(session, args.provisional);
         return;
     }
+    let mut session = session;
     let token = match read_token(&args) {
         Ok(t) => t,
         Err(e) => {

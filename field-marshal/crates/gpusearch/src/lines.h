@@ -6,12 +6,11 @@
 // ever need, so a step down the tree reads memory once. A position that outgrows its block moves to a larger one, where a turn
 // is found by its number and a child by its pair of numbers. Nothing is searched for and there is no table beside the tree.
 //
-// The picking rule is `flow.h`'s, whose comments say why it is as it is, and the lines are the same ones, one for one
-// (`tests/lines.rs`): each fighter by itself takes the turn with the best result so far plus a pull towards turns that the
-// network likes and that few lines took. Lines that wait for an answer count as the average of what they went through. A
-// position where half the lines wait stops the next ones, which keep their visits until the next answers and then take them
-// back. (A known fault of both loops: the replies that most lines want at once end up with too few of them.) Up to `TOGETHER`
-// lines go down as one, one for every `HEAVY` that a position and both turns have had.
+// The picking rule: each fighter by itself takes the turn with the best result so far plus a pull towards turns that the network likes and that few lines took.
+// Lines that wait for an answer count as the average of what they went through. A position where half the lines wait stops the next ones, which keep their
+// visits until the next answers and then take them back. (A known fault: the replies that most lines want at once end up with too few of them.) Up to
+// `TOGETHER` lines go down as one, one for every `HEAVY` that a position and both turns have had: where that many have been, a few that start together
+// take the same turns anyway, or nearly so. With one line at a time it is the plain search of `victris_engine::plain`, line for line (`tests/lines.rs`).
 #pragma once
 #include <algorithm>
 #include <cfloat>
@@ -28,6 +27,12 @@
 #endif
 
 namespace lines {
+
+// a root's own lists, before all others in the store
+constexpr uint ROOT_ROOM = 256;
+static inline uint root_list_at(uint x) { return LIST_STEP + x * ROOT_ROOM; }
+// how a game ended (`GPos::result`), for fighter 0
+static inline float outcome_of(uint result) { return result == 1 ? 1.0f : (result == 2 ? -1.0f : 0.0f); }
 
 constexpr uint UNIT = 128;         // bytes; blocks lie at multiples of it and are counted in it
 constexpr uint TOGETHER = 8;
@@ -691,13 +696,13 @@ static void unstop(Tree& t) {
     t.tired = 0;
 }
 
-// The root always has a larger block, with room for all of its turns, and its lists are its own (`ROOT_LIST`), so that turns can be added and shares changed.
+// The root always has a larger block, with room for all of its turns, and its lists are its own (`root_list_at`), so that turns can be added and shares changed.
 static void make_root(Tree& t, uint at) {
     Block* d = block(t, at);
     for (uint x = 0; x < 2; x++) {
         uint from = t.list[d->id][x];
-        if (from != ROOT_LIST(x)) memmove((void*)(t.lists + ROOT_LIST(x)), (const void*)(t.lists + from), d->len[x] * sizeof(GAct));
-        t.list[d->id][x] = ROOT_LIST(x);
+        if (from != root_list_at(x)) memmove((void*)(t.lists + root_list_at(x)), (const void*)(t.lists + from), d->len[x] * sizeof(GAct));
+        t.list[d->id][x] = root_list_at(x);
     }
     uint most = std::max(d->len[0], d->len[1]), size = std::max((uint)d->size, 1u);
     while (room_of(size) < most) size++;
@@ -718,7 +723,7 @@ static uint root_list(const Tree& t, uint x, GAct* out) {
     Block* d = block(t, t.root);
     Turns l = turns_of(d);
     for (uint k = 0; k < d->len[x]; k++) {
-        const GAct& a = t.lists[ROOT_LIST(x) + k];
+        const GAct& a = t.lists[root_list_at(x) + k];
         out[k] = {a.code, a.prior, l.lines[x * l.room + k], l.sum[x * l.room + k]};
     }
     return d->len[x];
@@ -732,7 +737,7 @@ static void set_root_list(Tree& t, uint x, const GAct* list, uint len) {
     if (size != d->size) d = block(t, grow(t, t.root, size));
     Turns l = turns_of(d);
     for (uint k = 0; k < len; k++) {
-        t.lists[ROOT_LIST(x) + k] = {list[k].code, list[k].prior, 0, 0.0f};
+        t.lists[root_list_at(x) + k] = {list[k].code, list[k].prior, 0, 0.0f};
         l.share[x * l.room + k] = to_half(list[k].prior);
         l.lines[x * l.room + k] = list[k].n;
         l.sum[x * l.room + k] = list[k].w;
@@ -851,7 +856,7 @@ static bool keep(Tree& t, uint most, int x, uint turn) {
         t.home[k] = at[k];
         for (uint y = 0; y < 2; y++) {
             if (k == 0) {
-                t.list[k][y] = ROOT_LIST(y);
+                t.list[k][y] = root_list_at(y);
                 continue;
             }
             uint p = std::min(end / (turns / PARTS + 1), (uint)PARTS - 1);
@@ -868,8 +873,8 @@ static bool keep(Tree& t, uint most, int x, uint turn) {
 }
 
 // The answers of a batch, `wanted` as it was handed over. They may come in two parts: first the values, which is all that the waiting lines need, then the
-// lists of turns. Between the two no line goes on from there.
-static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool values, bool lists) {
+// lists of turns. Between the two no line goes on from there. false: an answer cannot be true, and the tree is of no more use than for a look at its root.
+static bool settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool values, bool lists) {
     unstop(t);
     if (lists) t.answered += n;
     for (uint i = 0; i < n; i++) {
@@ -897,6 +902,7 @@ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
         const GGot& g = got[i];
         uint line = d->state == AWAY ? d->tag : 0;
         if (values) {
+            if ((g.result & 3) == 0 && !(g.v >= -1 && g.v <= 1)) return false;
             if (g.result & 256) t.told.bad++;
             d->result = g.result & 3;
             d->v = d->result != 0 ? outcome_of(d->result) : g.v;
@@ -912,11 +918,13 @@ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
             }
         }
         if (!lists || d->result != 0) continue;
+        for (uint x = 0; x < 2; x++)
+            if (g.len[x] == 0 || g.len[x] > 255 || g.acts[x] < LIST0 || (ulong)g.acts[x] + g.len[x] > (ulong)t.part * PARTS) return false;
         for (uint x = 0; x < 2; x++) {
             uint p = std::min(g.acts[x] / t.part, (uint)PARTS - 1);
             t.tops[p] = std::max(t.tops[p], g.acts[x] + g.len[x]);
             t.list[d->id][x] = g.acts[x];
-            d->len[x] = (unsigned char)std::min(g.len[x], 255u);
+            d->len[x] = (unsigned char)g.len[x];
         }
         memcpy(d->share, g.first, sizeof d->share);
         memset((void*)d->lines, 0, sizeof d->lines + sizeof d->sum);
@@ -926,6 +934,7 @@ static void settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
             *kid_of(block(t, d->up = now_at(t, d->up)), d->tag & 0xffff, d->tag >> 16) &= ~KID_SHUT;
         }
     }
+    return true;
 }
 // The next batch, at most `most` positions. Returns how many.
 static uint batch(Tree& t, GAsk* out, uint most) {

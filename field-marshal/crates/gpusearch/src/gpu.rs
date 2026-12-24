@@ -1,47 +1,32 @@
 //! The kernels on the GPU of a Mac: compiled from source at run time, and the buffers they work on.
 
-use crate::corenet::{layers, whole};
-use crate::flow::{buckets, parts, silence, Chip, FlowHow, GAsk, GGot, Kid, Lost, HOLLOW, SLOTS};
-use crate::tree::{GAct, GCfg, GNode};
+use crate::chip::{parts, silence, Chip, GAct, GAsk, GGot, Lost, Room, SLOTS};
+use crate::corenet::layers;
 use crate::*;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
+use victris_engine::offers::EVEN;
 use victris_engine::pvnet::PvNet;
 
 extern "C" {
-    fn gm_open(src: *const c_char, names: *const *const c_char, n: i32, side: i32) -> *mut c_void;
+    fn gm_open(src: *const c_char, names: *const *const c_char, n: i32) -> *mut c_void;
     fn gm_buffer(g: *mut c_void, len: usize, hidden: i32) -> i32;
     fn gm_stride(g: *mut c_void, slot: i32, bytes: usize);
     fn gm_ptr(g: *mut c_void, b: i32) -> *mut c_void;
     fn gm_bind(g: *mut c_void, slot: i32, b: i32);
-    pub(crate) fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
-    pub(crate) fn gm_ready(g: *mut c_void);
-    fn gm_arm(g: *mut c_void, c: *const Cmd, n: i32, ahead: i32);
+    fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
+    fn gm_ready(g: *mut c_void);
     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
-    fn gm_split(g: *mut c_void, c: *const Cmd, n: i32, half: i32, place: i32, q: *mut c_void, map: i32, from: i32, boards: *const u32);
-    fn gm_early(g: *mut c_void, last: *const Cmd, each: i32, of: *const i32, many: i32, c: *const Cmd, n: i32, place: i32, q: *mut c_void, map: i32, from: i32, boards: *const u32);
     fn gm_there() -> i32;
-    fn gm_time(g: *mut c_void, c: *const Cmd, n: i32) -> f64;
-    pub(crate) fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
-    fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
-    pub(crate) fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
+    fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
+    fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
     #[cfg(test)]
     fn gm_mute(g: *mut c_void, place: i32);
     fn gm_why(g: *mut c_void, did: u32, of: u32);
-    pub(crate) fn gm_anew(g: *mut c_void) -> i32;
-    pub(crate) fn gm_out(g: *mut c_void) -> i32;
-    pub(crate) fn gm_worked(g: *mut c_void) -> f64;
-    pub(crate) fn gm_spent(g: *mut c_void, n: *mut i32) -> f64;
+    fn gm_anew(g: *mut c_void) -> i32;
+    fn gm_out(g: *mut c_void) -> i32;
     fn gm_close(g: *mut c_void);
-    // (`nine.m`)
-    fn gm_nine(gs: *const *mut c_void, paths: *const *const c_char, maps: i32, n_in: i32, out: i32, views: i32, places: i32, threads: i32) -> *mut c_void;
-    fn gm_nine_at(q: *mut c_void, place: i32, side: i32) -> u64;
-    fn gm_nine_did(q: *mut c_void, t: *mut f64);
-    fn gm_nine_drop(q: *mut c_void) -> i32;
-    fn gm_nine_ptr(q: *mut c_void, place: i32, side: i32) -> *mut u16;
-    fn gm_nine_row(q: *mut c_void, side: i32) -> i32;
-    fn gm_nine_state(q: *mut c_void, place: i32) -> i32;
 }
 
 /// A kernel over `groups` groups of `threads` threads; it sees `value` in slot 30.
@@ -54,21 +39,13 @@ struct Cmd {
     value: u32,
 }
 
-pub(crate) const HEAD: &str = include_str!("head.metal");
-const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("flow.h"), "\n", include_str!("flow.metal"));
+const HEAD: &str = include_str!("head.metal");
+const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("batch.h"), "\n", include_str!("lists.metal"), "\n", include_str!("batch.metal"));
 /// The kernels in the order a batch goes through them, and the one of `gm_beat`.
-const KERNEL: [&str; STEPS + 3] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat", "f_look", "f_late"];
+const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat"];
 const STEPS: usize = 6;
-/// The same where the Neural Engine runs the network, after the first `HALF` of them.
-const SPLIT: usize = 4;
-const HALF: usize = 2;
-/// Boards that a model of the Neural Engine takes at a time, and how many of its places a batch may fill.
-const VIEWS: usize = crate::cores::PLACE_VIEWS;
-/// How full a run is meant to be: how many boards of a batch the network has to read is only known once the GPU has looked them up.
-const FULL: f64 = 0.92;
-const EACH: usize = 4;
 /// Views a tile of the second and third layer (`net.metal`).
-pub(crate) const TILE: u32 = 16;
+const TILE: u32 = 16;
 
 /// How many views of a batch are new to the network and how many it knows, with the batch's number
 /// (0: every view goes through the network and nothing is kept), and how many are done. `GFresh` in
@@ -82,14 +59,12 @@ struct GFresh {
     /// views whose list of turns the GPU has written, its last step
     lists: u32,
 }
-/// Where the Neural Engine finds a batch's boards and leaves what it says of them. `GNine` in `flow.metal`.
-#[repr(C, align(8))]
-#[derive(Clone, Copy, Debug, Default)]
-struct GNine {
-    x: [u64; EACH],
-    y: [u64; EACH],
-    row: [u32; 2],
-    pad: [u32; 2],
+/// What the lists of turns are made with. `GCfg` in `batch.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct GCfg {
+    even: f32,
+    max_acts: u32,
 }
 /// A board the network was asked about. `GKnown` in `net.metal`.
 #[repr(C)]
@@ -104,18 +79,18 @@ struct GKnown {
 pub const PATIENCE: f64 = 0.06;
 /// The same for a batch that is not with the GPU yet, because its memory is still being made ready,
 /// and for one that comes a second or more after the one before it: the GPU may be asleep.
-pub(crate) const COLD: f64 = 0.25;
+const COLD: f64 = 0.25;
 /// And for the very first ones, before any match, when all the memory is made ready for the GPU.
-pub(crate) const FIRST: f64 = 20.0;
+const FIRST: f64 = 20.0;
 /// The GPU counts as ready when an empty batch comes back within so many seconds, on every map, so
 /// many rounds in a row.
-pub(crate) const READY: (f64, u32) = (0.005, 5);
+const READY: (f64, u32) = (0.005, 5);
 
 /// A buffer the processor sees too. It goes with the `Gpu` that made it.
-pub(crate) struct Buf<T> {
-    pub(crate) p: *mut T,
+struct Buf<T> {
+    p: *mut T,
     len: usize,
-    pub(crate) id: i32,
+    id: i32,
 }
 impl<T: Copy> std::ops::Deref for Buf<T> {
     type Target = [T];
@@ -130,7 +105,7 @@ impl<T: Copy> std::ops::DerefMut for Buf<T> {
 }
 
 /// Compiled kernels and the buffers bound to their slots.
-pub(crate) struct Gpu(pub(crate) *mut c_void);
+struct Gpu(*mut c_void);
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe { gm_close(self.0) }
@@ -138,15 +113,15 @@ impl Drop for Gpu {
 }
 impl Gpu {
     /// Err: there is no GPU, or the kernels do not compile (the compiler's words are on stderr).
-    pub(crate) fn open(defs: &[(&str, usize)], kernels: &str, names: &[&str], side: bool) -> Result<Gpu, String> {
+    fn open(defs: &[(&str, usize)]) -> Result<Gpu, String> {
         let defs: String = defs.iter().map(|(k, v)| format!("#define {k} {v}\n")).collect();
-        let src = CString::new(format!("{HEAD}\n{defs}{kernels}")).unwrap();
-        let names: Vec<_> = names.iter().map(|n| CString::new(*n).unwrap()).collect();
+        let src = CString::new(format!("{HEAD}\n{defs}{KERNELS}")).unwrap();
+        let names = KERNEL.map(|n| CString::new(n).unwrap());
         let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
-        let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32, side as i32) };
+        let g = unsafe { gm_open(src.as_ptr(), names.as_ptr(), names.len() as i32) };
         if g.is_null() { Err("no GPU, or its kernels do not compile".into()) } else { Ok(Gpu(g)) }
     }
-    pub(crate) fn buffer(&self, slot: i32, bytes: usize, hidden: bool) -> Result<i32, String> {
+    fn buffer(&self, slot: i32, bytes: usize, hidden: bool) -> Result<i32, String> {
         let id = unsafe { gm_buffer(self.0, bytes, hidden as i32) };
         if id < 0 {
             return Err(format!("no room for a buffer of {bytes} bytes"));
@@ -155,7 +130,7 @@ impl Gpu {
         Ok(id)
     }
     /// A buffer both sides see, all zero, bound to `slot`.
-    pub(crate) fn shared<T: Copy>(&self, slot: i32, len: usize) -> Result<Buf<T>, String> {
+    fn shared<T: Copy>(&self, slot: i32, len: usize) -> Result<Buf<T>, String> {
         let id = self.buffer(slot, len * std::mem::size_of::<T>(), false)?;
         Ok(Buf { p: unsafe { gm_ptr(self.0, id) } as *mut T, len, id })
     }
@@ -166,7 +141,7 @@ impl Gpu {
         unsafe { gm_stride(self.0, slot, bytes) };
         Ok(())
     }
-    pub(crate) fn hold<T: Copy>(&self, slot: i32, from: &[T]) -> Result<Buf<T>, String> {
+    fn hold<T: Copy>(&self, slot: i32, from: &[T]) -> Result<Buf<T>, String> {
         let mut b = self.shared(slot, from.len())?;
         b.copy_from_slice(from);
         Ok(b)
@@ -187,18 +162,17 @@ struct Map {
     dirs: Buf<GDir>,
     sweeps: Buf<GSweep>,
     fresh: Buf<GFresh>,
-    nine: Buf<GNine>,
 }
 
 impl Map {
-    fn open(net: &PvNet, mut t: Tables, how: &FlowHow, size: usize, side: bool, number: usize) -> Result<Map, String> {
+    fn open(net: &PvNet, mut t: Tables, room: &Room, size: usize, number: usize) -> Result<Map, String> {
         let views = 2 * size;
         let net = net.widened();
         t.told = net.reads_since();
         if net.n_in != victris_engine::pvnet::IN || net.h1 % 128 != 0 || net.h2 % 32 != 0 {
             return Err(format!("a network of another shape ({} inputs, {}x{})", net.n_in, net.h1, net.h2));
         }
-        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", how.known.max(1) as usize), ("SALT", number), ("NAMES", (how.join != 0) as usize), ("SIDE", side as usize), ("VIEWS", VIEWS), ("NINE_EACH", EACH)], KERNELS, &KERNEL, side)?;
+        let g = Gpu::open(&[("H1", net.h1), ("H2", net.h2), ("OUT", OUT), ("NV", views), ("ROWS", t.n_rows()), ("KNOWN", room.known.max(1) as usize), ("SALT", number)])?;
         g.hold(0, &[t.rules])?;
         for (slot, bytes) in [(1, &t.walls), (3, &t.los)] {
             g.hold(slot, bytes)?;
@@ -209,11 +183,10 @@ impl Map {
         g.hold(7, &t.reach)?;
         g.hold(8, &t.bounce)?;
         let aim = g.shared(9, 1)?;
-        g.hold(10, &[GCfg { even: how.even, max_acts: how.max_acts }])?;
+        g.hold(10, &[GCfg { even: EVEN, max_acts: room.turns }])?;
         let n_acts = g.shared(11, SLOTS)?;
         let fresh = g.shared(12, SLOTS)?;
         g.hidden(13, views * 16)?;
-        let nine = g.shared(20, SLOTS)?;
         let (asks, got) = (g.shared(18, size * SLOTS)?, g.shared(19, size * SLOTS)?);
         // the network's inputs, their values and how many, the layers between, the numbers that come out
         g.hidden(22, views * CAPIN * 2)?;
@@ -226,7 +199,7 @@ impl Map {
         let (halves, bias) = layers(&net, &t);
         g.hold(25, &halves)?;
         g.hold(26, &bias)?;
-        Ok(Map { h: [net.h1 as u32, net.h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, nine, t, g })
+        Ok(Map { h: [net.h1 as u32, net.h2 as u32], aim, n_acts, asks, got, dirs, sweeps, fresh, t, g })
     }
 }
 
@@ -238,37 +211,19 @@ pub struct Metal {
     maps: Vec<Map>,
     now: usize,
     size: usize,
-    nodes: Vec<GNode>,
-    table: Vec<Kid>,
     // (the first map's buffers, lent to the others)
     pos: Buf<GPos>,
     acts: Buf<GAct>,
-    max_acts: u32,
     /// what the network said before, None: that is not kept
     known: Option<Buf<GKnown>>,
-    look_up: bool,
-    /// the answers have the positions' names
-    names: bool,
     /// batches handed over
     handed: u32,
     /// positions of the batch that each place had last
     asked: [u32; SLOTS],
     /// a batch broke, or came back undone: new queues are made before the next search
     broke: bool,
-    /// views the network was spared, and all of them, since `spared` was last asked
-    spared: (u64, u64),
-    /// boards of a position that the network read lately
-    each: f64,
     /// when the last batch came back
     last: Instant,
-    /// whether batches are free of each other, and handed over only when they are wanted: else the Neural Engine can have no part in them
-    apart: bool,
-    /// the Neural Engine's queue (`nine.m`), once it runs the network for the batches (`engine`), and whether it still does
-    nine: *mut c_void,
-    split: bool,
-    /// the core reads the values from there itself (`Chip::early`), and the lists of the batches in `late` are made with the next one
-    early: bool,
-    late: Vec<i32>,
     /// for tests: while it is set no batch comes back in time, though the GPU does the work
     silent: Option<&'static AtomicBool>,
 }
@@ -277,15 +232,14 @@ pub struct Metal {
 unsafe impl Send for Metal {}
 
 impl Metal {
-    /// `size`: most positions of a batch; `side`: whether the GPU may work on two batches side by side
-    /// (which way is faster depends on the machine: `shim.m`).
-    pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, side: bool) -> Result<Metal, String> {
-        let (size, n) = (size.next_multiple_of(TILE as usize), how.max_nodes as usize);
+    /// `size`: most positions of a batch.
+    pub fn open(maps: Vec<(&PvNet, Tables)>, room: &Room, size: usize) -> Result<Metal, String> {
+        let size = size.next_multiple_of(TILE as usize);
         assert!(size * SLOTS < 1 << 16, "a batch's place has 16 bits");
-        let maps = maps.into_iter().enumerate().map(|(i, (net, t))| Map::open(net, t, how, size, side, i)).collect::<Result<Vec<_>, _>>()?;
+        let maps = maps.into_iter().enumerate().map(|(i, (net, t))| Map::open(net, t, room, size, i)).collect::<Result<Vec<_>, _>>()?;
         let first = maps.first().ok_or("no map")?;
-        let (pos, acts) = (first.g.shared(14, n)?, first.g.shared(15, (how.max_acts + how.own) as usize)?);
-        let boards = how.known as usize;
+        let (pos, acts) = (first.g.shared(14, room.positions as usize)?, first.g.shared(15, room.turns as usize)?);
+        let boards = room.known as usize;
         assert!(boards == 0 || boards.is_power_of_two(), "the number of boards that are kept must be a power of two");
         let known: Buf<GKnown> = first.g.shared(16, boards.max(1))?;
         let kept = first.g.buffer(17, boards.max(1) * OUT * 2, true)?;
@@ -295,15 +249,7 @@ impl Metal {
             }
         }
         let known = (boards > 0).then_some(known);
-        let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, max_acts: how.max_acts, known, look_up: true, names: how.join != 0, handed: 0, asked: [0; SLOTS], broke: false, spared: (0, 0), each: 1.0, maps, last: Instant::now(), apart: false, nine: std::ptr::null_mut(), split: false, early: false, late: Vec::new(), silent: None };
-        // (`GPUSEARCH_AHEAD`: for `speed` and other measuring)
-        let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(how.armed as i32, |v| v.parse().expect("GPUSEARCH_AHEAD is a number"));
-        m.apart = side && ahead <= 0;
-        for map in 0..m.maps.len() {
-            m.now = map;
-            let c = m.steps(0, 1);
-            unsafe { gm_arm(m.maps[map].g.0, c.as_ptr(), c.len() as i32, ahead) };
-        }
+        let mut m = Metal { now: 0, size, pos, acts, known, handed: 0, asked: [0; SLOTS], broke: false, maps, last: Instant::now(), silent: None };
         m.ready()?;
         Ok(m)
     }
@@ -338,29 +284,6 @@ impl Metal {
         (self.now, self.last) = (0, Instant::now());
         Ok(())
     }
-    /// From now on the Neural Engine runs the network for the batches, and the GPU only plays the turns, writes the inputs down before it
-    /// and the lists of turns after it. `models`: for each map its network as a compiled Core ML model, `VIEWS` boards at a time, `x` in
-    /// and `out` out in half floats. Opened with `side`, and without hand-overs ahead of time. Nothing may be out.
-    pub fn engine(&mut self, models: &[String]) -> Result<(), String> {
-        assert!(models.len() == self.maps.len() && self.nine.is_null());
-        if !self.apart { return Err("the Neural Engine reads batches only side by side, none written down ahead of time".into()); }
-        if 2 * self.size > EACH * VIEWS { return Err(format!("batches of {} positions are too large for the Neural Engine's places", self.size)); }
-        let paths: Vec<CString> = models.iter().map(|p| CString::new(p.as_str()).unwrap()).collect();
-        let (paths, gs): (Vec<_>, Vec<_>) = (paths.iter().map(|p| p.as_ptr()).collect(), self.maps.iter().map(|m| m.g.0).collect());
-        let q = unsafe { gm_nine(gs.as_ptr(), paths.as_ptr(), gs.len() as i32, victris_engine::pvnet::IN as i32, OUT as i32, VIEWS as i32, (EACH * SLOTS) as i32, 2) };
-        if q.is_null() { return Err("the Neural Engine does not take the networks".into()); }
-        for m in &mut self.maps {
-            for (slot, n) in m.nine.iter_mut().enumerate() {
-                let at = |side| std::array::from_fn(|i| unsafe { gm_nine_at(q, (slot * EACH + i) as i32, side) });
-                *n = GNine { x: at(0), y: at(1), row: [0, 1].map(|side| unsafe { gm_nine_row(q, side) } as u32), pad: [0; 2] };
-            }
-        }
-        (self.nine, self.split) = (q, true);
-        self.ready()?;
-        // (`GPUSEARCH_LATE`: for measuring, a batch's values come with its lists)
-        self.early = std::env::var_os("GPUSEARCH_LATE").is_none();
-        Ok(())
-    }
     /// For tests: no batch comes back in time while `flag` is set.
     pub fn silent_while(mut self, flag: &'static AtomicBool) -> Metal {
         self.silent = Some(flag);
@@ -385,36 +308,12 @@ impl Metal {
             step(5, [views, 1, 1], simd),
         ]
     }
-    /// The same where the Neural Engine runs the network, after the first `HALF`.
-    fn split_steps(&self, slot: usize, n: usize) -> [Cmd; SPLIT] {
-        let [play, read, .., learn] = self.steps(slot, n);
-        [play, Cmd { kernel: STEPS as i32 + 1, ..read }, Cmd { kernel: STEPS as i32 + 2, ..read }, learn]
-    }
-    /// The steps after the network of the batches in `late`, one batch after another.
-    fn last_steps(&self) -> Vec<Cmd> {
-        self.late.iter().flat_map(|slot| {
-            let slot = *slot as usize;
-            self.split_steps(slot, if HOLLOW.load(Relaxed) { 0 } else { self.asked[slot] as usize })[HALF..].to_vec()
-        }).collect()
-    }
     /// A batch of `n` positions goes to the GPU.
     fn hand_over(&mut self, slot: usize, n: usize) {
         self.handed = self.handed.wrapping_add(1).max(1);
-        let now = if self.known.is_some() && self.look_up { self.handed } else { 0 };
-        // (the Neural Engine goes by the number of new ones, which the GPU counts only where some may be known)
-        self.maps[self.now].fresh[slot] = GFresh { now, new: if self.split && now == 0 { 2 * n as u32 } else { 0 }, ..GFresh::default() };
+        self.maps[self.now].fresh[slot] = GFresh { now: if self.known.is_some() { self.handed } else { 0 }, ..GFresh::default() };
         self.asked[slot] = n as u32;
-        let work = if HOLLOW.load(Relaxed) { 0 } else { n };
-        if self.early {
-            let (last, late) = (self.last_steps(), std::mem::take(&mut self.late));
-            let (c, m) = (self.split_steps(slot, work), &self.maps[self.now]);
-            return unsafe { gm_early(m.g.0, last.as_ptr(), (SPLIT - HALF) as i32, late.as_ptr(), late.len() as i32, c.as_ptr(), HALF as i32, slot as i32, self.nine, self.now as i32, (slot * EACH) as i32, &(*m.fresh.p.add(slot)).new) };
-        }
-        if self.split {
-            let (c, m) = (self.split_steps(slot, work), &self.maps[self.now]);
-            return unsafe { gm_split(m.g.0, c.as_ptr(), c.len() as i32, HALF as i32, slot as i32, self.nine, self.now as i32, (slot * EACH) as i32, &(*m.fresh.p.add(slot)).new) };
-        }
-        let c = self.steps(slot, work);
+        let c = self.steps(slot, n);
         unsafe { gm_go(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, slot as i32) }
     }
     /// Whether the GPU has done the batch of place `slot`, which is back. Metal's word that it is done
@@ -428,31 +327,14 @@ impl Metal {
         }
         did == of
     }
-    /// For measuring: the steps `which` for the `n` positions in place 0, `times` times over in one
-    /// hand-over, with nothing else out. The seconds the GPU worked. (Lists pile up: `clear` first.)
-    pub fn time(&mut self, which: std::ops::Range<usize>, n: usize, times: usize) -> Result<f64, Lost> {
-        let c: Vec<Cmd> = (0..times).flat_map(|_| self.steps(0, n)[which.clone()].to_vec()).collect();
-        let g = self.maps[self.now].g.0;
-        self.maps[self.now].fresh[0] = GFresh::default();
-        let t = unsafe { gm_time(g, c.as_ptr(), c.len() as i32) };
-        if t >= 0.0 { Ok(t) } else { Err(Lost) }
-    }
-    /// For measuring, with nothing out: a batch of `n` positions handed over and waited for (see
-    /// `gm_trip` for what the six numbers of seconds are).
-    pub fn trip(&mut self, n: usize, armed: bool) -> Result<[f64; 6], Lost> {
-        let (c, mut t) = (self.steps(0, n), [0.0; 6]);
-        self.maps[self.now].fresh[0] = GFresh::default();
-        let r = unsafe { gm_trip(self.maps[self.now].g.0, c.as_ptr(), c.len() as i32, armed as i32, t.as_mut_ptr()) };
-        if r == 1 { Ok(t) } else { Err(Lost) }
-    }
 }
 
 impl Chip for Metal {
     fn turn_to(&mut self, map: usize) {
         self.now = map;
     }
-    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
-        (&mut self.nodes, &mut self.pos, &mut self.acts, &mut self.table)
+    fn store(&mut self) -> (&mut [GPos], &mut [GAct]) {
+        (&mut self.pos, &mut self.acts)
     }
     fn tables(&mut self) -> &mut Tables {
         &mut self.maps[self.now].t
@@ -463,17 +345,13 @@ impl Chip for Metal {
     fn batch(&self) -> usize {
         self.size
     }
-    fn good(&self) -> usize {
-        // (the Neural Engine reads `VIEWS` boards or none: a run with a few takes as long, and as much of a core)
-        if self.split { (FULL * VIEWS as f64 / self.each.max(0.1)) as usize } else { 0 }
-    }
     fn clear(&mut self) {
-        let max_acts = self.max_acts;
+        let turns = self.acts.len() as u32;
         let m = &mut self.maps[self.now];
         let k = m.t.rules.kmax as usize;
         m.dirs[DIR_EXTRA..].copy_from_slice(&m.t.dirs[DIR_EXTRA..]);
         m.sweeps[DIR_EXTRA * k..].copy_from_slice(&m.t.sweeps[DIR_EXTRA * k..]);
-        m.n_acts.copy_from_slice(&parts(max_acts));
+        m.n_acts.copy_from_slice(&parts(turns));
     }
     fn lists_from(&mut self, at: [u32; SLOTS]) {
         self.maps[self.now].n_acts.copy_from_slice(&at);
@@ -511,75 +389,11 @@ impl Chip for Metal {
             }
             0 => Ok(false),
             _ if !self.whole(slot) => Err(Lost),
-            _ if self.split && unsafe { gm_nine_state(self.nine, (slot * EACH) as i32) } < 0 => {
-                eprintln!("gpu search: the Neural Engine failed; from now on the GPU runs the network");
-                self.split = false;
-                Err(Lost)
-            }
             _ => {
                 self.last = Instant::now();
-                let f = self.maps[self.now].fresh[slot];
-                self.spared.0 += f.had as u64;
-                self.spared.1 += (f.new + f.had) as u64;
-                if self.asked[slot] > 0 { self.each += 0.1 * (f.new as f64 / self.asked[slot] as f64 - self.each); }
                 Ok(true)
             }
         }
-    }
-    fn early(&self) -> bool {
-        self.early
-    }
-    fn valued(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
-        let patience = || if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
-        if self.is_silent() {
-            return silence(wait, patience());
-        }
-        let place = (slot * EACH) as i32;
-        let mut state = unsafe { gm_nine_state(self.nine, place) };
-        // (the core looks after every few lines, and the clock would cost it more than the look)
-        if state == 1 && wait <= 0.0 { return Ok(false); }
-        let (from, patience) = (Instant::now(), patience());
-        while state == 1 {
-            // (the clock first, then the look: another program may hold this thread up at any point, and what came meanwhile is not lost)
-            let t = from.elapsed().as_secs_f64();
-            state = unsafe { gm_nine_state(self.nine, place) };
-            if state != 1 { break; }
-            if t >= patience {
-                eprintln!("gpu search: no values in {:.0} ms", t * 1e3);
-                return Err(Lost);
-            }
-            if t >= wait { break; }
-            std::hint::spin_loop();
-        }
-        if state < 0 {
-            eprintln!("gpu search: the Neural Engine failed; from now on the GPU runs the network");
-            (self.split, self.early) = (false, false);
-            return Err(Lost);
-        }
-        if state == 1 { return Ok(false); }
-        // SAFETY: the Neural Engine is done with the places, and the GPU reads them only once it is asked for the lists.
-        let (row, y) = unsafe { (gm_nine_row(self.nine, 1) as usize, std::array::from_fn::<_, EACH, _>(|i| gm_nine_ptr(self.nine, place + i as i32, 1) as *const u16)) };
-        let n = self.asked[slot] as usize;
-        let got = &mut self.maps[self.now].got[slot * self.size..][..n];
-        if got.iter().any(|g| (0..2).any(|x| g.len[x] == 0 && g.acts[x] as usize >= 2 * n)) {
-            eprintln!("gpu search: a batch without the places of its scores");
-            return Err(Lost);
-        }
-        for g in got {
-            let [a, b] = [0, 1].map(|x| {
-                let at = g.acts[x] as usize;
-                if g.len[x] != 0 { f32::from_bits(g.acts[x]) } else { unsafe { whole(*y[at / VIEWS].add(at % VIEWS * row)) } }
-            });
-            g.v = ((a - b) * 0.5).tanh();
-        }
-        self.late.push(slot as i32);
-        self.last = Instant::now();
-        Ok(true)
-    }
-    fn flush(&mut self) {
-        let (last, late) = (self.last_steps(), std::mem::take(&mut self.late));
-        if late.is_empty() { return; }
-        unsafe { gm_early(self.maps[self.now].g.0, last.as_ptr(), (SPLIT - HALF) as i32, late.as_ptr(), late.len() as i32, std::ptr::null(), 0, 0, self.nine, 0, 0, std::ptr::null()) };
     }
     fn stay_ready(&mut self) {
         for m in &self.maps {
@@ -595,36 +409,12 @@ impl Chip for Metal {
             }
         }
     }
-    fn names(&self) -> bool {
-        self.names
-    }
-    fn look_up(&mut self, on: bool) {
-        self.look_up = on;
-    }
-    fn spared(&mut self) -> f64 {
-        let (had, all) = std::mem::take(&mut self.spared);
-        had as f64 / all.max(1) as f64
-    }
-    fn worked(&mut self) -> f64 {
-        unsafe { gm_worked(self.maps[self.now].g.0) }
-    }
-    fn spent(&mut self) -> f64 {
-        unsafe { gm_spent(self.maps[self.now].g.0, &mut 0) }
-    }
-    fn engine_did(&mut self) -> [f64; 4] {
-        let mut t = [0.0; 4];
-        if !self.nine.is_null() { unsafe { gm_nine_did(self.nine, t.as_mut_ptr()) }; }
-        t
-    }
     fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
         let m = &self.maps[self.now];
         (&m.asks[slot * self.size..][..self.size], &m.got[slot * self.size..][..self.size])
     }
     fn back(&mut self) -> bool {
-        // (what waits for the Neural Engine has its word first, or it would stay out)
-        self.late.clear();
-        let free = self.nine.is_null() || unsafe { gm_nine_drop(self.nine) == 1 };
-        let all = !self.is_silent() && free && unsafe { gm_out(self.maps[self.now].g.0) == 0 };
+        let all = !self.is_silent() && unsafe { gm_out(self.maps[self.now].g.0) == 0 };
         if all && std::mem::take(&mut self.broke) {
             let new = self.maps.iter().filter(|m| unsafe { gm_anew(m.g.0) == 1 }).count();
             eprintln!("gpu search: a batch broke; {new} of {} maps have new queues", self.maps.len());
@@ -640,23 +430,44 @@ impl Chip for Metal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::PATIENT;
+    use crate::chip::PATIENT;
     use victris_engine::Engine;
+
+    /// `run` with a chip for columns that has a first position in place; not at all where there is no such GPU.
+    fn with_chip(run: impl FnOnce(&mut Metal)) {
+        let (net, e) = (PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/columns-21.json")).unwrap().widened(), Engine::shipped("columns-21"));
+        let mut m = match Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &Room::new(20_000), 64) {
+            Ok(m) => m,
+            Err(why) => return println!("nothing to check on this machine: {why}"),
+        };
+        m.store().0[0] = m.tables().pack(&e.new_match(3)).unwrap();
+        run(&mut m);
+    }
+    /// The position one tick after the first.
+    fn next(m: &mut Metal, id: u32) {
+        m.asks(0)[0] = GAsk { id, from: 0, code: [0; 2] };
+        m.start(0, 1);
+    }
 
     /// Metal says of a batch that it is done, but its event never does: the search takes its answers, and the next batch goes as always.
     #[test]
     fn a_batch_that_is_done_is_not_lost_when_nobody_says_so() {
-        let (net, e) = (PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/columns-21.json")).unwrap().widened(), Engine::shipped("columns-21"));
-        let mut m = match Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &FlowHow { armed: 0, ..FlowHow::with_room(20_000) }, 64, false) {
-            Ok(m) => m,
-            Err(why) => return println!("nothing to check on this machine: {why}"),
-        };
-        m.tree().1[0] = m.tables().pack(&e.new_match(3)).unwrap();
-        for (id, mute) in [(1, false), (2, true), (3, false), (4, true)] {
-            m.asks(0)[0] = GAsk { id, from: 0, code: [0; 2] };
-            m.start(0, 1);
+        with_chip(|m| for (id, mute) in [(1, false), (2, true), (3, false), (4, true)] {
+            next(m, id);
             if mute { unsafe { gm_mute(m.maps[0].g.0, 0) }; }
             assert_eq!(m.done(0, PATIENT), Ok(true), "batch {id}");
-        }
+        });
+    }
+    /// Metal calls a batch done that the GPU has not worked on: it counts as lost, and once the chip is back the next one goes as always.
+    #[test]
+    fn a_batch_that_was_not_worked_on_is_lost() {
+        with_chip(|m| for id in 1..5 {
+            next(m, id);
+            assert_eq!(m.done(0, PATIENT), Ok(true));
+            (m.maps[0].fresh[0].lists, m.asked[0]) = (0, 1);
+            unsafe { gm_go(m.maps[0].g.0, std::ptr::null(), 0, 0) };
+            assert_eq!(m.done(0, PATIENT), Err(Lost));
+            assert!(m.back());
+        });
     }
 }

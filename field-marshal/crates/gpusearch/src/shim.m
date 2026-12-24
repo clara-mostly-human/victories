@@ -1,42 +1,23 @@
-// A thin layer over Metal: compiles the kernels from source, holds the buffers, and hands the GPU a list of steps in one
-// command buffer. Every kernel sees the same table of buffers, so a list needs them set once.
-// Metal sees that all hand-overs touch the same buffers, and runs them one after another: with two out the second one is
-// there when the first ends. With `side` Metal does not look, and two that are out run side by side (that they do not disturb
-// each other is the caller's part: each has a place of its own in the buffers it writes). A GPU that stands still now and then
-// is run at a lower clock, stands still less for it, and stays there: on an M1 Max that took more than half of the lines side
-// by side with two out (222k a move v 550k), and nothing with three. (Other work beside the batches does not help: the GPU
-// takes turns between the two.)
-// Writing a hand-over down costs a core some 40,000 cycles, whatever is in it. So a thread of its own does that ahead of time
-// (`gm_arm`): the GPU has the next ones already, each waits for the core's word, and how much there is to do lies in memory.
+// A thin layer over Metal: compiles the kernels from source, holds the buffers, and hands the GPU a list of steps in one command buffer. Every kernel sees the
+// same table of buffers, so a list needs them set once. Metal sees that all hand-overs touch the same buffers, and runs them one after another: with two
+// out the second one is there when the first ends.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
-#include <os/lock.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define PLACES 8
-#define RING 32            /* hand-overs written down and not done, at most */
-#define STEPS_MOST 8
-#define WORDS 256          /* bytes of `Words`, and room behind them */
+#define PLACES 4
 
 typedef struct {
     int kernel;
     uint32_t groups[3], threads[3], value;
 } Cmd;
-// what the core says of a hand-over that waits: the value its kernels see, and the groups of each step
-typedef struct {
-    uint32_t value, spare[3], groups[STEPS_MOST][3];
-} Words;
-
 @interface Search : NSObject {
 @public
     id<MTLDevice> dev;
-    int side;
     id<MTLCommandQueue> queue;
     id<MTLResidencySet> set;                      // all the buffers: what the GPU is to have at hand
     NSMutableArray<id<MTLComputePipelineState>>* kernels;
@@ -46,37 +27,12 @@ typedef struct {
     NSMutableArray<id<MTLCommandBuffer>>* out;    // handed over and not seen back yet, the oldest first
     int places[PLACES];                           // theirs
     id<MTLCommandBuffer> seen;                    // the last one that came back
-    NSMutableArray<id<MTLCommandBuffer>>* past;   // back since `gm_worked` was last asked, nil until it is (a search never does)
     id<MTLSharedEvent> events[PLACES];            // raised by the GPU itself after each hand-over, which is seen sooner than
     uint64_t sent[PLACES];                        // the command buffer's own word; what it is raised to by the last
-    double last;
-    // batches that the Neural Engine has a part in (`gm_split`): the second parts' queue, the first parts of those that are out, the
-    // GPU's word that a first part is done and the Neural Engine's that the network is
-    id<MTLCommandQueue> after;
-    id<MTLCommandBuffer> first[PLACES];
-    id<MTLSharedEvent> asked[PLACES], read[PLACES];
-    uint64_t halves[PLACES];
-    NSMutableArray<id<MTLCommandBuffer>>* begun;  // those of `gm_early`, until they are done
     id<MTLCommandQueue> beside;                   // for `gm_beat`: its last hand-over, and when that was
     id<MTLBuffer> waste;
     id<MTLCommandBuffer> beat;
     double beaten;
-    // The hand-overs that wait for the core's word, numbered from 1 on; number r is ring[r % RING].
-    int ahead;                                    // so many are to wait during a search, 0: each is written down when it is wanted
-    Cmd plan[STEPS_MOST];                         // the steps of each (their groups and value: as `said` has it)
-    int steps;
-    id<MTLCommandBuffer> ring[RING];
-    id<MTLBuffer> said;                           // RING times `Words`
-    id<MTLSharedEvent> word, done[4];             // the number of the last one that may start; that of number r says when it is done
-    _Atomic uint64_t made, given;                 // written down so far; begun so far
-    uint64_t mine[PLACES];                        // those out that the core handed over, the oldest first
-    int many;
-    os_unfair_lock pen, voice;                    // held while one is written down; while the word is given
-    double spoken;                                // when the core did last, and whether the thread that writes sleeps since then
-    bool idle;
-    dispatch_semaphore_t want;                    // there is room for more
-    pthread_t clerk;
-    _Atomic int over;
 }
 @end
 @implementation Search
@@ -84,57 +40,11 @@ typedef struct {
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
-// For measuring: what happened when, while somebody wants to know (`notes.rs`, which says what the numbers are). A hand-over's command buffer is kept
-// until all are written out, and only then asked when the GPU worked on it: nobody waits for that meanwhile.
-typedef struct {
-    int32_t what, n[4], pad;
-    double from, to, there, done;
-} Note;
-#define NOTES (1 << 16)
-static Note notes[NOTES];
-static id<MTLCommandBuffer> noted_by[NOTES];
-static _Atomic unsigned noted = NOTES;            // so many are there; NOTES: nobody wants any
-double gm_noting(void) { return atomic_load_explicit(&noted, memory_order_relaxed) < NOTES ? now() : 0; }
-static Note* note(int what, int a, int b, int c, int d, double from, id<MTLCommandBuffer> cb) {
-    if (from == 0 || atomic_load_explicit(&noted, memory_order_relaxed) >= NOTES) return NULL;
-    unsigned k = atomic_fetch_add(&noted, 1);
-    if (k >= NOTES) return NULL;
-    notes[k] = (Note){what, {a, b, c, d}, 0, from, now(), 0, 0};
-    noted_by[k] = cb;
-    return &notes[k];
-}
-void gm_note(int what, const int32_t* n, double from) { note(what, n[0], n[1], n[2], n[3], from, nil); }
-// From now on they are written down, or, with nothing out, all that are there go to the end of the file `path`: microseconds since the first.
-int gm_notes(const char* path) {
-    if (!path) {
-        atomic_store(&noted, 0);
-        return 0;
-    }
-    unsigned n = atomic_exchange(&noted, NOTES);
-    if (n > NOTES) n = NOTES;
-    FILE* f = fopen(path, "a");
-    double first = n > 0 ? notes[0].from : 0;
-    for (unsigned k = 0; k < n; k++) @autoreleasepool {
-        Note* a = &notes[k];
-        if (noted_by[k]) {
-            [noted_by[k] waitUntilCompleted];
-            a->there = noted_by[k].GPUStartTime;
-            a->done = noted_by[k].GPUEndTime;
-            noted_by[k] = nil;
-        }
-        if (f) fprintf(f, "%d %d %d %d %d %.1f %.1f %.1f %.1f\n", a->what, a->n[0], a->n[1], a->n[2], a->n[3], (a->from - first) * 1e6, (a->to - first) * 1e6, a->there == 0 ? 0 : (a->there - first) * 1e6, a->done == 0 ? 0 : (a->done - first) * 1e6);
-    }
-    if (f) fclose(f);
-    return f ? (int)n : -1;
-}
-
 // whether there is a GPU at all
 int gm_there(void) { @autoreleasepool { return MTLCreateSystemDefaultDevice() != nil; } }
-// `side`: see above
-void* gm_open(const char* src, const char** names, int n, int side) {
+void* gm_open(const char* src, const char** names, int n) {
     @autoreleasepool {
         Search* g = [Search new];
-        g->side = side;
         g->dev = MTLCreateSystemDefaultDevice();
         if (!g->dev) return NULL;
         g->queue = [g->dev newCommandQueue];
@@ -147,19 +57,12 @@ void* gm_open(const char* src, const char** names, int n, int side) {
         [g->queue addResidencySet:g->set];
         g->beside = [g->dev newCommandQueue];
         [g->beside addResidencySet:g->set];
-        g->after = [g->dev newCommandQueue];
-        [g->after addResidencySet:g->set];
         g->waste = [g->dev newBufferWithLength:256 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
         [g->set addAllocation:g->waste];
-        for (int i = 0; i < PLACES; i++) {
-            g->events[i] = [g->dev newSharedEvent];
-            g->asked[i] = [g->dev newSharedEvent];
-            g->read[i] = [g->dev newSharedEvent];
-        }
+        for (int i = 0; i < PLACES; i++) g->events[i] = [g->dev newSharedEvent];
         g->kernels = [NSMutableArray new];
         g->buffers = [NSMutableArray new];
         g->out = [NSMutableArray new];
-        g->begun = [NSMutableArray new];
         for (int i = 0; i < 30; i++) g->bound[i] = -1;
         MTLCompileOptions* o = [MTLCompileOptions new];
         o.languageVersion = MTLLanguageVersion4_0;
@@ -180,132 +83,17 @@ void* gm_open(const char* src, const char** names, int n, int side) {
         return (__bridge_retained void*)g;
     }
 }
-// the next hand-over is written down and goes to the GPU, where it waits for the word (with `pen` held)
-static void write_down(Search* g) {
-    @autoreleasepool {
-        uint64_t r = atomic_load(&g->made) + 1;
-        size_t at = r % RING * WORDS;
-        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
-        [cb encodeWaitForEvent:g->word value:r];
-        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        // (its own part of the buffers between the steps, which with `side` those out at once need)
-        for (int i = 0; i < 30; i++)
-            if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:g->stride[i] * (r % 4) atIndex:i];
-        [e setBuffer:g->said offset:at atIndex:30];
-        for (int i = 0; i < g->steps; i++) {
-            const uint32_t* t = g->plan[i].threads;
-            [e setComputePipelineState:g->kernels[g->plan[i].kernel]];
-            [e dispatchThreadgroupsWithIndirectBuffer:g->said indirectBufferOffset:at + offsetof(Words, groups) + 12 * i threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
-        }
-        [e endEncoding];
-        [cb encodeSignalEvent:g->done[r % 4] value:r];
-        [cb commit];
-        g->ring[r % RING] = cb;
-        atomic_store(&g->made, r);
-    }
-}
-// those that wait have nothing to do (with `voice` held)
-static void let_go(Search* g) {
-    uint64_t last = atomic_load(&g->made);
-    if (atomic_load(&g->given) == last) return;
-    for (uint64_t r = atomic_load(&g->given) + 1; r <= last; r++) {
-        Words* w = (Words*)((char*)g->said.contents + r % RING * WORDS);
-        w->value = 0;
-        for (int i = 0; i < g->steps; i++) w->groups[i][0] = w->groups[i][1] = w->groups[i][2] = 1;
-    }
-    atomic_store(&g->given, last);
-    g->word.signaledValue = last;
-}
-// Metal breaks off what has waited for five seconds. So a second after the core's last word none is left waiting, and the next
-// ones are written down when it speaks again.
-#define IDLE 1.0
-static void* clerk(void* p) {
-    Search* g = (__bridge Search*)p;
-    pthread_setname_np("gpu search: hand-overs");
-    // (at a lower one it hardly runs on a busy machine: at load 27 the core had to write down 9 in 10 itself)
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-    bool idle = true;
-    while (!atomic_load(&g->over)) {
-        if (dispatch_semaphore_wait(g->want, idle ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, (int64_t)(IDLE / 2 * NSEC_PER_SEC)))) {
-            os_unfair_lock_lock(&g->voice);
-            if (now() - g->spoken > IDLE) {
-                let_go(g);
-                g->idle = idle = true;
-            }
-            os_unfair_lock_unlock(&g->voice);
-            continue;
-        }
-        idle = false;
-        for (bool more = true; more && !atomic_load(&g->over);) {
-            os_unfair_lock_lock(&g->pen);
-            more = atomic_load(&g->made) < atomic_load(&g->given) + g->ahead;
-            if (more) write_down(g);
-            os_unfair_lock_unlock(&g->pen);
-        }
-    }
-    return NULL;
-}
-// From now on up to `ahead` hand-overs with the steps `c` wait for the core's word. Once, when all the buffers are bound.
-void gm_arm(void* p, const Cmd* c, int n, int ahead) {
-    Search* g = (__bridge Search*)p;
-    if (n > STEPS_MOST || ahead <= 0) return;
-    memcpy(g->plan, c, n * sizeof(Cmd));
-    g->steps = n;
-    g->said = [g->dev newBufferWithLength:RING * WORDS options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-    [g->set addAllocation:g->said];
-    [g->set commit];
-    g->word = [g->dev newSharedEvent];
-    for (int i = 0; i < 4; i++) g->done[i] = [g->dev newSharedEvent];
-    g->want = dispatch_semaphore_create(0);
-    g->pen = g->voice = OS_UNFAIR_LOCK_INIT;
-    g->idle = true;
-    g->ahead = ahead < RING - PLACES ? ahead : RING - PLACES;
-    if (pthread_create(&g->clerk, NULL, clerk, p)) g->ahead = 0;
-}
-// the word for the next one that waits
-static void say(Search* g, const Cmd* c, int n) {
-    double from = gm_noting();
-    os_unfair_lock_lock(&g->voice);
-    uint64_t r = atomic_load(&g->given) + 1, made = atomic_load(&g->made);
-    if (made < r) {  // (the other thread has not come to it)
-        os_unfair_lock_lock(&g->pen);
-        if (atomic_load(&g->made) < r) write_down(g);
-        os_unfair_lock_unlock(&g->pen);
-    }
-    Words* w = (Words*)((char*)g->said.contents + r % RING * WORDS);
-    w->value = c[0].value;
-    for (int i = 0; i < n; i++) memcpy(w->groups[i], c[i].groups, 12);
-    atomic_store(&g->given, r);
-    g->word.signaledValue = r;
-    g->mine[g->many++] = r;
-    note(1, (int)(r % 4), 0, 0, 0, from, g->ring[r % RING]);
-    g->spoken = now();
-    // (half of them at a time: waking a thread costs a core something too)
-    bool wake = g->idle || made == r + g->ahead / 2 || made < r + 2;
-    g->idle = false;
-    os_unfair_lock_unlock(&g->voice);
-    if (wake) dispatch_semaphore_signal(g->want);
-}
-
 // lets everything go, once all that was handed over is done
 void gm_close(void* p) {
     Search* g = (__bridge_transfer Search*)p;
-    if (g->ahead) {
-        atomic_store(&g->over, 1);
-        dispatch_semaphore_signal(g->want);
-        pthread_join(g->clerk, NULL);
-        let_go(g);
-        [g->ring[atomic_load(&g->made) % RING] waitUntilCompleted];
-    }
     for (id<MTLCommandBuffer> cb in g->out) [cb waitUntilCompleted];
-    for (id<MTLCommandBuffer> cb in g->begun) [cb waitUntilCompleted];
     [g->beat waitUntilCompleted];
     g = nil;
 }
 // a buffer of `len` bytes, all zero, that only the GPU sees when `hidden`; returns its number, -1 when there is no room
 int gm_buffer(void* p, size_t len, int hidden) {
     Search* g = (__bridge Search*)p;
-    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | (g->side ? MTLResourceHazardTrackingModeUntracked : MTLResourceHazardTrackingModeTracked)];
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len ? len : 16 options:(hidden ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | MTLResourceHazardTrackingModeTracked];
     if (!b) return -1;
     [g->set addAllocation:b];
     [g->buffers addObject:b];
@@ -341,66 +129,14 @@ static void encode(Search* g, id<MTLCommandBuffer> cb, const Cmd* c, int n, int 
     }
     [e endEncoding];
 }
-// For measuring, with nothing out: the steps handed over in place 0 and waited for. t: seconds to write the hand-over down, to
-// commit it, from there to its start on the GPU, its work, from its end until the core knows; and from the core's word to
-// knowing. With `armed` the GPU has the hand-over 0.3 ms before and waits for the core's word.
-int gm_trip(void* p, const Cmd* c, int n, int armed, double* t) {
-    Search* g = (__bridge Search*)p;
-    @autoreleasepool {
-        id<MTLSharedEvent> go = g->events[PLACES - 1], done = g->events[0];
-        double t0 = now();
-        id<MTLCommandBuffer> cb = [g->beside commandBufferWithUnretainedReferences];
-        if (armed) [cb encodeWaitForEvent:go value:++g->sent[PLACES - 1]];
-        encode(g, cb, c, n, 0);
-        [cb encodeSignalEvent:done value:++g->sent[0]];
-        double t1 = now();
-        [cb commit];
-        double t2 = now(), said = t0;
-        if (armed) {
-            while (now() < t2 + 3e-4) __asm__ volatile("yield");
-            said = now();
-            go.signaledValue = g->sent[PLACES - 1];
-        }
-        while (done.signaledValue < g->sent[0]) {
-            if (now() > said + 1) return -1;
-            __asm__ volatile("yield");
-        }
-        double seen = now();
-        [cb waitUntilCompleted];
-        t[0] = t1 - t0;
-        t[1] = t2 - t1;
-        t[2] = cb.GPUStartTime - (armed ? said : t2);
-        t[3] = cb.GPUEndTime - cb.GPUStartTime;
-        t[4] = seen - cb.GPUEndTime;
-        t[5] = seen - said;
-        return 1;
-    }
-}
-// For measuring, with nothing out: any steps, waited for. Seconds the GPU worked, below 0 when it broke.
-double gm_time(void* p, const Cmd* c, int n) {
-    Search* g = (__bridge Search*)p;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [g->beside commandBufferWithUnretainedReferences];
-        encode(g, cb, c, n, 0);
-        [cb commit];
-        [cb waitUntilCompleted];
-        return cb.status == MTLCommandBufferStatusCompleted ? cb.GPUEndTime - cb.GPUStartTime : -1;
-    }
-}
 // hands the steps over, one after another; nothing else is out in that place
 void gm_go(void* p, const Cmd* c, int n, int place) {
     Search* g = (__bridge Search*)p;
-    if (g->ahead) {
-        say(g, c, n);
-        return;
-    }
-    double from = gm_noting();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
         encode(g, cb, c, n, place);
         [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
         [cb commit];
-        note(1, place, 0, 0, 0, from, cb);
         g->places[g->out.count] = place;
         [g->out addObject:cb];
     }
@@ -429,35 +165,16 @@ double gm_beat(void* p, int kernel) {
         return took;
     }
 }
-// how many are out, and the one that has been longest
-static int out(Search* g) { return g->ahead ? g->many : (int)g->out.count; }
-static id<MTLCommandBuffer> oldest(Search* g) { return g->ahead ? g->ring[g->mine[0] % RING] : g->out[0]; }
-static void taken(Search* g) {
-    g->many--;
-    for (int i = 0; i < g->many; i++) g->mine[i] = g->mine[i + 1];
-}
 // the oldest is out no longer; 1, or -1 when it broke
 static int back(Search* g) {
-    id<MTLCommandBuffer> cb = oldest(g), first = nil;
-    if (g->ahead) {
-        taken(g);
-    } else {
-        first = g->first[0];
-        [g->out removeObjectAtIndex:0];
-        for (NSUInteger i = 0; i < g->out.count; i++) {
-            g->places[i] = g->places[i + 1];
-            g->first[i] = g->first[i + 1];
-        }
-        g->first[g->out.count] = nil;
-    }
-    id<MTLCommandBuffer> bad = first.status == MTLCommandBufferStatusError ? first : cb.status == MTLCommandBufferStatusError ? cb : nil;
-    if (bad) {
-        fprintf(stderr, "gpu search: %s\n", bad.error.description.UTF8String);
+    id<MTLCommandBuffer> cb = g->out[0];
+    [g->out removeObjectAtIndex:0];
+    for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
+    if (cb.status == MTLCommandBufferStatusError) {
+        fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
         return -1;
     }
     g->seen = cb;
-    if (first) [g->past addObject:first];
-    [g->past addObject:cb];
     return 1;
 }
 // The last one that came back has `did` of its `of` lists: what Metal says of it, on stderr. (Its event may be seen before its
@@ -476,26 +193,13 @@ void gm_why(void* p, unsigned did, unsigned of) {
 int gm_anew(void* p) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
-        if (out(g) || g->begun.count) return 0;
-        id<MTLCommandQueue> queue = [g->dev newCommandQueue], beside = [g->dev newCommandQueue], after = [g->dev newCommandQueue];
-        if (!queue || !beside || !after) return 0;
+        if (g->out.count) return 0;
+        id<MTLCommandQueue> queue = [g->dev newCommandQueue], beside = [g->dev newCommandQueue];
+        if (!queue || !beside) return 0;
         [queue addResidencySet:g->set];
-        [after addResidencySet:g->set];
-        g->after = after;
         [beside addResidencySet:g->set];
         [g->set requestResidency];
-        if (g->ahead) {  // (none is left waiting in the old one, and none is written down meanwhile)
-            os_unfair_lock_lock(&g->voice);
-            os_unfair_lock_lock(&g->pen);
-            let_go(g);
-            id<MTLCommandBuffer> last = g->ring[atomic_load(&g->made) % RING];
-            for (double from = now(); last.status < MTLCommandBufferStatusCompleted && last && now() < from + 0.02;) __asm__ volatile("yield");
-            g->queue = queue;
-            os_unfair_lock_unlock(&g->pen);
-            os_unfair_lock_unlock(&g->voice);
-        } else {
-            g->queue = queue;
-        }
+        g->queue = queue;
         g->beside = beside;
         g->beat = nil;
         return 1;
@@ -506,25 +210,17 @@ int gm_anew(void* p) {
 // long, 0 looks once.
 int gm_poll(void* p, double wait, double cold) {
     Search* g = (__bridge Search*)p;
-    if (!out(g)) return 0;
-    if (g->ahead && !g->past) {  // (the usual case, and the cheapest look)
-        if (g->done[g->mine[0] % 4].signaledValue >= g->mine[0]) {
-            g->seen = g->ring[g->mine[0] % RING];
-            taken(g);
-            return 1;
-        }
-        if (wait <= 0) return 0;
-    }
+    if (!g->out.count) return 0;
     @autoreleasepool {
         double from = 0, came = 0;
-        id<MTLSharedEvent> event = g->ahead ? g->done[g->mine[0] % 4] : g->events[g->places[0]];
-        uint64_t want = g->ahead ? g->mine[0] : g->sent[g->places[0]];
+        id<MTLSharedEvent> event = g->events[g->places[0]];
+        uint64_t want = g->sent[g->places[0]];
         for (unsigned k = 1;; k++) {
             // The clock first, then how the batch stands, and its event last: another program may hold this thread up at any point, and a batch
             // that ended meanwhile is not lost. One that is done counts as such even if its event never says so.
             bool look = k % 4096 == 0;
             double t = look ? now() : 0;
-            MTLCommandBufferStatus s = look ? oldest(g).status : MTLCommandBufferStatusNotEnqueued;
+            MTLCommandBufferStatus s = look ? g->out[0].status : MTLCommandBufferStatusNotEnqueued;
             if (event.signaledValue >= want || s >= MTLCommandBufferStatusCompleted) {
                 double took = from == 0 ? 0 : now() - from;
                 if (took > 0.02) fprintf(stderr, "gpu search: a batch took %.0f ms, %.0f of them before it was with the GPU\n", took * 1e3, came * 1e3);
@@ -551,37 +247,8 @@ void gm_mute(void* p, int place) { ((__bridge Search*)p)->sent[place]++; }
 int gm_out(void* p) {
     Search* g = (__bridge Search*)p;
     @autoreleasepool {
-        while (out(g) && oldest(g).status >= MTLCommandBufferStatusCompleted) back(g);
-        while (g->begun.count && g->begun[0].status >= MTLCommandBufferStatusCompleted) [g->begun removeObjectAtIndex:0];
-        [g->past removeAllObjects];
-        return out(g) + (int)g->begun.count;
+        while (g->out.count && g->out[0].status >= MTLCommandBufferStatusCompleted) back(g);
+        return (int)g->out.count;
     }
 }
-// seconds the GPU worked on the hand-overs that came back since the last call; the first call only begins to count
-static double worked(Search* g, bool wait, int* n) {
-    double sum = 0;
-    *n = 0;
-    @autoreleasepool {
-        if (!g->past) g->past = [NSMutableArray new];
-        for (id<MTLCommandBuffer> cb in g->past) {
-            if (wait) [cb waitUntilCompleted];
-            else if (cb.status < MTLCommandBufferStatusCompleted) break;
-            ++*n;
-            double from = cb.GPUStartTime > g->last ? cb.GPUStartTime : g->last;
-            if (cb.GPUEndTime <= from) continue;
-            sum += cb.GPUEndTime - from;
-            g->last = cb.GPUEndTime;
-        }
-        for (int i = 0; i < *n; i++) [g->past removeObjectAtIndex:0];
-    }
-    return sum;
-}
-double gm_worked(void* p) {
-    int n;
-    return worked((__bridge Search*)p, true, &n);
-}
-// The same without a wait (a hand-over's event is raised some time before its command buffer says it is done, and only then are
-// its times known): the first `n` of them, as many as are done.
-double gm_spent(void* p, int* n) { return worked((__bridge Search*)p, false, n); }
-
 #include "nine.m"

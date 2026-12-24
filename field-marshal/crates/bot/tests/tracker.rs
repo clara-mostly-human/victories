@@ -1,9 +1,9 @@
 //! Tracker regression test on a recorded run: eight local games played by `marshal` over a
-//! WebSocket against the official simulator's match core (tools/gauntlet.ts --record),
+//! WebSocket against the official simulator's match core (tools/gauntlet.ts --record, last in ba9309937),
 //! with the true match state attached to every observation.
 //!
 //! The recorded turns are replayed into the tracker (not re-decided), so this test does not
-//! depend on the policy. It checks the two things the tracker promises: no observation goes
+//! depend on the mind. It checks the two things the tracker promises: no observation goes
 //! unexplained while the opponent is in view, and what the tracker believes about itself
 //! always equals the truth.
 
@@ -96,8 +96,8 @@ fn recorded_games_are_tracked_without_mismatch() {
     // The fixture was recorded by the official simulator of engine 0.23.0 (protocol 0.7). Engine
     // 0.24.0 takes a pad that restocks under a fighter even if it steps off that tick; in these
     // games that happens twice (tick 21 of one game, tick 236 of another), so the tracker,
-    // simulating 0.24.0, expects a pickup the old simulator did not make. Re-record the
-    // fixture with tools/gauntlet.ts against engine 0.24.0 and this goes back to 0.
+    // simulating 0.24.0, expects a pickup the old simulator did not make. With games
+    // recorded against engine 0.24.0 this goes back to 0.
     assert!(mismatches <= 2, "an observation went unexplained with the opponent in view ({mismatches}; 2 are the old simulator's pickup rule)");
     assert_eq!(own_exact, ticks, "the tracker's own fighter must always equal the truth");
     assert_eq!(whole_exact, seen, "with the opponent in view, everything visible must equal the truth");

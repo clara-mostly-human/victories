@@ -27,7 +27,7 @@ use crate::geom::{add, chebyshev, DIR_VEC, P, SUB};
 use crate::map::PadKind;
 use crate::observe::can_see;
 use crate::rules::AttackKind;
-use crate::state::{FState, Fighter, State, NO_BUFF};
+use crate::state::{FState, State, NO_BUFF};
 use crate::turn::{AttackIn, DirIn, RawTurn};
 use crate::Engine;
 
@@ -108,6 +108,14 @@ impl Default for Inputs {
 }
 
 impl Inputs {
+    /// Puts them in the order of their numbers, for a network that reads them all. Added up in another order the network's answer differs in its last digits, and
+    /// two searches that are to do the same would part there.
+    pub fn sort(&mut self) {
+        let mut all: Vec<(u16, f32)> = self.idx[..self.n].iter().copied().zip(self.val[..self.n].iter().copied()).collect();
+        all.sort_by_key(|a| a.0);
+        for (k, a) in all.into_iter().enumerate() { (self.idx[k], self.val[k]) = a; }
+        (self.n0, self.n1, self.n2) = (self.n, self.n, self.n);
+    }
     #[inline]
     fn put(&mut self, i: usize, v: f32) {
         if v != 0.0 && self.n < CAP {
@@ -266,87 +274,8 @@ fn ring_walls(near: u64) -> u32 {
     bits | ((near >> 42) as u32 & 127) << 17
 }
 
-/// What the two fighters know of each other in a position: each as it was on the last tick they
-/// saw each other, and how many ticks ago that was (0: they see each other now, and `seen` is
-/// the fighters as they are). Sight runs both ways, so one age serves both. Before they have met,
-/// `seen` is where they started.
-///
-/// `believed`: `seen[i]` stands where the other fighter's search guessed `i` to be (the guesses
-/// the arena saves with its lessons), and the board is read as the bot reads such a guess in
-/// play without `PvConfig::known`: as a position, with nothing saying how old the belief is.
-/// For lessons only (`GameLog::samples_believed`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Known {
-    pub seen: [Fighter; 2],
-    pub age: u16,
-    pub believed: bool,
-}
-
-impl Known {
-    /// For a position with no history: in sight, or as if sight was lost this tick.
-    pub fn start(e: &Engine, s: &State) -> Known {
-        let sees = can_see(&e.rules, &e.map, s.fighters[0].pos, s.fighters[1].pos);
-        Known { seen: s.fighters, age: if sees { 0 } else { 1 }, believed: false }
-    }
-
-    /// What they know one tick on, in the position `next` the game moved to.
-    pub fn next(&self, e: &Engine, next: &State) -> Known {
-        if can_see(&e.rules, &e.map, next.fighters[0].pos, next.fighters[1].pos) {
-            Known { seen: next.fighters, age: 0, believed: self.believed }
-        } else {
-            Known { seen: self.seen, age: self.age.saturating_add(1), believed: self.believed }
-        }
-    }
-}
-
-/// The board as fighter `x` knows it (`Known`). In sight this is `encode`. Out of sight the other
-/// fighter is read as it was when last seen (its cooldowns run down by the ticks since, which is
-/// the least they can be), its shots and bursts that `x` does not see are left out, and the
-/// in-sight input carries the ticks since instead: below zero, 1/20 a tick, down to -2. Nothing
-/// of where the other really is now reaches the inputs. (The pads' state is still the true one:
-/// a pad taken out of sight shows as taken.)
-pub fn encode_known(e: &Engine, s: &State, x: usize, k: &Known, out: &mut Inputs) {
-    if k.age == 0 {
-        return encode(e, s, x, out);
-    }
-    let mut v = *s;
-    let age = k.age as i32;
-    let mut o = k.seen[1 - x];
-    o.cd_move = (o.cd_move - age).max(0);
-    o.cd_dash = (o.cd_dash - age).max(0);
-    for cd in o.cd_attack.iter_mut() {
-        *cd = (*cd - age).max(0);
-    }
-    v.fighters[1 - x] = o;
-    let from = s.fighters[x].pos;
-    let mut n = 0;
-    for i in 0..s.n_projectiles as usize {
-        let p = s.projectiles[i];
-        if p.owner as usize == x || can_see(&e.rules, &e.map, from, p.pos) {
-            v.projectiles[n] = p;
-            n += 1;
-        }
-    }
-    v.n_projectiles = n as u8;
-    let mut n = 0;
-    for i in 0..s.n_areas as usize {
-        let a = s.areas[i];
-        if a.owner as usize == x || can_see(&e.rules, &e.map, from, a.pos) {
-            v.areas[n] = a;
-            n += 1;
-        }
-    }
-    v.n_areas = n as u8;
-    encode_as(e, &v, x, if k.believed { None } else { Some(-(k.age.min(40) as f32) / 20.0) }, out);
-}
-
 /// The board as fighter `x` stands in it.
 pub fn encode(e: &Engine, s: &State, x: usize, out: &mut Inputs) {
-    encode_as(e, s, x, None, out);
-}
-
-/// `encode`, with the in-sight input given (`encode_known`) or read off the position.
-fn encode_as(e: &Engine, s: &State, x: usize, see: Option<f32>, out: &mut Inputs) {
     out.n = 0;
     let (f, o) = (&s.fighters[x], &s.fighters[1 - x]);
     fighter_inputs(e, s, x, 0, out);
@@ -361,7 +290,7 @@ fn encode_as(e: &Engine, s: &State, x: usize, see: Option<f32>, out: &mut Inputs
     if d >= 1 {
         out.on(B_DIST + (d.min(13) - 1) as usize);
     }
-    out.put(B_SEE, see.unwrap_or_else(|| can_see(&e.rules, &e.map, f.pos, o.pos) as u8 as f32));
+    out.put(B_SEE, can_see(&e.rules, &e.map, f.pos, o.pos) as u8 as f32);
     out.on(B_SIDE + (dx.signum() + 1) as usize);
     out.on(B_SIDE + 3 + (dy.signum() + 1) as usize);
     out.on(B_SIDE + 6 + ((dx.abs() - dy.abs()).signum() + 1) as usize);
@@ -455,9 +384,9 @@ pub const REACH: u8 = 4;
 /// dash brings into view, and the step onto the other fighter's own tile, plain or with the repulsor.
 pub const WHOLE: u8 = 8;
 /// A bit beside those two that `turns_full` passes over: whoever sees a shot that would hit it has its shares on the turns that
-/// get it out (`pvsearch::ways_out`). The list is the same.
+/// get it out (`dodge::ways_out`). The list is the same.
 pub const DODGE: u8 = 16;
-/// The same bit for `PvConfig::dodge_into`: nor do they go to a turn that takes it into the line of a shot it sees (`pvsearch::ways_past`). With `DODGE` only.
+/// The same bit for `Offers::dodge_into`: nor do they go to a turn that takes it into the line of a shot it sees (`dodge::ways_past`). With `DODGE` only.
 pub const INTO: u8 = 32;
 
 /// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
@@ -618,32 +547,16 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
 }
 
 /// The hidden units' curve: z / (1 + |z|). It flattens toward -1 and 1 but its slope never
-/// reaches zero, so a unit pushed far out during training can still come back (with a curve
-/// clamped flat, as `rawnet::act` is, two thirds of the second layer went dead in the first
-/// epoch and stayed there).
+/// reaches zero, so a unit pushed far out during training can still come back.
 #[inline]
 pub fn act(z: f32) -> f32 {
     z / (1.0 + z.abs())
 }
 
-/// The slope of `act` at `z`.
-#[inline]
-pub fn act_d(z: f32) -> f32 {
-    let d = 1.0 + z.abs();
-    1.0 / (d * d)
-}
-
-#[inline(always)]
-fn axpy(acc: &mut [f32], x: f32, w: &[f32]) {
-    for (a, w) in acc.iter_mut().zip(w.iter()) {
-        *a += x * *w;
-    }
-}
-
 /// One block of a layer: for each of `B` units from `at`, its bias and then every input times
 /// its weight to the unit, added in the order the inputs come. The running sums are a local
 /// array of a fixed size, so the compiler holds them in registers for the whole block where
-/// `axpy` over the layer loads and stores every unit's sum once for each input. A unit's sum is
+/// a loop over the layer loads and stores every unit's sum once for each input. A unit's sum is
 /// built from the same numbers in the same order either way, so it comes out the same to the
 /// last bit.
 #[inline(always)]
@@ -865,38 +778,6 @@ impl PvNet {
         layer(&mut p.logits, &w[l.pb..l.pb + CLASSES], h2, |j| (a2[j], &w[l.tp + j * CLASSES..l.tp + (j + 1) * CLASSES]));
     }
 
-    /// Adds to `grad` the slope of a loss with respect to every weight, given the loss's slope
-    /// with respect to this view's score (`dg`) and to its number for each kind of turn.
-    pub fn backward(&self, x: &Inputs, p: &Pass, dg: f32, dlogits: &[f32; CLASSES], grad: &mut [f32]) {
-        let (h1, h2) = (self.h1, self.h2);
-        let l = self.layout();
-        let w = &self.w;
-        grad[l.vb] += dg;
-        axpy(&mut grad[l.pb..l.pb + CLASSES], 1.0, dlogits);
-        let any_logit = dlogits.iter().any(|d| *d != 0.0);
-        let mut dz2 = [0.0f32; MAX_H];
-        for j in 0..h2 {
-            grad[l.vw + j] += dg * p.a2[j];
-            let mut da = dg * w[l.vw + j];
-            if any_logit {
-                axpy(&mut grad[l.tp + j * CLASSES..l.tp + (j + 1) * CLASSES], p.a2[j], dlogits);
-                da += dot(&w[l.tp + j * CLASSES..l.tp + (j + 1) * CLASSES], dlogits);
-            }
-            dz2[j] = da * act_d(p.z2[j]);
-        }
-        axpy(&mut grad[l.b2..l.b2 + h2], 1.0, &dz2[..h2]);
-        let mut dz1 = [0.0f32; MAX_H];
-        for i in 0..h1 {
-            axpy(&mut grad[l.t2 + i * h2..l.t2 + (i + 1) * h2], p.a1[i], &dz2[..h2]);
-            dz1[i] = dot(&w[l.t2 + i * h2..l.t2 + (i + 1) * h2], &dz2[..h2]) * act_d(p.z1[i]);
-        }
-        axpy(&mut grad[l.b1..l.b1 + h1], 1.0, &dz1[..h1]);
-        for k in 0..self.count(x) {
-            let i = x.idx[k] as usize;
-            axpy(&mut grad[l.t1 + i * h1..l.t1 + (i + 1) * h1], x.val[k], &dz1[..h1]);
-        }
-    }
-
     /// Reads a position: fighter 0's result to come and both fighters' turn numbers.
     pub fn eval(&self, e: &Engine, s: &State) -> Eval {
         let mut x = Inputs::default();
@@ -905,18 +786,6 @@ impl PvNet {
         self.forward(&x, &mut p);
         let (g0, l0) = (p.g, p.logits);
         encode(e, s, 1, &mut x);
-        self.forward(&x, &mut p);
-        Eval { v0: ((g0 - p.g) * 0.5).tanh(), logits: [l0, p.logits] }
-    }
-
-    /// `eval` with each fighter reading only what it knows (`encode_known`).
-    pub fn eval_known(&self, e: &Engine, s: &State, k: &Known) -> Eval {
-        let mut x = Inputs::default();
-        let mut p = Pass::default();
-        encode_known(e, s, 0, k, &mut x);
-        self.forward(&x, &mut p);
-        let (g0, l0) = (p.g, p.logits);
-        encode_known(e, s, 1, k, &mut x);
         self.forward(&x, &mut p);
         Eval { v0: ((g0 - p.g) * 0.5).tanh(), logits: [l0, p.logits] }
     }
@@ -940,260 +809,6 @@ impl PvNet {
             return None;
         }
         Some(PvNet { map: v.get("map").and_then(|m| m.as_str()).unwrap_or("").to_string(), n_in, h1, h2, w })
-    }
-}
-
-/// One searched position of a self-play game, for the trainer: the position itself, per fighter
-/// the share of the search's visits on each kind of turn (out of 255), the search's own value
-/// for fighter 0 (when the search counts in wins), and who won the game.
-#[derive(Clone)]
-pub struct Sample {
-    pub s: State,
-    pub pol: [[u8; CLASSES]; 2],
-    pub q: f32,
-    pub has_q: bool,
-    /// 1 fighter 0 won, -1 fighter 1 won, 0 a draw
-    pub z: i8,
-    /// What the fighters knew of each other here, when each is to be taught on that alone
-    /// (`GameLog::samples_known`); None: both are taught on the position as it was.
-    pub known: Option<Known>,
-}
-
-/// Working room for `loss_grad`.
-#[derive(Default)]
-pub struct Scratch {
-    pa: Pass,
-    pb: Pass,
-    xa: Inputs,
-    xb: Inputs,
-    turns: Vec<RawTurn>,
-}
-
-/// What one saved position costs under the network, for the trainer's reports.
-#[derive(Default, Clone, Copy)]
-pub struct Loss {
-    /// how far the chance to win is from the target (cross-entropy)
-    pub value: f32,
-    /// the game had a winner, and whether the network's favourite was that winner
-    pub decided: bool,
-    pub value_hit: bool,
-    /// summed over the fighters that had a choice: cross-entropy between the search's visit
-    /// shares and the network's turn shares, the visit shares' own entropy, how many fighters,
-    /// and for how many the network's first choice was the search's
-    pub policy: f32,
-    pub policy_floor: f32,
-    pub policy_n: u32,
-    pub top_hit: u32,
-}
-
-/// The value target for a saved position, as fighter 0's chance to win: the game's result,
-/// mixed (`lambda`) with the search's own value where the search counted in wins.
-pub fn value_target(r: &Sample, lambda: f32) -> f32 {
-    let z = r.z as f32;
-    let mix = if r.has_q { (1.0 - lambda) * z + lambda * r.q } else { z };
-    0.5 * (1.0 + mix)
-}
-
-/// The loss of one saved position, and (with `grad`) its slope added for every weight:
-/// cross-entropy of the chance to win against `value_target`, plus `pw` times the cross-entropy
-/// of each fighter's turn shares against the search's visit shares.
-pub fn loss_grad(net: &PvNet, e: &Engine, r: &Sample, lambda: f32, pw: f32, sc: &mut Scratch, grad: Option<&mut [f32]>) -> Loss {
-    match &r.known {
-        Some(k) => {
-            encode_known(e, &r.s, 0, k, &mut sc.xa);
-            encode_known(e, &r.s, 1, k, &mut sc.xb);
-        }
-        None => {
-            encode(e, &r.s, 0, &mut sc.xa);
-            encode(e, &r.s, 1, &mut sc.xb);
-        }
-    }
-    net.forward(&sc.xa, &mut sc.pa);
-    net.forward(&sc.xb, &mut sc.pb);
-    let d = sc.pa.g - sc.pb.g;
-    let p = 1.0 / (1.0 + (-d).exp());
-    let t = value_target(r, lambda);
-    let eps = 1e-7f32;
-    let mut out = Loss { value: -(t * (p + eps).ln() + (1.0 - t) * (1.0 - p + eps).ln()), decided: r.z != 0, value_hit: (d > 0.0) == (r.z > 0), ..Default::default() };
-    let mut dl = [[0.0f32; CLASSES]; 2];
-    for f in 0..2 {
-        let logits = if f == 0 { &sc.pa.logits } else { &sc.pb.logits };
-        let total: u32 = r.pol[f].iter().map(|v| *v as u32).sum();
-        if total == 0 {
-            continue;
-        }
-        // on offer: every turn the fighter may play here, and any kind the search visited
-        let mut legal = [false; CLASSES];
-        turns(e, &r.s, f, &mut sc.turns);
-        for t in &sc.turns {
-            legal[class_of(t)] = true;
-        }
-        for c in 0..CLASSES {
-            legal[c] |= r.pol[f][c] > 0;
-        }
-        if legal.iter().filter(|l| **l).count() < 2 {
-            continue;
-        }
-        let top = (0..CLASSES).filter(|c| legal[*c]).map(|c| logits[c]).fold(f32::MIN, f32::max);
-        let mut sum = 0.0f32;
-        let mut sm = [0.0f32; CLASSES];
-        for c in 0..CLASSES {
-            if legal[c] {
-                sm[c] = (logits[c] - top).exp();
-                sum += sm[c];
-            }
-        }
-        let (mut best_net, mut best_pi) = ((f32::MIN, 0), (0u8, 0));
-        for c in 0..CLASSES {
-            if !legal[c] {
-                continue;
-            }
-            let q = sm[c] / sum;
-            let pi = r.pol[f][c] as f32 / total as f32;
-            if pi > 0.0 {
-                out.policy -= pi * (q + eps).ln();
-                out.policy_floor -= pi * pi.ln();
-            }
-            dl[f][c] = pw * (q - pi);
-            if logits[c] > best_net.0 {
-                best_net = (logits[c], c);
-            }
-            if r.pol[f][c] > best_pi.0 {
-                best_pi = (r.pol[f][c], c);
-            }
-        }
-        out.policy_n += 1;
-        out.top_hit += (best_net.1 == best_pi.1) as u32;
-    }
-    if let Some(grad) = grad {
-        net.backward(&sc.xa, &sc.pa, p - t, &dl[0], grad);
-        net.backward(&sc.xb, &sc.pb, t - p, &dl[1], grad);
-    }
-    out
-}
-
-/// The map's mirror images. A position mirrored left to right or top to bottom is the same
-/// position when the walls and pads mirror onto themselves; the trainer shows the network every
-/// saved position in each of these images, so what it learns in one corner it knows in all four.
-pub struct Sym {
-    w: i32,
-    h: i32,
-    /// which image: bit 0 mirrors x, bit 1 mirrors y; whether the map allows it
-    pub ok: [bool; 4],
-    /// for each image, the pad that lands where pad i stands
-    pad: [Vec<usize>; 4],
-    /// for each image, the direction each direction becomes
-    dir: [[usize; 8]; 4],
-}
-
-impl Sym {
-    pub fn of(e: &Engine) -> Sym {
-        let (w, h) = (e.map.w, e.map.h);
-        let flip = |k: usize, p: [i32; 2]| [if k & 1 != 0 { w - 1 - p[0] } else { p[0] }, if k & 2 != 0 { h - 1 - p[1] } else { p[1] }];
-        let mut s = Sym { w, h, ok: [true; 4], pad: [Vec::new(), Vec::new(), Vec::new(), Vec::new()], dir: [[0; 8]; 4] };
-        for k in 0..4 {
-            for y in 0..h {
-                for x in 0..w {
-                    if e.map.is_wall([x, y]) != e.map.is_wall(flip(k, [x, y])) {
-                        s.ok[k] = false;
-                    }
-                }
-            }
-            if flip(k, e.map.center) != e.map.center {
-                s.ok[k] = false;
-            }
-            for (i, pd) in e.map.pads.iter().enumerate() {
-                // the pad whose image stands on pad i
-                match e.map.pads.iter().position(|q| flip(k, q.pos) == pd.pos && q.kind == pd.kind) {
-                    Some(j) => s.pad[k].push(j),
-                    None => {
-                        s.pad[k].push(i);
-                        s.ok[k] = false;
-                    }
-                }
-            }
-            for d in 0..8 {
-                let v = DIR_VEC[d];
-                let m = [if k & 1 != 0 { -v[0] } else { v[0] }, if k & 2 != 0 { -v[1] } else { v[1] }];
-                s.dir[k][d] = DIR_VEC.iter().position(|u| *u == m).unwrap_or(d);
-            }
-        }
-        s
-    }
-
-    /// The kind of turn that kind `c` becomes in image `k`.
-    pub fn class(&self, k: usize, c: usize) -> usize {
-        let (m, a) = (c / ATTACKS, c % ATTACKS);
-        let m2 = match m {
-            0 => 0,
-            1..=8 => 1 + self.dir[k][m - 1],
-            _ => 9 + self.dir[k][m - 9],
-        };
-        m2 * ATTACKS + a
-    }
-
-    /// The turn `t` as played in image `k`.
-    pub fn turn(&self, k: usize, t: &RawTurn) -> RawTurn {
-        let dir = |d: DirIn| match d {
-            DirIn::Dir(d) => DirIn::Dir(self.dir[k][d as usize & 7] as u8),
-            other => other,
-        };
-        let attack = match t.attack {
-            AttackIn::Named { attack, target: crate::turn::TargetIn::Tile(p) } => AttackIn::Named { attack, target: crate::turn::TargetIn::Tile(self.tile(k, p)) },
-            other => other,
-        };
-        RawTurn { mv: dir(t.mv), dash: dir(t.dash), attack, ..*t }
-    }
-
-    fn tile(&self, k: usize, p: [i32; 2]) -> [i32; 2] {
-        [if k & 1 != 0 { self.w - 1 - p[0] } else { p[0] }, if k & 2 != 0 { self.h - 1 - p[1] } else { p[1] }]
-    }
-
-    /// The position `s` in image `k`: everything on the board mirrored, each pad's state moved
-    /// to the pad its image stands on.
-    pub fn state(&self, k: usize, s: &State) -> State {
-        if k == 0 {
-            return *s;
-        }
-        let sub = SUB as i32;
-        let exact = |p: [i32; 2]| [if k & 1 != 0 { (self.w - 1) * sub - p[0] } else { p[0] }, if k & 2 != 0 { (self.h - 1) * sub - p[1] } else { p[1] }];
-        let mut t = *s;
-        for f in t.fighters.iter_mut() {
-            f.pos = self.tile(k, f.pos);
-        }
-        for i in 0..t.n_projectiles as usize {
-            let p = &mut t.projectiles[i];
-            p.pos = self.tile(k, p.pos);
-            p.origin = self.tile(k, p.origin);
-            p.target = self.tile(k, p.target);
-            p.exact_pos = exact(p.exact_pos);
-        }
-        for i in 0..t.n_areas as usize {
-            t.areas[i].pos = self.tile(k, t.areas[i].pos);
-            t.areas[i].origin = self.tile(k, t.areas[i].origin);
-        }
-        for (i, j) in self.pad[k].iter().enumerate() {
-            t.pads[i] = s.pads[*j];
-            t.since.pads[i] = s.since.pads[*j];
-        }
-        t
-    }
-
-    /// The saved position `r` in image `k`.
-    pub fn image(&self, k: usize, r: &Sample) -> Sample {
-        // the fighters as last seen are mirrored as the position is
-        let known = r.known.map(|kn| {
-            let mut t = r.s;
-            t.fighters = kn.seen;
-            Known { seen: self.state(k, &t).fighters, age: kn.age, believed: kn.believed }
-        });
-        let mut out = Sample { s: self.state(k, &r.s), pol: [[0; CLASSES]; 2], q: r.q, has_q: r.has_q, z: r.z, known };
-        for f in 0..2 {
-            for c in 0..CLASSES {
-                out.pol[f][self.class(k, c)] = r.pol[f][c];
-            }
-        }
-        out
     }
 }
 

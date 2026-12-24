@@ -1,110 +1,101 @@
-//! The bot's mind against the program that the live bots ran before it: in whole games, with the same lines a turn, it sends the same turns.
-//! (Not to the last bit: it keeps the network's shares with 11 digits, the old one with 24.)
+//! What the mind does in whole games of it against itself: it goes on with its search through turns that aren't its own, and out of sight it goes by the rule for
+//! what the other's shots cost (`marshal::dark`).
 
-use marshal::dark;
-use marshal::gpuflow::{STAND_IN, STORES};
-use marshal::mind::{open, Mind, On, Till};
-use marshal::policy::{decide, pv_forget, Playbook, LAST_ROOT};
+use marshal::dark::{begin, in_the_air, risks, work_out};
+use marshal::mind::{open, Mind, On, Thought, Till};
 use marshal::tracker::Tracker;
-use serde_json::json;
-use std::collections::HashMap;
-use std::sync::atomic::Ordering::Relaxed;
 use victris_engine::events::visible_events;
+use victris_engine::movemap::GOS;
 use victris_engine::observe::View;
-use victris_engine::{Engine, RawTurn};
+use victris_engine::state::FState;
+use victris_engine::stayout::go_of;
+use victris_engine::turn::DirIn;
+use victris_engine::{Engine, RawTurn, State};
 
-const LINES: u32 = 1200;
-
-/// How a playbook of the live scouts looks, with everything on the processor.
-fn live(map: &str, nets: &str) -> Playbook {
-    let taught = map != "arena-21";
-    Playbook::from_json("live", &json!({
-        "tree_ms": 5000, "hard_ms": 60_000, "tree_iters": LINES, "tree_pv_dir": nets, "tree_pv_gpu_dir": nets, "tree_pv_lead": 256,
-        "tree_pv_flow": true, "tree_pv_flow_engine": true, "tree_pv_flow_cores": 1, "tree_pv_flow_out": 2, "tree_pv_flow_side": false, "tree_pv_flow_nodes": 40_000,
-        "tree_pv_flow_waiting": 2048, "tree_pv_flow_together": 8, "tree_pv_flow_heavy": 128, "tree_pv_flow_least": 0.0, "tree_pv_flow_ahead": 0,
-        "tree_pv_fog_ticks": 1000, "tree_pv_fog_timers": true, "tree_pv_carry": true, "tree_pv_open": true, "track_unseen": true, "track_healing": true,
-        "track_shot_origin": true, "track_heard_shot": true, "tree_pv_corner_shots": taught, "tree_pv_wall_shots": taught, "tree_pv_unseen_lead": true,
-        "tree_pv_unseen_frost": true, "tree_pv_unseen_lanes": true, "tree_pv_frost_reach": true, "tree_pv_whole_list": true, "tree_pv_dodge": taught,
-        "tree_pv_mix": 0.07, "tree_pv_mix_read": 0.7,
-    }))
+fn mind() -> Mind {
+    let nets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv");
+    Mind::new(open(&nets, On::Processor(1), 20_000).unwrap(), None, 1)
 }
 
-/// The part of the lines that went elsewhere at the root.
-fn apart(a: &[(RawTurn, f32)], b: &[(RawTurn, f32)]) -> f32 {
-    let shares = |l: &[(RawTurn, f32)]| {
-        let all = l.iter().map(|a| a.1).sum::<f32>().max(1.0);
-        l.iter().map(|a| (a.0.pack().unwrap(), a.1 / all)).collect::<HashMap<_, _>>()
-    };
-    let (a, b) = (shares(a), shares(b));
-    a.iter().map(|(t, n)| (n - b.get(t).unwrap_or(&0.0)).max(0.0)).sum()
-}
-
-/// Turns asked about, those of them where another turn was sent, and how far apart the lines were, added up.
-type Said = (u32, u32, f32);
-
-/// A game of the old program against itself with two minds asked beside it at every turn. In sight and out of sight: the first mind against the old program,
-/// and against the second mind. (The threads that make a mind's batches are never at the same place twice, so no two of them do quite the same.)
-fn beside(map: &str, seed: i64, ticks: i32) -> [[Said; 2]; 2] {
-    let nets = nets();
-    let pb = live(map, nets.to_str().unwrap());
+/// A game on `map` of two minds with 300 lines a turn. `sent`: is told of every thought, and gives the turn to send.
+fn game(map: &str, seed: i64, ticks: i32, mut sent: impl FnMut(usize, &Tracker, &State, Thought) -> RawTurn) {
     let e = Engine::shipped(map);
-    pv_forget();
-    dark::work_out(&e);
-    let mut minds = [0, 1].map(|_| [0, 1].map(|_| Mind::new(open(&nets, On::Processor(1), 40_000).unwrap(), None, 0)));
-    let mut trackers = [0, 1].map(|i| {
-        let mut t = Tracker::for_engine(e.clone(), i, seed);
-        minds[0][i].begin(&mut t);
-        t
-    });
-    let (mut s, mut prev, mut events) = (e.new_match(seed), [None, None], Vec::new());
-    let mut said = [[(0, 0, 0.0); 2]; 2];
-    for _ in 0..ticks {
-        if s.result.is_some() { break; }
-        let mut turns = [RawTurn::IDLE; 2];
+    let mut minds = [mind(), mind()];
+    let mut trackers = [0, 1].map(|i| Tracker::for_engine(e.clone(), i, seed));
+    let (mut s, mut last, mut events) = (e.new_match(seed), [None; 2], Vec::new());
+    while s.result.is_none() && s.tick < ticks {
         for i in 0..2 {
-            let view = View::from_state(&e, &s, i);
             let told: Vec<_> = visible_events(&e, &s, i, &events).iter().map(|v| v.to_json(&e)).collect();
-            trackers[i].observe(&view, &told, prev[i]);
-            LAST_ROOT.with(|l| *l.borrow_mut() = None);
-            let old = decide(&trackers[i], &view, &pb);
-            let root = LAST_ROOT.with(|l| l.borrow_mut().take());
-            let [a, b] = minds[i].each_mut().map(|m| {
-                let thought = m.think(&trackers[i], Till::Lines(LINES), None).unwrap();
-                m.sent(&old.turn);
-                (thought.turn, thought.lists[i].iter().map(|a| (a.0, a.1)).collect::<Vec<_>>())
-            });
-            if let Some(r) = root.filter(|_| old.note != "cannot act") {
-                let was = (old.turn, r.acts[i].iter().map(|a| (a.0, a.1 as f32)).collect::<Vec<_>>());
-                for (k, other) in said[view.enemy.is_none() as usize].iter_mut().zip([&was, &b]) {
-                    *k = (k.0 + 1, k.1 + (a.0 != other.0) as u32, k.2 + apart(&a.1, &other.1));
-                }
-            }
-            turns[i] = old.turn;
-            prev[i] = Some(old.turn);
+            trackers[i].observe(&View::from_state(&e, &s, i), &told, last[i]);
+            let thought = minds[i].think(&trackers[i], Till::Lines(300), None).expect("a thought");
+            let turn = sent(i, &trackers[i], &s, thought);
+            minds[i].sent(&turn);
+            last[i] = Some(turn);
         }
-        e.step_events(&mut s, &turns, &mut events);
+        e.step_events(&mut s, &last.map(Option::unwrap), &mut events);
     }
-    said
 }
 
-fn nets() -> std::path::PathBuf { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv") }
-
+/// A turn that the rules take from us, after a dash or while stunned, is no turn off for the search: it goes on with its tree then, and the next turn goes on
+/// from there.
 #[test]
-fn it_sends_the_turns_of_the_program_before_it() {
-    STAND_IN.store(true, Relaxed);
-    STORES.store(2, Relaxed);
-    let nets = nets();
-    marshal::gpuflow::wait(nets.to_str().unwrap(), live("columns-21", nets.to_str().unwrap()).flow_ways());
-    let mut all = [(0, 0, 0.0); 2];
-    for (map, seed) in [("columns-21", 3), ("pillars-21", 5), ("arena-21", 4)] {
-        for (where_, said) in ["in sight", "out of sight"].into_iter().zip(beside(map, seed, 45)) {
-            for ((who, k), sum) in [("the old program", said[0]), ("itself", said[1])].into_iter().zip(&mut all) {
-                println!("{map}, {where_}: of {} turns {} are others than those of {who}, {:.3} apart", k.0, k.1, k.2 / k.0.max(1) as f32);
-                *sum = (sum.0 + k.0, sum.1 + k.1, sum.2 + k.2);
-            }
+fn the_search_goes_on_through_a_turn_that_is_not_ours() {
+    // (whose last turn the rules took, with the other in sight)
+    let mut was_blocked = [false; 2];
+    let (mut blocked, mut after) = (0, 0);
+    // (on the open map both see each other nearly all the time)
+    game("arena-21", 7, 60, |i, t, s, h| {
+        let ours = &s.fighters[i];
+        let was = std::mem::replace(&mut was_blocked[i], ours.state != FState::Idle && t.enemy_visible);
+        if was_blocked[i] {
+            blocked += 1;
+            assert_eq!(h.turn, RawTurn::IDLE, "tick {}: fighter {i} is {} and can do nothing", s.tick, ours.state.name());
+            assert!(h.lines > 0, "tick {}: fighter {i} is {}, and nothing was searched", s.tick, ours.state.name());
+        } else if was && t.enemy_visible {
+            after += 1;
+            assert!(h.kept > 0, "tick {}: fighter {i} was held up a turn ago, and its tree is gone", s.tick);
         }
+        // a dash as soon as there is one, the one most lines took
+        let dash = h.lists[i].iter().filter(|a| a.0.dash != DirIn::None && a.1 > 0.0).max_by(|a, b| a.1.total_cmp(&b.1));
+        dash.filter(|_| ours.cd_dash == 0 && ours.state == FState::Idle).map_or(h.turn, |a| a.0)
+    });
+    assert!(blocked >= 4 && after >= 3, "{blocked} turns that were not ours, {after} after one");
+}
+
+/// (While a file had to name the rule, it won its games and no live bot played by it.)
+#[test]
+fn it_plays_by_the_rule_for_turns_out_of_sight() {
+    // (there is no picture of the other on the open map, where it is hardly ever out of sight)
+    for (map, knows) in [("columns-21", true), ("pillars-21", true), ("arena-21", false)] {
+        let e = Engine::shipped(map);
+        work_out(&e);
+        assert_eq!(begin(&e).is_some(), knows, "{map}");
     }
-    // (no closer than it is to itself, but not much further off either)
-    let [old, own] = all;
-    assert!(old.0 > 200 && old.1 <= 2 * own.1 + 5 && old.2 <= 1.3 * own.2 + 3.0, "against the old program {old:?}, against itself {own:?}");
+    // on each turn out of sight one side also thinks without the rule
+    for map in ["columns-21", "pillars-21"] {
+        let (mut hidden, mut changed, mut saved, mut held) = (0, 0, 0.0, 0);
+        let mut other = mind();
+        game(map, 5, 120, |i, t, s, h| {
+            if i == 0 && !t.enemy_visible {
+                let hp = risks(t).expect("no price of the moves");
+                if (0..GOS).filter(|g| hp[*g] < 1000.0).count() == 1 {
+                    // (a dash or a stun holds us: where we stand is priced all the same)
+                    held += 1;
+                    assert_eq!(hp[0], 0.0, "{map}, tick {}", s.tick);
+                }
+                let mut bare = t.clone();
+                bare.dark = None;
+                other.forget();
+                let (ours, without) = (go_of(&h.turn), go_of(&other.think(&bare, Till::Lines(300), None).unwrap().turn));
+                let air = in_the_air(t, s);
+                hidden += 1;
+                changed += (ours != without) as i32;
+                saved += hp[without] + air[without] as f32 - hp[ours] - air[ours] as f32;
+            }
+            h.turn
+        });
+        println!("{map}: {hidden} turns out of sight, {changed} with another move than without the rule, {saved:.1} hp saved; held on {held}");
+        assert!(hidden > 30 && changed > 0 && held > 0, "{map}: {hidden} hidden turns, {changed} changed, held on {held}");
+        assert!(saved > 0.0, "{map}: the moves by the rule save {saved:.1} hp");
+    }
 }

@@ -1,7 +1,8 @@
 //! The match's clock: what the ladder charges for a turn, and how long the next one may take.
 
 use marshal::tracker::Tracker;
-use marshal::session::{Config, Playbooks, Session};
+use marshal::mind::{open, Mind, On};
+use marshal::session::{Config, Pace, Session};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use victris_engine::observe::View;
@@ -11,16 +12,19 @@ use victris_engine::{shipped, Engine};
 /// that waits behind others is answered at once, and its wait is none of the connection's.
 #[test]
 fn the_wait_behind_other_frames_is_not_time_on_the_way() {
+    let nets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv");
+    let mind = Mind::new(open(&nets, On::Processor(1), 1000).unwrap(), None, 1);
     let mut s = Session::new(Config {
         bot: "clock".into(),
         version: "v1".into(),
         ladder_id: None,
-        playbooks: Playbooks::from_json(&json!({ "default": { "search": false } })),
+        plays: "test".into(),
+        pace: Pace::Lines(1),
         log_dir: None,
         max_matches: None,
-        strategist: None,
+        listener: None,
         requeue_delay: Duration::ZERO,
-    });
+    }, mind);
     let e = Engine::shipped("columns-21");
     let map: Value = shipped::MAPS_JSON.iter().map(|m| serde_json::from_str(m).unwrap()).find(|m: &Value| m["name"] == "columns-21").unwrap();
     let hello = json!({ "type": "hello", "match_id": "clock", "bot_id": 1, "opponent": { "bot_id": 2, "name": "other" }, "map": map["tiles"], "map_name": map["name"], "pickups": [],

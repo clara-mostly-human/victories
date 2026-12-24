@@ -186,6 +186,14 @@ impl State {
     pub fn areas(&self) -> &[Area] {
         &self.areas[..self.n_areas as usize]
     }
+    /// A finished game's result for fighter 0: 1, 0 or -1.
+    pub fn outcome(&self) -> Option<f32> {
+        self.result.map(|r| match r.winner {
+            Some(1) => 1.0,
+            Some(_) => -1.0,
+            None => 0.0,
+        })
+    }
 }
 
 pub const EMPTY_PROJECTILE: Projectile = Projectile {

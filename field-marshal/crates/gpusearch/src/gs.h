@@ -1,6 +1,6 @@
 // The game step, the network's inputs, the turn lists and the search tree of the learned search, written once: this file
 // compiles as Metal (the graphics chip) and as C++ (the checks on any machine). Every rule here is a port of the Rust
-// engine (step.rs, pvnet.rs, pvsearch.rs) and is checked against it position by position.
+// engine (step.rs, pvnet.rs, offers.rs, dodge.rs) and is checked against it position by position.
 //
 // Words: a position is `GPos` (132 bytes, where the engine's `State` is 1.4 KB). A turn is the engine's packed turn
 // (`RawTurn::pack`, 32 bits). A shot in the air is where it left from, its direction (a number into a table of directions)
@@ -125,7 +125,7 @@ struct GRules {
     int pad_x[GPADS], pad_y[GPADS], pad_kind[GPADS];  // kind 0 health, 1 power
 };
 
-// what an attack may be aimed at when the other is out of sight (`PvConfig::blind_tiles`, `corner`)
+// what an attack may be aimed at when the other is out of sight (`pvnet::turns_full`)
 struct GAims {
     int n[2];
     int x[2][3], y[2][3];
@@ -642,9 +642,7 @@ inline uint step(thread const World& c, device const GPos& from, device GPos& to
     return (uint)result | (flags != 0 ? 256u : 0u);
 }
 
-// A position's name: positions that go on alike, turn for turn, and look alike to the network have the same one. What no
-// longer counts is left out: places of shots and blasts that are not in use, the end of a state that is over, the time a pad
-// that is stocked came back.
+// A board's name: boards that look alike to the network have the same one.
 struct GName {
     uint a, b;
 };
@@ -653,43 +651,6 @@ inline void name_more(thread GName& k, uint x) {
     k.a ^= k.a >> 15;
     k.b = (k.b + x) * 0x85ebca77u;
     k.b = (k.b << 13 | k.b >> 19) ^ (k.b >> 7);
-}
-inline GName name_of(thread const GPos& s) {
-    GName k = {0x243f6a88u, 0x13198a2eu};
-    name_more(k, (uint)(ushort)s.tick | (uint)s.zone << 16 | (uint)s.avail << 24);
-    name_more(k, (uint)s.n_shot | (uint)s.n_area << 8);
-    for (int i = 0; i < GPADS; i += 2) {
-        uint x = (s.avail >> i & 1) != 0 ? 0u : (uint)(ushort)s.respawn[i], y = (s.avail >> (i + 1) & 1) != 0 ? 0u : (uint)(ushort)s.respawn[i + 1];
-        name_more(k, x | y << 16);
-    }
-    for (int i = 0; i < 2; i++) {
-        thread const GF& f = s.f[i];
-        name_more(k, (uint)f.px | (uint)f.py << 8 | (uint)f.hp << 16 | (uint)f.st << 24);
-        name_more(k, (f.st == ST_IDLE ? 0u : (uint)(ushort)f.st_end) | (uint)(ushort)f.outside << 16);
-        name_more(k, (uint)(ushort)f.power | (uint)f.dealt << 16);
-        name_more(k, (uint)f.cd_move | (uint)f.cd_dash << 8 | (uint)f.cd_atk[0] << 16 | (uint)f.cd_atk[1] << 24);
-        name_more(k, (uint)f.cd_atk[2]);
-    }
-    for (int j = 0; j < s.n_shot; j++) {
-        thread const GShot& p = s.s[j];
-        name_more(k, (uint)p.meta | (uint)p.k << 8 | (uint)p.px << 16 | (uint)p.py << 24);
-        name_more(k, (uint)p.ox | (uint)p.oy << 8 | (uint)p.dir << 16);
-    }
-    for (int j = 0; j < s.n_area; j++) {
-        thread const GArea& b = s.a[j];
-        name_more(k, (uint)b.owner | (uint)b.attack << 8 | (uint)b.px << 16 | (uint)b.py << 24);
-        name_more(k, (uint)(ushort)b.launched | (uint)(ushort)b.explodes << 16);
-    }
-    if (s.who < 2) {
-        // (a stocked pad's age is all the network reads)
-        name_more(k, (uint)s.who | (uint)s.other << 8);
-        uint x = 0;
-        for (int i = 0; i < GPADS; i++) x |= (s.avail >> i & 1) != 0 ? (uint)s.seen[i] << (8 * i) : 0u;
-        name_more(k, x);
-    }
-    k.a ^= k.b >> 16;
-    k.b ^= k.a << 7;
-    return k;
 }
 
 // ---------------------------------------------------------------- the network's inputs (pvnet.rs `encode`)
@@ -931,7 +892,7 @@ inline Out inputs_at(device ushort* idx, device float* val, bool named) {
     return o;
 }
 
-// ---------------------------------------------------------------- turn lists (pvnet.rs `turns_full`, pvsearch.rs `lists_at`)
+// ---------------------------------------------------------------- turn lists (pvnet.rs `turns_full`, offers.rs `read_by`)
 
 inline int kind_of_turn(uint code) {
     int mv = (int)(code & 15) - 2, dash = (int)((code >> 4) & 15) - 2;
@@ -1078,7 +1039,7 @@ inline int flies(thread const World& c, thread uint& a, thread uint& b, thread i
     a = (a & 255) | ((a & 0xff00) + 0x100) | (uint)(px + way_x(end)) << 16 | (uint)(py + way_y(end)) << 24;
     return n;
 }
-// `PvConfig::dodge` (pvsearch.rs `ways_out`). First the tiles round fighter `x` that the other's shots in its sight cross in the next `DEEP` ticks,
+// `Offers::dodge` (dodge.rs `ways_past`). First the tiles round fighter `x` that the other's shots in its sight cross in the next `DEEP` ticks,
 // the other standing: a bit a tick in `at`. False: none of them would hit it where it stands (then `at` is not filled in); `into`: none crosses a tile round it.
 #define DEEP 9
 #define ROUND 7  /* a dash after a dash, and one to spare */

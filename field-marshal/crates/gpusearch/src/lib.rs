@@ -1,10 +1,8 @@
-//! victris-gpusearch: the learned search (`pvsearch`) with everything but the tree on the GPU.
+//! victris-gpusearch: the search that the bots play with.
 //!
-//! One processor core goes down the tree (`flow`, `flow.h`); the GPU works the new positions out in
-//! small batches: the turns played, the network's inputs, the network, the lists of turns. This file
-//! has the tables the kernels read and positions in the kernels' form. The kernels' functions are
-//! `gs.h`, as Metal (`gpu`, macOS 26) and as C++ (`cpu`, any machine), which the tests hold against
-//! the engine.
+//! One processor core goes down the tree (`lines`, `lines.h`). A `chip::Chip` works the new positions out in small batches: the turns played, the network's
+//! inputs, the network, the lists of turns. This file has the tables the kernels read and positions in the kernels' form. The kernels' functions are `gs.h`, as
+//! Metal (`gpu`, macOS 26) and as C++ (`cpu`, any machine), which the tests hold against the engine.
 
 use victris_engine::geom::{octant, ray_point, ray_tiles, sub_to_tile, Ray, ShotBuf, DIR_VEC, P, SUB};
 use victris_engine::map::PadKind;
@@ -12,21 +10,13 @@ use victris_engine::rules::AttackKind;
 use victris_engine::state::{FState, State, NO_BUFF};
 use victris_engine::Engine;
 
-pub mod clock;
+pub mod chip;
 pub mod corenet;
 pub mod cores;
-pub mod flow;
-pub mod game;
-pub mod lines;
-pub mod many;
-pub mod notes;
-pub mod rank;
 #[cfg(gpusearch)]
 pub mod gpu;
-pub mod tree;
-pub mod share;
-pub mod turns;
-pub mod tops;
+pub mod lines;
+pub mod rank;
 
 pub const SHOTS: usize = 8;
 pub const AREAS: usize = 2;
@@ -384,15 +374,11 @@ pub mod cpu {
         fn gs_encode(t: *const RawTables, s: *const GPos, idx: *mut u16, val: *mut f32, cnt: *mut u16, n: i32);
         fn gs_lists(t: *const RawTables, s: *const GPos, aim: *const GAims, out: *const f32, even: f32, codes: *mut u32, priors: *mut f32, cnt: *mut u16, n: i32);
         fn gs_cores_board(t: *const RawTables, s: *const GPos, out: *mut u16, n: i32) -> u32;
-        fn gs_cores_list(t: *const RawTables, s: *const GPos, aim: *const GAims, said: *const u16, even: f32, acts: *mut tree::GAct, cnt: *mut u16, n: i32);
+        fn gs_cores_list(t: *const RawTables, s: *const GPos, aim: *const GAims, said: *const u16, even: f32, acts: *mut chip::GAct, cnt: *mut u16, n: i32);
     }
     pub fn sizes_agree() -> bool {
-        let z = [std::mem::size_of::<GPos>(), std::mem::size_of::<GF>(), std::mem::size_of::<GShot>(), std::mem::size_of::<GArea>(), std::mem::size_of::<GRules>(), std::mem::size_of::<GAims>()];
-        sizes(0..6).eq(z)
-    }
-    /// The sizes of the structs as C++ has them.
-    pub(crate) fn sizes(which: std::ops::Range<i32>) -> impl Iterator<Item = usize> {
-        which.map(|i| unsafe { gs_sizes(i) } as usize)
+        let z = [std::mem::size_of::<GPos>(), std::mem::size_of::<GF>(), std::mem::size_of::<GShot>(), std::mem::size_of::<GArea>(), std::mem::size_of::<GRules>(), std::mem::size_of::<GAims>(), std::mem::size_of::<chip::GAct>(), std::mem::size_of::<chip::GAsk>(), std::mem::size_of::<chip::GGot>()];
+        (0..9).map(|i| unsafe { gs_sizes(i) } as usize).eq(z)
     }
     pub fn step(t: &Tables, s: &[GPos], codes: &[[u32; 2]]) -> Vec<GPos> {
         assert!(s.len() == codes.len());
@@ -424,10 +410,10 @@ pub mod cpu {
         x
     }
     /// `lists` as the threads of `cores` write them, from half floats.
-    pub fn lists_by_kind(t: &Tables, s: &[GPos], aim: &GAims, said: &[u16], even: f32) -> (Vec<tree::GAct>, Vec<u16>) {
+    pub fn lists_by_kind(t: &Tables, s: &[GPos], aim: &GAims, said: &[u16], even: f32) -> (Vec<chip::GAct>, Vec<u16>) {
         let v = 2 * s.len();
         assert!(said.len() == v * OUT);
-        let (mut a, mut c) = (vec![tree::GAct::default(); v * LISTS], vec![0u16; v]);
+        let (mut a, mut c) = (vec![chip::GAct::default(); v * LISTS], vec![0u16; v]);
         unsafe { gs_cores_list(&t.raw(), s.as_ptr(), aim, said.as_ptr(), even, a.as_mut_ptr(), c.as_mut_ptr(), s.len() as i32) };
         (a, c)
     }

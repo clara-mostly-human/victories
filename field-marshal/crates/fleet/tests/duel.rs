@@ -1,6 +1,7 @@
 //! The play test's referee: a whole game between two processes that speak the ladder's protocol, and what it says of it.
 
-use fleet::duel::{duel, points, score, Game, Side};
+use fleet::duel::{duel, points, score, some_turn, Game, Side};
+use victris_engine::dice::Rng;
 use victris_engine::observe::View;
 use victris_engine::state::Since;
 use victris_engine::{shipped, Engine};
@@ -54,7 +55,7 @@ fn an_observation_reads_back_as_it_was() {
         let e = Engine::shipped(name);
         for seed in 1..5 {
             let mut s = victris_engine::State { since: Since::NOBODY, ..e.new_match(seed) };
-            let mut rng = 77 + seed as u64;
+            let mut rng = Rng::new(77 + seed as u64);
             while s.result.is_none() {
                 for f in 0..2 {
                     let v = View::from_state(&e, &s, f);
@@ -64,7 +65,7 @@ fn an_observation_reads_back_as_it_was() {
                     seen[3] += v.me.power_ticks_left.is_some() as u32;
                     assert_eq!(View::from_json(&e, &v.to_json(&e)).unwrap(), v);
                 }
-                let turns = [0, 1].map(|f| victris_engine::clone::clone_turn(&e, &s, f, &mut rng));
+                let turns = [0, 1].map(|f| some_turn(&e, &s, f, &mut rng));
                 e.step(&mut s, &turns);
             }
         }

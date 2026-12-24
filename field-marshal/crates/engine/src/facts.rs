@@ -24,7 +24,7 @@ use super::{bit, flip, flip_go, kind, parallel, position, put, turn_of, wait_of,
 use crate::events::Event;
 use crate::geom::{chebyshev, P};
 use crate::observe::can_see;
-use crate::pvsearch::KeyHasher;
+use crate::hash::KeyHasher;
 use crate::rules::AttackKind;
 use crate::state::{Area, FState, State, EMPTY_AREA, NO_BUFF};
 use crate::stayout::{forced, lands, stays};

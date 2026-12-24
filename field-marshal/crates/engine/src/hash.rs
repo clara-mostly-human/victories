@@ -2,8 +2,11 @@
 //!
 //! The ladder hashes every tick's state as cyrb53 over canonical JSON (keys sorted, no
 //! whitespace). Reproducing those hashes is how this port is proven exact.
+//!
+//! And `KeyHasher`, a quick one for tables.
 
 use serde_json::Value;
+use std::hash::Hasher;
 
 /// cyrb53 over UTF-16 code units, formatted as 14 hex digits.
 pub fn hash_units(units: impl Iterator<Item = u16>) -> String {
@@ -81,4 +84,24 @@ pub fn hash_value(v: &Value) -> String {
     let mut s = String::new();
     canonical_json(v, &mut s);
     hash_string(&s)
+}
+
+/// A quick hash for tables that are only looked up by key: one multiplication, folded. (The standard one is built to resist chosen keys and takes several
+/// times as long.)
+#[derive(Clone, Copy, Default)]
+pub struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(self.0 ^ *b as u64);
+        }
+    }
+    fn write_u64(&mut self, k: u64) {
+        let x = (self.0 ^ k).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = x ^ (x >> 32);
+    }
 }

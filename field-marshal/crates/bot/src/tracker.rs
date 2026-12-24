@@ -21,7 +21,6 @@ use victris_engine::step::UNLIMITED_TRAVEL;
 use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
 use victris_engine::{shipped, Engine, MapData, Rules};
 
-use crate::policy::Playbook;
 
 /// How one observation fitted the tracker's prediction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,32 +105,15 @@ pub struct Tracker {
     pub from_spawn: bool,
     /// tiles the opponent could be on, by tile index (`y * w + x`)
     pub possible: Vec<bool>,
-    /// ids of the opponent's shots that have been in view (see `shot_origin`)
+    /// ids of the opponent's shots that have been in view
     shots_seen: Vec<u32>,
-    /// A shot of the opponent's that comes into view while it is out of sight carries the tile
-    /// it was fired from: hold the opponent to the tiles it can have stepped to since, and take
-    /// its gun as fired. Playbook `track_shot_origin` (off by default), or `VICTRIS_SHOT_FIX`
-    /// in the environment for the measuring tools.
-    pub shot_origin: bool,
-    /// An opponent that steps into view and fires in the same tick: we are told of its attack, but its shot (or blast)
-    /// can lie on a tile we don't see, behind a pillar. Without this only what lies in view is taken over, and the hit
-    /// comes as a surprise. Playbook `track_heard_shot` (off by default).
-    pub heard_shot: bool,
-    /// Where each fighter can be as far as the other knows, tick by tick (`crate::dark`). None: off.
+    /// Where each fighter can be as far as the other knows, tick by tick (`crate::dark`). None: not on this map.
     pub dark: Option<victris_engine::unseen::Unseen<'static>>,
-    /// Works out what the opponent did out of our sight from what is shown afterwards
-    /// (`work_out`): its weapons' and its step's timers, and the pads it took. For a bot that
-    /// looks positions up, which has to have them right. Playbook `track_unseen` (off by default).
-    pub unseen_deeds: bool,
-    /// What an opponent out of sight can have taken: a pad we see empty and did not take was its doing, and tells what
-    /// it got; every guess of the search carries its own hp and pads (`policy::pv_guess_decide`). Without it a hidden
-    /// opponent has the hp it was last seen with, whatever pad it walks onto. With `unseen_deeds`. Playbook `track_healing`.
-    pub healing: bool,
-    /// (`healing`) the damage of ours it was told to have taken this tick
+    /// the damage of ours it was told to have taken this tick
     pub told_hurt: i32,
-    /// (`unseen_deeds`) the opponent's hp when last seen (full until it has been), less the damage we were told of since
+    /// the opponent's hp when last seen (full until it has been), less the damage we were told of since
     known_hp: i32,
-    /// (`unseen_deeds`) it came into view this tick and nothing shows whether by a step of its own
+    /// it came into view this tick and nothing shows whether by a step of its own
     maybe_stepped: bool,
     pub stats: TrackStats,
     /// which parts of the prediction were wrong at the last mismatch, for the log
@@ -277,12 +259,6 @@ fn fired_from(e: &Engine, me: P, shot: &ProjectileView, most: i32) -> Vec<(P, i3
     found
 }
 
-/// `VICTRIS_SHOT_FIX` in the environment turns `Tracker::shot_origin` on for every tracker.
-fn shot_fix() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTRIS_SHOT_FIX").is_ok())
-}
-
 impl Tracker {
     pub fn new(hello: &Value) -> Result<Tracker, String> {
         let (engine, spawns_known) = engine_from_hello(hello)?;
@@ -290,53 +266,15 @@ impl Tracker {
         if !(1..=2).contains(&id) {
             return Err(format!("hello: bot_id {id} is not 1 or 2"));
         }
-        let (n, full_hp) = ((engine.map.w * engine.map.h) as usize, engine.rules.max_hp);
-        Ok(Tracker {
-            engine,
-            me: (id - 1) as usize,
-            seed: hello.get("seed_public").and_then(Value::as_i64).unwrap_or(0),
-            spawns_known,
-            belief: None,
-            enemy_visible: false,
-            enemy_last_seen: None,
-            from_spawn: false,
-            possible: vec![false; n],
-            shots_seen: Vec::new(),
-            shot_origin: shot_fix(),
-            heard_shot: false,
-            dark: None,
-            unseen_deeds: false,
-            healing: false,
-            told_hurt: 0,
-            known_hp: full_hp,
-            maybe_stepped: false,
-            stats: TrackStats::default(),
-            last_mismatch: None,
-            dealt: [0, 0],
-            enemy_dashes: 0,
-            spent_ms: std::cell::Cell::new(0),
-            budget_left_ms: std::cell::Cell::new(None),
-            frame_wait_ms: std::cell::Cell::new(0),
-            trip_ms: std::cell::Cell::new(TRIP_MS),
-            wire_worst_ms: std::cell::Cell::new(0),
-            net_cap_ms: std::cell::Cell::new(0),
-        })
+        let seed = hello.get("seed_public").and_then(Value::as_i64).unwrap_or(0);
+        Ok(Tracker { spawns_known, ..Tracker::for_engine(engine, (id - 1) as usize, seed) })
     }
 
-    /// The tracker a match with this playbook has (its settings for the map: `Playbook::on_map`).
-    pub fn with(mut self, pb: &Playbook) -> Tracker {
-        self.shot_origin |= pb.track_shot_origin;
-        self.heard_shot = pb.track_heard_shot;
-        self.unseen_deeds = pb.track_unseen;
-        self.healing = pb.track_healing;
-        self.dark = crate::dark::begin(&self.engine);
-        self
-    }
-
-    /// A tracker for a match run in-process (the arena), where the engine is already built.
+    /// A tracker for a match run in-process (tests, tools), where the engine is already built.
     pub fn for_engine(engine: Engine, me: usize, seed: i64) -> Tracker {
         let (n, full_hp) = ((engine.map.w * engine.map.h) as usize, engine.rules.max_hp);
         Tracker {
+            dark: crate::dark::begin(&engine),
             engine,
             me,
             seed,
@@ -347,11 +285,6 @@ impl Tracker {
             from_spawn: false,
             possible: vec![false; n],
             shots_seen: Vec::new(),
-            shot_origin: shot_fix(),
-            heard_shot: false,
-            dark: None,
-            unseen_deeds: false,
-            healing: false,
             told_hurt: 0,
             known_hp: full_hp,
             maybe_stepped: false,
@@ -400,7 +333,7 @@ impl Tracker {
         self.wire_worst_ms.set(ms);
     }
 
-    /// The think cap for this tick: the playbook's, cut down when the match budget could
+    /// The think cap for this tick: as long as is `wanted`, cut down when the match budget could
     /// not sustain it for the ticks that may remain.
     pub fn think_cap_ms(&self, wanted: u64) -> u64 {
         let rules = &self.engine.rules;
@@ -451,9 +384,7 @@ impl Tracker {
             d.told(view);
         }
         let sync = self.observe_inner(view, events, my_prev);
-        if self.unseen_deeds {
-            self.work_out(view, events, before);
-        }
+        self.work_out(view, events, before);
         // when it last saw the other and each pad, for the network's inputs
         let mut since = before.0.map_or(Since::new(self.me), |b| b.since);
         since.look(&self.engine.rules, &self.engine.map, view.tick, view.me.pos, view.enemy.as_ref().map(|x| x.pos));
@@ -711,7 +642,7 @@ impl Tracker {
             // from the observation and assume its step is ready.
             let mut s = prev;
             let mut theirs = RawTurn::IDLE;
-            if let (true, Some(x), Some((a, _))) = (self.heard_shot, &view.enemy, attack) {
+            if let (Some(x), Some((a, _))) = (&view.enemy, attack) {
                 // it fired from the tile it is on (or was pushed off since): its shot flies on in the belief, seen or not
                 let from = events.iter().filter(|e| e.get("kind").and_then(Value::as_str) == Some("projectile_spawn"));
                 let from = from.filter(|e| e.get("owner").and_then(Value::as_i64) == Some(self.enemy_id())).find_map(|e| as_tile(e.get("pos")));
@@ -774,8 +705,8 @@ impl Tracker {
         }
     }
 
-    /// `unseen_deeds`: `before` is what was believed a tick ago, whether the opponent was in
-    /// sight then, and when and where it last was.
+    /// What the opponent did out of our sight, from what is shown afterwards: its weapons' and its step's timers, and the pads it took. `before` is what was
+    /// believed a tick ago, whether the opponent was in sight then, and when and where it last was.
     fn work_out(&mut self, view: &View, events: &[Value], before: (Option<State>, bool, Option<(i32, P)>)) {
         self.maybe_stepped = false;
         let (Some(mut s), me) = (self.belief, self.me) else { return };
@@ -783,8 +714,8 @@ impl Tracker {
         let (e, enemy_no) = (&self.engine, (2 - me) as u8);
         // Out of sight it is moved on by a guess of its turns. A pad that only the guess has taken
         // is still there: what it took shows when it is seen again (below).
-        // (`healing`: from the very tick it goes out of sight on, else the pad was gone and what it gave was too)
-        if let (Some(was), true) = (before.0, !before.1 || self.healing && view.enemy.is_none()) {
+        // (from the very tick it goes out of sight on, else the pad was gone and what it gave was too)
+        if let (Some(was), true) = (before.0, !before.1 || view.enemy.is_none()) {
             for (i, d) in e.map.pads.iter().enumerate() {
                 if !was.pads[i].available || s.pads[i].available || d.pos == s.fighters[me].pos || view.pickups.iter().any(|p| p.id as usize == i + 1 && p.ready_in > 0) {
                     continue;
@@ -809,7 +740,7 @@ impl Tracker {
         self.told_hurt = hurt as i32;
         // A pad that was there as far as we knew, now seen empty, and we did not take it: it did, and we see how long ago.
         let mut powered = None;
-        if let (true, Some(was), None, Some(pr)) = (self.healing, before.0, &view.enemy, e.rules.pickups.as_ref()) {
+        if let (Some(was), None, Some(pr)) = (before.0, &view.enemy, e.rules.pickups.as_ref()) {
             for p in view.pickups.iter().filter(|p| p.ready_in > 0 && was.pads[(p.id - 1) as usize].available) {
                 let ours = events.iter().any(|v| {
                     v.get("kind").and_then(Value::as_str) == Some("pickup") && v.get("pad").and_then(Value::as_i64) == Some(p.id as i64) && v.get("fighter").and_then(Value::as_i64) != Some(enemy_no as i64)
@@ -899,9 +830,6 @@ impl Tracker {
                 // The pads we now see empty that were there as far as we knew, and that we did not take: it did, and what it
                 // has more is from there. Without this the same pick-up was put on a second pad, which is still full.
                 let seen_empty = |power: bool, ready_in: Option<i32>| {
-                    if !self.healing {
-                        return 0;
-                    }
                     view.pickups.iter().filter(move |p| p.ready_in > 0 && matches!(p.kind, victris_engine::map::PadKind::Power) == power && was.pads[(p.id - 1) as usize].available)
                         .filter(move |p| ready_in.is_none_or(|r| (p.ready_in as i32 - r).abs() <= 1))
                         .filter(|p| !events.iter().any(|v| {
@@ -1157,18 +1085,16 @@ impl Tracker {
             }
             let hidden_for = self.enemy_last_seen.map(|(t, _)| view.tick - t).unwrap_or(i32::MAX);
             if p.bounces_left != full {
-                if self.shot_origin {
-                    // the gun as we know it: a shot since the last one we know of would have needed it loaded
-                    let cooldown = self.engine.rules.attacks[p.attack as usize].cooldown;
-                    let left = s.fighters[1 - me].cd_attack[p.attack as usize];
-                    let mut from = fired_from(&self.engine, view.me.pos, p, TURNED_TICKS);
-                    from.retain(|f| left <= 0 || f.1 == cooldown - left || f.1 >= 2 * cooldown - left);
-                    // (one that it can have fired while we still saw it says nothing of where it is now)
-                    let dash = self.engine.rules.dash_distance.max(1);
-                    let seen = self.enemy_last_seen.is_some_and(|(_, at)| from.iter().any(|f| f.1 > hidden_for && chebyshev(f.0, at) < f.1 - hidden_for + dash));
-                    if turned.is_empty() && !seen {
-                        turned = from;
-                    }
+                // the gun as we know it: a shot since the last one we know of would have needed it loaded
+                let cooldown = self.engine.rules.attacks[p.attack as usize].cooldown;
+                let left = s.fighters[1 - me].cd_attack[p.attack as usize];
+                let mut from = fired_from(&self.engine, view.me.pos, p, TURNED_TICKS);
+                from.retain(|f| left <= 0 || f.1 == cooldown - left || f.1 >= 2 * cooldown - left);
+                // (one that it can have fired while we still saw it says nothing of where it is now)
+                let dash = self.engine.rules.dash_distance.max(1);
+                let seen = self.enemy_last_seen.is_some_and(|(_, at)| from.iter().any(|f| f.1 > hidden_for && chebyshev(f.0, at) < f.1 - hidden_for + dash));
+                if turned.is_empty() && !seen {
+                    turned = from;
                 }
                 continue;
             }
@@ -1181,9 +1107,6 @@ impl Tracker {
             if age <= hidden_for && fired.map(|f| age < f.1).unwrap_or(true) {
                 fired = Some((p.origin, age));
             }
-        }
-        if !self.shot_origin {
-            fired = None;
         }
         if !self.possible.iter().any(|b| *b) {
             // No history: anywhere we cannot see.

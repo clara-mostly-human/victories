@@ -76,8 +76,6 @@ struct Ours {
 
 struct Theirs {
     feet: Vec<(u16, Wait)>,
-    /// how likely, about
-    odds: Vec<f32>,
     /// by place: what they may do (3: only stand), and which place each move leads to
     can: Vec<u8>,
     to: Vec<[u32; GOS]>,
@@ -277,7 +275,7 @@ impl<'b> Ground<'b> {
                 }
             }
             then.retain(|x| x.1 >= reach.least);
-            let mut list: Theirs = Theirs { odds: feet.iter().map(|f| f.1).collect(), feet: feet.iter().map(|f| f.0).collect(), can, to: Vec::new(), slowed: slow };
+            let mut list: Theirs = Theirs { feet: feet.iter().map(|f| f.0).collect(), can, to: Vec::new(), slowed: slow };
             if t < reach.ticks {
                 let index: std::collections::HashMap<(u16, Wait), usize> = then.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
                 for (tile, w) in &list.feet {

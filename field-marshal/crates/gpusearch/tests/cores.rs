@@ -1,46 +1,23 @@
 //! Batches that threads on the processor's cores make for a network somewhere else (`cores`): against the same work done one position
 //! after another, in whole searches, and where the network stays silent or fails. Here the network is on the threads' own cores.
 
+mod common;
+use common::{adds_up, answered, best, net, tables, MAPS};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use victris_engine::pvnet::PvNet;
-use victris_engine::pvsearch::PvConfig;
-use victris_engine::{Engine, RawTurn, State};
+use victris_engine::offers::Offers;
+use victris_engine::{Engine, State};
+use victris_gpusearch::chip::{first_shares, Chip, GAsk, Lost, Room, Slow, NONE, SLOTS};
 use victris_gpusearch::cores::{Cores, Nets};
-use victris_gpusearch::flow::{first_shares, Chip, Flow, FlowHow, GAsk, Lost, Slow, SLOTS};
-use victris_gpusearch::tree::{adds_up, GAct, NONE};
-use victris_gpusearch::Tables;
-
-const MAPS: [&str; 3] = ["arena-21", "columns-21", "pillars-21"];
-
-fn net(map: &str) -> PvNet {
-    PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/pv/{map}.json"))).unwrap().widened()
-}
-fn tables(e: &Engine) -> Tables {
-    Tables::new(e, true).unwrap()
-}
-/// A batch all the way through; what the chip says of each position: value, how the game stands, both lists with their shares, the position.
-fn answered(c: &mut dyn Chip, slot: usize, asks: &[GAsk]) -> Vec<(f32, u32, [Vec<(u32, f32)>; 2], victris_gpusearch::GPos)> {
-    c.asks(slot)[..asks.len()].copy_from_slice(asks);
-    c.start(slot, asks.len());
-    if c.early() {
-        while !c.valued(slot, 0.01).unwrap() {}
-    }
-    while !c.done(slot, 0.01).unwrap() {}
-    let got = c.answers(slot).1[..asks.len()].to_vec();
-    let (_, pos, acts, _) = c.tree();
-    // (every answer has the shares that its lists begin with)
-    for g in got.iter().filter(|g| g.result == 0) { assert_eq!(g.first, first_shares(g, acts), "{g:?}"); }
-    got.iter().zip(asks).map(|(g, a)| (g.v, g.result, [0, 1].map(|x| acts[g.acts[x] as usize..][..g.len[x] as usize].iter().map(|t: &GAct| (t.code, t.prior)).collect()), pos[a.id as usize])).collect()
-}
+use victris_gpusearch::lines::{Lines, Not, Rules};
 
 /// Positions, how the game stands, turns: the same. Values and shares: as near as half floats go.
 #[test]
 fn many_threads_say_what_one_says() {
-    let how = FlowHow { known: 1 << 18, ..FlowHow::with_room(20_000) };
+    let room = Room { known: 1 << 18, ..Room::new(20_000) };
     let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
     let all = || nets.iter().zip(&engines).map(|(n, e)| (n, tables(e))).collect::<Vec<_>>();
-    let (mut one, mut many) = (Slow::new(all(), &how, 256, 0), Cores::new(all(), &how, 256, Box::new(Nets::new(&nets, 256)), 4, 0).unwrap());
+    let (mut one, mut many) = (Slow::new(all(), &room, 256, 0), Cores::new(all(), &room, 256, Box::new(Nets::new(&nets, 256)), 4, 0).unwrap());
     let mut seen = 0;
     for m in [0, 1, 2, 1] {
         let chips: [&mut dyn Chip; 2] = [&mut one, &mut many];
@@ -51,7 +28,7 @@ fn many_threads_say_what_one_says() {
             let mut at = c.tables().pack(&engines[m].new_match(3)).unwrap();
             // (as after some 60 ticks, side by side: shots and blasts in the air come from the turns below)
             (at.f[0].px, at.f[0].py, at.f[1].px, at.f[1].py) = (at.f[0].px, at.f[0].py, at.f[0].px + 1, at.f[0].py);
-            c.tree().1[0] = at;
+            c.store().0[0] = at;
             c.clear();
             // the root, 256 after it, and 256 after some of these, one place after another
             let mut out = answered(c, 0, &[GAsk { id: 0, from: NONE, code: [0; 2] }]);
@@ -65,6 +42,9 @@ fn many_threads_say_what_one_says() {
                 }).collect() };
                 if batches.len() < slot { batches.push(asks.clone()); }
                 let next = answered(c, slot, &asks);
+                // (every answer has the shares that its lists begin with)
+                let got = c.answers(slot).1[..asks.len()].to_vec();
+                for g in got.iter().filter(|g| g.result == 0) { assert_eq!(g.first, first_shares(g, c.store().1), "{g:?}"); }
                 from = first..first + next.iter().take_while(|a| a.1 == 0 && !a.2[0].is_empty() && !a.2[1].is_empty()).count().max(1);
                 out.extend(next);
             }
@@ -87,48 +67,37 @@ fn many_threads_say_what_one_says() {
         println!("{}: {:.0}% of the boards were known", MAPS[m], 100.0 * spared);
         assert!(if seen > 2500 { spared > 0.97 } else { spared < 0.9 }, "{spared}");
     }
-    // forgotten boards are read anew
-    many.look_up(false);
-    many.turn_to(1);
-    many.clear();
-    answered(&mut many, 0, &[GAsk { id: 0, from: NONE, code: [0; 2] }]);
-    assert_eq!(many.spared(), 0.0);
+    // a chip that keeps none reads every board
+    let mut none = Cores::new(all(), &Room::new(20_000), 256, Box::new(Nets::new(&nets, 256)), 4, 0).unwrap();
+    for _ in 0..2 { common::first(&mut none, 1, &engines[1].new_match(3)); }
+    assert_eq!(none.spared(), 0.0);
 }
 
-/// Whole searches: every line is counted once, the tree holds together, and the lines go where they go when one works alone. Several maps in one store.
+/// Whole searches: no line is lost, and the lines go where they go when one works alone. Several maps in one store.
 #[test]
 fn whole_searches() {
-    let how = FlowHow { most: 256, known: 1 << 16, ..FlowHow::with_room(120_000) };
-    let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
-    let cfg = PvConfig::default();
+    let room = Room { known: 1 << 16, ..Room::new(120_000) };
+    let (nets, engines, offers) = (MAPS.map(net), MAPS.map(Engine::shipped), Offers::default());
     let mut nets_there = Nets::new(&nets, 128);
     nets_there.at_once = 128;
-    let chip = Cores::new(nets.iter().zip(&engines).map(|(n, e)| (n, tables(e))).collect(), &how, 128, Box::new(nets_there), 3, 0).unwrap();
-    let mut f = Flow::new(chip, &how);
-    // (lines one by one, and up to eight that go down as one)
-    for (m, together) in [(0, 1), (1, 1), (2, 8), (1, 8)] {
-        f.together(together, 128);
+    let rules = Rules::new(256, room.positions, room.turns);
+    let mut l = Lines::new(Cores::new(nets.iter().zip(&engines).map(|(n, e)| (n, tables(e))).collect(), &room, 128, Box::new(nets_there), 3, 0).unwrap(), &rules);
+    for m in [0, 1, 2, 1] {
         let s = engines[m].new_match(7);
-        let mut alone = Flow::new(Slow::new(vec![(&nets[m], tables(&engines[m]))], &how, 128, 2), &how);
-        alone.plant(0, &s, &cfg).unwrap();
+        let mut alone = Lines::new(Slow::new(vec![(&nets[m], tables(&engines[m]))], &room, 128, 2), &rules);
+        alone.plant(0, &s, &offers).unwrap();
         alone.run(30_000, None, 2, None).unwrap();
-        f.plant(m, &s, &cfg).unwrap();
-        assert_eq!(f.run(30_000, later(), 3, None), Ok(30_000));
-        let (told, n, waiting) = f.told();
-        assert!(told.bad == 0 && waiting == 0 && f.visits() == 30_000);
-        let at = f.root_at();
-        let (nodes, _, acts, _) = f.chip.tree();
-        adds_up(&nodes[..n], acts, at).unwrap();
-        let worth = |l: &[(RawTurn, u32, f32)]| l.iter().map(|t| t.1 as f64 * t.2 as f64).sum::<f64>() / l.iter().map(|t| t.1 as f64).sum::<f64>();
-        let (a, b) = (alone.root(), f.root());
-        println!("{}, {together} as one: worth {:.4} and {:.4}, {n} positions", MAPS[m], worth(&a[0]), worth(&b[0]));
-        assert!((worth(&a[0]) - worth(&b[0])).abs() < 0.03);
+        l.plant(m, &s, &offers).unwrap();
+        assert_eq!((l.run(30_000, later(), 3, None), l.visits()), (Ok(30_000), 30_000));
+        adds_up(&l);
+        println!("{}: worth {:.4} and {:.4}, {} positions", MAPS[m], alone.value(), l.value(), l.positions());
+        assert!((alone.value() - l.value()).abs() < 0.03);
         // and it goes on after a turn
-        let best = b.map(|l| l.iter().max_by_key(|t| t.1).unwrap().0);
         let (old, mut s) = (s, s);
-        engines[m].step(&mut s, &best);
-        assert!(f.advance_to(&engines[m], &old, &s, &cfg));
-        assert_eq!(f.run(5_000, later(), 3, None), Ok(5_000));
+        engines[m].step(&mut s, &best(&l.root()));
+        assert!(l.advance_to(&engines[m], &old, &s, &offers));
+        assert_eq!(l.run(5_000, later(), 3, None), Ok(5_000));
+        adds_up(&l);
     }
 }
 
@@ -138,10 +107,16 @@ fn later() -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(20))
 }
 
+fn planted_by(f: &mut Lines<Cores>, s: &State, offers: &Offers, by: Option<Instant>) -> Result<(), Not> {
+    f.due(by);
+    let r = f.plant(0, s, offers);
+    f.due(None);
+    r
+}
 /// A tree planted at `s`. Its first batch always has the 60 ms alone, so it is asked for again when they ran out.
-fn planted(f: &mut Flow<Cores>, s: &State, cfg: &PvConfig) {
+fn planted(f: &mut Lines<Cores>, s: &State, offers: &Offers) {
     for _ in 0..20 {
-        match f.plant(0, s, cfg) {
+        match planted_by(f, s, offers, None) {
             Ok(()) => return,
             Err(why) => assert!(f.recover(), "{why:?}"),
         }
@@ -154,22 +129,22 @@ fn planted(f: &mut Flow<Cores>, s: &State, cfg: &PvConfig) {
 fn it_comes_back_after_a_silence_and_after_a_failure() {
     static SILENT: AtomicBool = AtomicBool::new(false);
     static FAILS: AtomicBool = AtomicBool::new(false);
-    let how = FlowHow { most: 128, known: 1 << 12, ..FlowHow::with_room(40_000) };
-    let (net, e, cfg) = (net("columns-21"), Engine::shipped("columns-21"), PvConfig::default());
+    let (room, waiting) = (Room { known: 1 << 12, ..Room::new(40_000) }, 128);
+    let (net, e, offers) = (net("columns-21"), Engine::shipped("columns-21"), Offers::default());
     let mut nets = Nets::new([&net], 64);
     nets.fails = Some(&FAILS);
-    let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(nets), 3, 0).unwrap().silent_while(&SILENT), &how);
+    let mut f = Lines::new(Cores::new(vec![(&net, tables(&e))], &room, 64, Box::new(nets), 3, 0).unwrap().silent_while(&SILENT), &Rules::new(waiting, room.positions, room.turns));
     let s = e.new_match(5);
     for flag in [&SILENT, &FAILS, &SILENT, &FAILS] {
-        planted(&mut f, &s, &cfg);
+        planted(&mut f, &s, &offers);
         assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
         flag.store(true, Relaxed);
         assert_eq!(f.run(20_000, None, 3, None), Err(Lost));
-        assert!(f.lost() && f.visits() >= 3_000 && f.root()[0].len() > 1);
+        assert!(f.visits() >= 3_000 && f.root()[0].len() > 1);
         flag.store(false, Relaxed);
         assert!(f.recover());
     }
-    planted(&mut f, &s, &cfg);
+    planted(&mut f, &s, &offers);
     assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
 }
 
@@ -178,13 +153,13 @@ fn it_comes_back_after_a_silence_and_after_a_failure() {
 #[test]
 fn a_move_ends_on_time_when_no_answer_comes() {
     static SILENT: AtomicBool = AtomicBool::new(false);
-    let how = FlowHow { most: 512, known: 1 << 12, ..FlowHow::with_room(60_000) };
-    let (net, e, cfg) = (net("columns-21"), Engine::shipped("columns-21"), PvConfig::default());
-    let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(Nets::new([&net], 64)), 2, 0).unwrap().silent_while(&SILENT), &how);
+    let (room, waiting) = (Room { known: 1 << 12, ..Room::new(60_000) }, 512);
+    let (net, e, offers) = (net("columns-21"), Engine::shipped("columns-21"), Offers::default());
+    let mut f = Lines::new(Cores::new(vec![(&net, tables(&e))], &room, 64, Box::new(Nets::new([&net], 64)), 2, 0).unwrap().silent_while(&SILENT), &Rules::new(waiting, room.positions, room.turns));
     let s = e.new_match(5);
     let ms = Duration::from_millis;
     for long in [false, true] {
-        planted(&mut f, &s, &cfg);
+        planted(&mut f, &s, &offers);
         assert_eq!(f.run(8_000, later(), 4, None), Ok(8_000));
         let begun = Instant::now();
         std::thread::scope(|t| {
@@ -194,38 +169,38 @@ fn a_move_ends_on_time_when_no_answer_comes() {
             });
             let n = f.run(u32::MAX, Some(begun + ms(250)), 4, None);
             let took = begun.elapsed();
-            assert!(n.is_ok() && !f.lost() && took >= ms(250) && took < ms(250 + 60), "{n:?} after {took:?}");
+            assert!(n.is_ok() && took >= ms(250) && took < ms(250 + 60), "{n:?} after {took:?}");
         });
-        let (visits, best) = (f.visits(), f.root().map(|l| l.iter().max_by_key(|t| t.1).unwrap().0));
+        let (visits, best) = (f.visits(), best(&f.root()));
         assert!(visits >= 8_000);
         let mut next = s;
         e.step(&mut next, &best);
         if !long { SILENT.store(false, Relaxed); }
         let begun = Instant::now();
         f.due(Some(begun + ms(250)));
-        assert!(f.advance_to(&e, &s, &next, &cfg));
+        assert!(f.advance_to(&e, &s, &next, &offers));
         let n = f.run(u32::MAX, Some(begun + ms(250)), 4, None);
         let took = begun.elapsed();
         assert!(took < ms(250 + 60), "{took:?}");
         assert!(f.visits() > 100 && f.root()[0].len() > 1 && f.root()[1].iter().any(|t| t.1 > 0));
         // (what was out came after all, or the store is of use again once the chip is)
-        assert_eq!((n.is_ok(), f.lost()), (!long, long));
+        assert_eq!(n.is_ok(), !long);
         SILENT.store(false, Relaxed);
         assert!(f.recover());
     }
     // where the game went on to a position that the tree does not have, the move is not spent on waiting for it
-    planted(&mut f, &s, &cfg);
+    planted(&mut f, &s, &offers);
     assert_eq!(f.run(3_000, later(), 4, None), Ok(3_000));
     SILENT.store(true, Relaxed);
     f.run(u32::MAX, Some(Instant::now() + ms(30)), 4, None).unwrap();
     let begun = Instant::now();
     f.due(Some(begun + ms(250)));
-    assert!(!f.advance_to(&e, &s, &e.new_match(6), &cfg) && begun.elapsed() < ms(120), "{:?}", begun.elapsed());
+    assert!(!f.advance_to(&e, &s, &e.new_match(6), &offers) && begun.elapsed() < ms(120), "{:?}", begun.elapsed());
     // and without a tree the search says at once that nothing comes, however long the move is
-    assert!(f.plant_by(0, &s, &cfg, Some(begun + ms(2_000))).is_err() && begun.elapsed() < ms(1_000));
+    assert!(planted_by(&mut f, &s, &offers, Some(begun + ms(2_000))).is_err() && begun.elapsed() < ms(1_000));
     SILENT.store(false, Relaxed);
     assert!(f.recover());
-    planted(&mut f, &s, &cfg);
+    planted(&mut f, &s, &offers);
     assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
 }
 
@@ -235,25 +210,25 @@ fn a_move_ends_on_time_when_no_answer_comes() {
 fn a_late_answer_costs_only_its_own_batch() {
     static LATE: AtomicU32 = AtomicU32::new(0);
     // (it keeps no values: the network has to be asked about every position, the first one too)
-    let how = FlowHow { most: 512, known: 0, ..FlowHow::with_room(60_000) };
-    let (net, e, cfg) = (net("columns-21"), Engine::shipped("columns-21"), PvConfig::default());
+    let (room, waiting) = (Room { known: 0, ..Room::new(60_000) }, 512);
+    let (net, e, offers) = (net("columns-21"), Engine::shipped("columns-21"), Offers::default());
     let mut nets = Nets::new([&net], 64);
     nets.late = Some(&LATE);
-    let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(nets), 3, 0).unwrap(), &how);
+    let mut f = Lines::new(Cores::new(vec![(&net, tables(&e))], &room, 64, Box::new(nets), 3, 0).unwrap(), &Rules::new(waiting, room.positions, room.turns));
     let (s, ms) = (e.new_match(5), Duration::from_millis);
-    f.plant(0, &s, &cfg).unwrap();
+    f.plant(0, &s, &offers).unwrap();
     assert_eq!(f.run(2_000, None, 4, None), Ok(2_000));
     // the first answer about a new position
     LATE.store(150, Relaxed);
     let begun = Instant::now();
-    let r = f.plant_by(0, &s, &cfg, Some(begun + ms(450)));
+    let r = planted_by(&mut f, &s, &offers, Some(begun + ms(450)));
     assert!(r.is_ok() && begun.elapsed() >= ms(150), "{r:?} after {:?}", begun.elapsed());
     assert!(f.run(u32::MAX, Some(begun + ms(450)), 4, None).unwrap() > 0);
     // one in the middle of a move
-    f.plant(0, &s, &cfg).unwrap();
+    f.plant(0, &s, &offers).unwrap();
     LATE.store(150, Relaxed);
     let n = f.run(4_000, Some(Instant::now() + ms(5_000)), 4, None);
-    assert_eq!((n, f.lost(), LATE.load(Relaxed)), (Ok(4_000), false, 0));
+    assert_eq!((n, LATE.load(Relaxed)), (Ok(4_000), 0));
     // the last one of a move: it ends on time, and the next goes on in the same tree
     let begun = Instant::now();
     std::thread::scope(|t| {
@@ -263,13 +238,13 @@ fn a_late_answer_costs_only_its_own_batch() {
         });
         assert!(f.run(u32::MAX, Some(begun + ms(120)), 4, None).is_ok() && begun.elapsed() < ms(120 + 60), "{:?}", begun.elapsed());
     });
-    let (best, mut next) = (f.root().map(|l| l.iter().max_by_key(|t| t.1).unwrap().0), s);
+    let (best, mut next) = (best(&f.root()), s);
     e.step(&mut next, &best);
     let begun = Instant::now();
     f.due(Some(begun + ms(450)));
-    assert!(f.advance_to(&e, &s, &next, &cfg));
+    assert!(f.advance_to(&e, &s, &next, &offers));
     let had = f.visits();
-    assert!(had > 100 && f.run(u32::MAX, Some(begun + ms(450)), 4, None).unwrap() > 0 && !f.lost());
+    assert!(had > 100 && f.run(u32::MAX, Some(begun + ms(450)), 4, None).unwrap() > 0);
 }
 
 /// A search on the slow cores that is not done by its time goes before the others from then on; one that is, does not.
@@ -289,34 +264,4 @@ fn a_late_search_goes_first() {
     assert_eq!(rank::late(), was + 1);
     drop(held);
     assert!(rank::spare_until(0, Some(Instant::now())).is_none());
-}
-
-/// A root whose numbers cannot be true ends the search as a silence does, before a turn is chosen by it.
-#[test]
-fn a_tree_that_cannot_be_true_is_given_up() {
-    let how = FlowHow { most: 128, ..FlowHow::with_room(40_000) };
-    let (net, e, cfg) = (net("pillars-21"), Engine::shipped("pillars-21"), PvConfig::default());
-    let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(Nets::new([&net], 64)), 2, 0).unwrap(), &how);
-    let s = e.new_match(5);
-    for spoil in 0..4 {
-        planted(&mut f, &s, &cfg);
-        assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
-        let best = f.root().map(|l| l.iter().max_by_key(|t| t.1).unwrap().0);
-        let mut next = s;
-        e.step(&mut next, &best);
-        let at = f.root_at();
-        let (nodes, _, acts, _) = f.chip.tree();
-        match spoil {
-            0 => nodes[at].w = f32::NAN,
-            1 => acts[nodes[at].acts[1] as usize].prior = f32::NAN,
-            2 => nodes[at].acts[0] = 986_124_728,
-            _ => nodes[at].v = f32::INFINITY,
-        }
-        if spoil == 1 { assert_eq!(f.run(1_000, None, 3, None), Err(Lost)); } else { assert!(!f.advance_to(&e, &s, &next, &cfg)); }
-        assert!(f.lost() && !f.sound());
-        assert!(f.recover());
-    }
-    planted(&mut f, &s, &cfg);
-    assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
-    assert!(f.sound());
 }

@@ -112,8 +112,8 @@ fn a_turn_for_another_tick_is_not_sent() {
 }
 
 #[test]
-fn the_playbook_names_the_other_mac() {
-    assert_eq!(Link::from_json(&json!({ "default": {} })), None);
+fn the_file_names_the_other_mac() {
+    assert_eq!(Link::from_json(&json!({ "networks": "here" })), None);
     assert_eq!(Link::from_json(&json!({ "link": { "address": "a:1" } })), Some(Link { address: "a:1".into(), wait_ms: 620 }));
 }
 

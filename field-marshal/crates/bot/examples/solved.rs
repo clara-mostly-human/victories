@@ -33,7 +33,6 @@ fn main() {
             let me = v["us"].as_u64().unwrap() as usize;
             let Some(s) = situation::from_json(&e, &v["state"]) else { continue };
             let mut t = Tracker::for_engine(e.clone(), me, 0);
-            mind.begin(&mut t);
             (t.belief, t.enemy_visible) = (Some(s), true);
             let turn = mind.think(&t, Till::Lines(lines.parse().unwrap()), None).unwrap().turn;
             mind.forget();

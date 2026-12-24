@@ -6,15 +6,15 @@
 //! the lists. Its values are there after the second (`Chip::early`). The thread that has done a batch's last board sees to the network
 //! itself, and only waits meanwhile, so there are a few more threads than cores that are meant to work.
 
+use crate::chip::{part_len, parts, Chip, GAct, GAsk, GGot, Lost, Room, PATIENT, SLOTS};
 use crate::corenet::{half, whole};
-use crate::flow::{buckets, part_len, parts, Chip, FlowHow, GAsk, GGot, Kid, Lost, PATIENT, SLOTS};
-use crate::tree::{GAct, GNode};
 use crate::{rank, GAims, GPos, RawTables, Tables, OUT};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+use victris_engine::offers::EVEN;
 use victris_engine::pvnet::{Inputs, Pass, PvNet, IN};
 
 /// Boards that a model of the Neural Engine takes at a time.
@@ -134,18 +134,18 @@ impl Judge for Engine {
 }
 
 /// Such a chip with the Neural Engine of this machine: its models are `MAP.whole.v512.mlmodelc` in folder `models`. Err, in words: it cannot be had here.
-pub fn open(maps: Vec<(&PvNet, Tables)>, how: &FlowHow, models: &std::path::Path, threads: usize, leaves: rank::Leaves, silent: &'static AtomicBool) -> Result<Cores, String> {
+pub fn open(maps: Vec<(&PvNet, Tables)>, room: &Room, models: &std::path::Path, threads: usize, leaves: rank::Leaves, silent: &'static AtomicBool) -> Result<Cores, String> {
     #[cfg(gpusearch)]
     {
         let paths: Vec<String> = maps.iter().map(|m| models.join(format!("{}.whole.v{PLACE_VIEWS}.mlmodelc", m.0.map)).to_string_lossy().to_string()).collect();
         if let Some(p) = paths.iter().find(|p| !std::path::Path::new(p).exists()) { return Err(format!("{p} is not there")); }
-        let mut c = Cores::new(maps, how, PLACE_VIEWS / 2, Box::new(Engine::open(&paths)?), threads, leaves)?.silent_while(silent);
+        let mut c = Cores::new(maps, room, PLACE_VIEWS / 2, Box::new(Engine::open(&paths)?), threads, leaves)?.silent_while(silent);
         c.touch();
         Ok(c)
     }
     #[cfg(not(gpusearch))]
     {
-        let _ = (maps, how, models, threads, leaves, silent);
+        let _ = (maps, room, models, threads, leaves, silent);
         Err("built without the Neural Engine".into())
     }
 }
@@ -315,8 +315,6 @@ struct Work {
     asleep: AtomicU32,
     bed: (Mutex<()>, Condvar),
     quit: AtomicBool,
-    // for measuring: runs of the network, boards in them, nanoseconds in them and in the pieces
-    did: [AtomicU64; 4],
 }
 // SAFETY: see `Mem`; the words of `Place` say whose it is.
 unsafe impl Send for Work {}
@@ -365,10 +363,9 @@ impl Work {
             k == n.div_ceil(PIECE as u32)
         };
         if let Some((_, k)) = p.lists.take() {
-            let (from, n) = (Instant::now(), all());
+            let n = all();
             let (a, b) = span(k, n);
             unsafe { gs_cores_lists(job, a, b) };
-            self.did[3].fetch_add(from.elapsed().as_nanos() as u64, Relaxed);
             if last(n, &p.listed) { p.state.store(DONE, Release); }
             return true;
         }
@@ -377,10 +374,9 @@ impl Work {
             return true;
         }
         if let Some((batch, k)) = p.make.take() {
-            let (from, n) = (Instant::now(), all());
+            let n = all();
             let (a, b) = span(k, n);
             unsafe { gs_cores_make(job, a, b) };
-            self.did[3].fetch_add(from.elapsed().as_nanos() as u64, Relaxed);
             if last(n, &p.made) {
                 p.judge.open_if(batch, 1);
                 match network.then(|| p.judge.take()).flatten() {
@@ -396,12 +392,7 @@ impl Work {
     fn read(&self, slot: usize, batch: u32) {
         let p = &self.place[slot];
         let (n, rows) = (p.n.load(Relaxed), p.rows.load(Acquire) as usize);
-        if rows > 0 {
-            let from = Instant::now();
-            let ok = self.judge.run(p.map.load(Relaxed) as usize, slot, rows);
-            for (d, v) in self.did.iter().zip([1, rows as u64, from.elapsed().as_nanos() as u64]) { d.fetch_add(v, Relaxed); }
-            if !ok { return p.state.store(FAILED, Release); }
-        }
+        if rows > 0 && !self.judge.run(p.map.load(Relaxed) as usize, slot, rows) { return p.state.store(FAILED, Release); }
         unsafe { gs_cores_values(p.job.get(), n) };
         // (before the lists can be: `DONE` comes after this)
         p.state.store(VALUED, Release);
@@ -414,11 +405,7 @@ pub struct Cores {
     threads: Vec<std::thread::JoinHandle<()>>,
     maps: Vec<Tables>,
     now: usize,
-    nodes: Vec<GNode>,
-    table: Vec<Kid>,
-    max_acts: u32,
-    even: f32,
-    look_up: bool,
+    turns: u32,
     /// boards of a position that the network read lately; those it was spared and all of them since `spared` was last asked
     each: f64,
     spared: (u64, u64),
@@ -431,19 +418,19 @@ pub struct Cores {
 
 impl Cores {
     /// `size`: most positions of a batch. `threads` of them, which leave as much to others as `leaves` says.
-    pub fn new(mut maps: Vec<(&PvNet, Tables)>, how: &FlowHow, size: usize, judge: Box<dyn Judge>, threads: usize, leaves: rank::Leaves) -> Result<Cores, String> {
+    pub fn new(mut maps: Vec<(&PvNet, Tables)>, room: &Room, size: usize, judge: Box<dyn Judge>, threads: usize, leaves: rank::Leaves) -> Result<Cores, String> {
         if maps.is_empty() { return Err("no map".into()); }
         if let Some((net, _)) = maps.iter().find(|m| m.0.n_in != IN) { return Err(format!("a network of {} inputs", net.n_in)); }
         for (net, t) in &mut maps { t.told = net.reads_since(); }
-        let (n, boards, views) = (how.max_nodes as usize, how.known as usize, 2 * size);
+        let (n, boards, views) = (room.positions as usize, room.known as usize, 2 * size);
         assert!(size.div_ceil(PIECE) < 1 << 16 && (boards == 0 || boards.is_power_of_two()), "the number of boards that are kept must be a power of two");
-        let none = || Job { w: std::ptr::null(), aim: std::ptr::null(), asks: std::ptr::null(), got: std::ptr::null_mut(), pos: std::ptr::null_mut(), acts: std::ptr::null_mut(), n_acts: std::ptr::null(), rows: std::ptr::null(), row: std::ptr::null_mut(), name: std::ptr::null_mut(), said: std::ptr::null_mut(), x: std::ptr::null_mut(), y: std::ptr::null(), x_row: 0, y_row: 0, kept: std::ptr::null_mut(), mask: 0, salt: 0, n_in: IN as u32, acts_end: 0, even: how.even };
+        let none = || Job { w: std::ptr::null(), aim: std::ptr::null(), asks: std::ptr::null(), got: std::ptr::null_mut(), pos: std::ptr::null_mut(), acts: std::ptr::null_mut(), n_acts: std::ptr::null(), rows: std::ptr::null(), row: std::ptr::null_mut(), name: std::ptr::null_mut(), said: std::ptr::null_mut(), x: std::ptr::null_mut(), y: std::ptr::null(), x_row: 0, y_row: 0, kept: std::ptr::null_mut(), mask: 0, salt: 0, n_in: IN as u32, acts_end: 0, even: EVEN };
         let place = std::array::from_fn(|_| Place { make: Pieces::default(), judge: Pieces::default(), lists: Pieces::default(), made: AtomicU32::new(0), listed: AtomicU32::new(0), state: AtomicU32::new(ASKED), rows: AtomicU32::new(0), n_acts: AtomicU32::new(0), batch: AtomicU32::new(0), job: UnsafeCell::new(none()), w: UnsafeCell::new(maps[0].1.raw()), n: AtomicU32::new(0), map: AtomicU32::new(0) });
         let work = Arc::new(Work {
             judge, size, place, first: AtomicU32::new(0),
-            pos: Mem::new(n), acts: Mem::new((how.max_acts + how.own) as usize), asks: Mem::new(size * SLOTS), got: Mem::new(size * SLOTS), aim: Mem::new(1),
+            pos: Mem::new(n), acts: Mem::new(room.turns as usize), asks: Mem::new(size * SLOTS), got: Mem::new(size * SLOTS), aim: Mem::new(1),
             row: Mem::new(views * SLOTS), name: Mem::new(views * SLOTS), said: Mem::new(views * SLOTS * OUT), kept: Mem::new(boards),
-            busy: AtomicU32::new(0), news: AtomicU32::new(0), asleep: AtomicU32::new(0), bed: Default::default(), quit: AtomicBool::new(false), did: Default::default(),
+            busy: AtomicU32::new(0), news: AtomicU32::new(0), asleep: AtomicU32::new(0), bed: Default::default(), quit: AtomicBool::new(false),
         });
         let threads = (0..threads.max(1)).map(|_| {
             let work = work.clone();
@@ -455,7 +442,7 @@ impl Cores {
                 }
             }).map_err(|e| e.to_string())
         }).collect::<Result<Vec<_>, _>>()?;
-        let mut c = Cores { work, threads, maps: maps.into_iter().map(|m| m.1).collect(), now: 0, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], max_acts: how.max_acts, even: how.even, look_up: true, each: 1.0, spared: (0, 0), last: Instant::now(), silent: None, hasty: None };
+        let mut c = Cores { work, threads, maps: maps.into_iter().map(|m| m.1).collect(), now: 0, turns: room.turns, each: 1.0, spared: (0, 0), last: Instant::now(), silent: None, hasty: None };
         c.clear();
         Ok(c)
     }
@@ -470,13 +457,16 @@ impl Cores {
             all(w.acts.all());
             for k in w.kept.all() { std::ptr::write_volatile(k, Kept { head: [0; 4], out: [0; OUT] }); }
         }
-        all(&mut self.nodes);
-        all(&mut self.table);
     }
     /// For tests: no batch comes back in time while `flag` is set.
     pub fn silent_while(mut self, flag: &'static AtomicBool) -> Cores {
         self.silent = Some(flag);
         self
+    }
+    /// The part of the boards that the network was spared since this was last asked, as it had read them before.
+    pub fn spared(&mut self) -> f64 {
+        let (had, all) = std::mem::take(&mut self.spared);
+        had as f64 / all.max(1) as f64
     }
     fn is_silent(&self) -> bool {
         self.silent.is_some_and(|s| s.load(Relaxed))
@@ -530,10 +520,9 @@ impl Chip for Cores {
     fn turn_to(&mut self, map: usize) {
         self.now = map;
     }
-    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
+    fn store(&mut self) -> (&mut [GPos], &mut [GAct]) {
         // (as with the graphics chip: the threads write only where a batch that is out has its positions and lists)
-        let (pos, acts) = unsafe { (self.work.pos.all(), self.work.acts.all()) };
-        (&mut self.nodes, pos, acts, &mut self.table)
+        unsafe { (self.work.pos.all(), self.work.acts.all()) }
     }
     fn tables(&mut self) -> &mut Tables {
         &mut self.maps[self.now]
@@ -548,7 +537,7 @@ impl Chip for Cores {
         (FULL * self.work.judge.at_once() as f64 / self.each.max(0.1)) as usize
     }
     fn clear(&mut self) {
-        self.lists_from(parts(self.max_acts));
+        self.lists_from(parts(self.turns));
     }
     fn lists_from(&mut self, at: [u32; SLOTS]) {
         for (p, at) in self.work.place.iter().zip(at) { p.n_acts.store(at, Relaxed); }
@@ -568,8 +557,8 @@ impl Chip for Cores {
             *p.job.get() = Job {
                 w: p.w.get(), aim: w.aim.at(0), asks: w.asks.at(slot * size), got: w.got.at(slot * size), pos: w.pos.p, acts: w.acts.p, n_acts: &p.n_acts, rows: &p.rows,
                 row: w.row.at(slot * views), name: w.name.at(slot * views), said: w.said.at(slot * views * OUT), x, y, x_row, y_row,
-                kept: if self.look_up && w.kept.len > 0 { w.kept.p } else { std::ptr::null_mut() }, mask: (w.kept.len as u32).wrapping_sub(1),
-                salt: self.now as u32, n_in: IN as u32, acts_end: (slot as u32 + 1) * part_len(self.max_acts), even: self.even,
+                kept: if w.kept.len > 0 { w.kept.p } else { std::ptr::null_mut() }, mask: (w.kept.len as u32).wrapping_sub(1),
+                salt: self.now as u32, n_in: IN as u32, acts_end: (slot as u32 + 1) * part_len(self.turns), even: EVEN,
             };
         }
         let batch = p.batch.load(Relaxed).wrapping_add(1);
@@ -581,9 +570,6 @@ impl Chip for Cores {
     }
     fn hasty(&mut self, patience: Option<f64>) {
         self.hasty = patience;
-    }
-    fn held_up(&self) -> bool {
-        true
     }
     fn early(&self) -> bool {
         true
@@ -623,21 +609,6 @@ impl Chip for Cores {
         w.first.store(0, Relaxed);
         !self.is_silent()
     }
-    fn names(&self) -> bool {
-        false
-    }
-    fn look_up(&mut self, on: bool) {
-        self.look_up = on;
-    }
-    fn spared(&mut self) -> f64 {
-        let (had, all) = std::mem::take(&mut self.spared);
-        had as f64 / all.max(1) as f64
-    }
-    fn engine_did(&mut self) -> [f64; 4] {
-        let did = &self.work.did;
-        let of = |k: usize| did[k].swap(0, Relaxed) as f64;
-        [of(0), of(1), of(2) * 1e-9, of(3) * 1e-9]
-    }
 }
 
 #[cfg(test)]
@@ -666,8 +637,8 @@ mod tests {
         let (net, e) = (PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/columns-21.json")).unwrap().widened(), Engine::shipped("columns-21"));
         let mut read = Nets::new([&net], 64);
         read.late = Some(&LATE);
-        let mut c = Cores::new(vec![(&net, Tables::new(&e, true).unwrap())], &FlowHow::with_room(20_000), 64, Box::new(read), threads, 0).unwrap();
-        c.tree().1[0] = c.tables().pack(&e.new_match(3)).unwrap();
+        let mut c = Cores::new(vec![(&net, Tables::new(&e, true).unwrap())], &Room::new(20_000), 64, Box::new(read), threads, 0).unwrap();
+        c.store().0[0] = c.tables().pack(&e.new_match(3)).unwrap();
         ask(&mut c, 1, 1, 1);
         ended(&mut c, 1);
         c

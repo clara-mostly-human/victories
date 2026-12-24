@@ -1,13 +1,12 @@
-//! The search's loop on the processor (`lines.h`) with a chip that works out the new positions (`flow::Chip`).
-//! It takes the place of `flow::Flow`, and picks the same lines as that does with `together` 8, `heavy` 128 and no guesses ahead.
+//! The search's loop on the processor (`lines.h`) with a chip that works out the new positions (`chip::Chip`).
 
-use crate::flow::{Chip, GAsk, GGot, Lead, Lost, Not, PATIENT, SLOTS};
-use crate::tree::{GAct, NONE};
+use crate::chip::{Chip, GAct, GAsk, GGot, Lost, NONE, PATIENT, SLOTS};
 use crate::{GAims, GPos};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
-use victris_engine::pvsearch::{aims_of, hold_root, lead_turns, widen, Act, Onward, PvConfig};
+use victris_engine::offers::{lead_turns, widen, Act, Offers, Onward, LEAD_AT, PULL, UNSEEN};
+use victris_engine::pvnet::PvNet;
 use victris_engine::{Engine, RawTurn, State};
 
 /// Most positions that stay when the store is moved together: about 10 ms of work.
@@ -30,16 +29,38 @@ pub struct Rules {
     pub pull: f32,
     /// how much less than its position a turn is worth before a line took it
     pub unseen: f32,
-    /// lines waiting for an answer at once, at most. 1: one line after the other, as `pvsearch`
+    /// lines waiting for an answer at once, at most. 1: one line after the other, as `victris_engine::plain`
     pub waiting: u32,
     /// room for positions, and for the turns on their lists
     pub positions: u32,
     pub turns: u32,
 }
 impl Rules {
-    pub fn new(cfg: &PvConfig, waiting: u32, positions: u32, turns: u32) -> Rules {
-        Rules { pull: cfg.c, unseen: cfg.fpu, waiting, positions, turns }
-    }
+    pub fn new(waiting: u32, positions: u32, turns: u32) -> Rules { Rules { pull: PULL, unseen: UNSEEN, waiting, positions, turns } }
+}
+
+/// For shots ahead of a moving target, which `Lines::run` looks for as the root gets more lines.
+pub struct Lead<'a> {
+    pub e: &'a Engine,
+    pub offers: &'a Offers,
+    /// the root's position
+    pub root: &'a State,
+    /// the odds of a shot out of sight are worked out with its word for where the other goes on (`offers::lead_turns`)
+    pub net: Option<&'a PvNet>,
+}
+
+/// Why there is no tree.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Not {
+    /// the kernels have no room for the position, in words
+    Covered(String),
+    /// the chip gave no answer in time, or an error
+    Lost,
+    /// the answers are still out, from this search or the one before (`Lines::due`): the next one can go on with them
+    Late,
+}
+impl From<Lost> for Not {
+    fn from(_: Lost) -> Not { Not::Lost }
 }
 
 /// What a search did since its tree was planted: lines, those that had their result at once, walks (a line may be sent down more
@@ -66,7 +87,7 @@ extern "C" {
     fn gs_lines_goal(t: *mut c_void, goal: u32);
     fn gs_lines_wanted(t: *const c_void) -> u32;
     fn gs_lines_batch(t: *mut c_void, out: *mut GAsk, most: u32) -> u32;
-    fn gs_lines_settle(t: *mut c_void, asks: *const GAsk, got: *const GGot, n: u32, values: bool, lists: bool);
+    fn gs_lines_settle(t: *mut c_void, asks: *const GAsk, got: *const GGot, n: u32, values: bool, lists: bool) -> bool;
     fn gs_lines_full(t: *const c_void) -> bool;
     fn gs_lines_told(t: *const c_void, out: *mut Told, positions: *mut u32, waiting: *mut u32);
     fn gs_lines_root(t: *const c_void) -> u32;
@@ -130,7 +151,7 @@ impl<C: Chip> Drop for Lines<C> {
 
 impl<C: Chip> Lines<C> {
     pub fn new(mut chip: C, rules: &Rules) -> Lines<C> {
-        let (_, positions, turns, _) = chip.tree();
+        let (positions, turns) = chip.store();
         assert!(positions.len() >= rules.positions as usize && turns.len() >= rules.turns as usize, "the chip has less room than the tree");
         let tree = unsafe { gs_lines(rules, positions.as_mut_ptr(), turns.as_mut_ptr()) };
         assert!(!tree.is_null(), "no memory for {} positions", rules.positions);
@@ -139,15 +160,15 @@ impl<C: Chip> Lines<C> {
 
     /// The next `plant` or `advance_to` needs its answers by then, and gives the chip up if they don't come. None: there is no hurry.
     pub fn due(&mut self, by: Option<Instant>) { self.by = by; }
-    /// A new tree from `s`, a position of map `map` as the chip counts them. Attacks at a fighter out of sight are aimed as `cfg` says.
-    pub fn plant(&mut self, map: usize, s: &State, cfg: &PvConfig) -> Result<(), Not> {
+    /// A new tree from `s`, a position of map `map` as the chip counts them. Its lists of turns have on them what `offers` says.
+    pub fn plant(&mut self, map: usize, s: &State, offers: &Offers) -> Result<(), Not> {
         // (a chip is given up sooner else. But without a tree there is nothing to answer with, so the first answer is worth the wait)
         self.chip.hasty(self.by.map(|b| b.saturating_duration_since(Instant::now()).as_secs_f64()));
-        let r = self.planted(map, s, cfg);
+        let r = self.planted(map, s, offers);
         self.chip.hasty(None);
         r
     }
-    fn planted(&mut self, map: usize, s: &State, cfg: &PvConfig) -> Result<(), Not> {
+    fn planted(&mut self, map: usize, s: &State, offers: &Offers) -> Result<(), Not> {
         if self.lost { return Err(Not::Lost); }
         // (a search that ended in a panic may have left some out)
         while !self.out.is_empty() {
@@ -157,21 +178,18 @@ impl<C: Chip> Lines<C> {
         self.open = false;
         self.chip.turn_to(map);
         let first = self.chip.tables().pack(s).map_err(Not::Covered)?;
-        self.aim(s, cfg);
-        self.chip.tree().1[0] = first;
+        self.aim(offers);
+        self.chip.store().0[0] = first;
         self.chip.clear();
         unsafe { gs_lines_plant(self.tree) };
         (self.led, self.asked, self.stayed) = (0, 0, 0);
         self.hand_over();
         if !self.drain(self.by)? { return Err(Not::Late); }
-        self.ready_root(cfg);
+        self.ready_root(offers);
         Ok(())
     }
-    /// Where attacks at a fighter out of sight are aimed from now on: before a search from a root that `advance` led to.
-    pub fn aim(&mut self, s: &State, cfg: &PvConfig) {
-        let (tiles, corner) = aims_of(cfg, s);
-        *self.chip.aims() = GAims::new(&tiles, corner);
-    }
+    /// What the lists of turns have on them from now on: before a search from a root that `advance` led to.
+    pub fn aim(&mut self, offers: &Offers) { *self.chip.aims() = GAims::new(&[[None; 3]; 2], [offers.bits(); 2]); }
 
     /// `lines` more lines, or as many as end before `until`, with `ahead` batches out at once at most. Returns how many it was. `lead`: shots ahead of a
     /// moving target are looked for as the root gets more lines.
@@ -185,7 +203,7 @@ impl<C: Chip> Lines<C> {
         let mut waited = false;
         loop {
             while !self.out.is_empty() && (waited || self.wait(Some(Duration::ZERO))?) {
-                self.settle();
+                self.settle()?;
                 waited = false;
             }
             if until.is_some_and(|u| Instant::now() >= u) || self.told().lines >= to { break; }
@@ -244,22 +262,22 @@ impl<C: Chip> Lines<C> {
 
     /// The position that this pair of turns leads to becomes the root, with all that was searched under it. false, and nothing changed: it is not in the
     /// tree, or the game ends there. (`plant` is next then.)
-    pub fn advance(&mut self, turns: &[RawTurn; 2], cfg: &PvConfig) -> bool {
+    pub fn advance(&mut self, turns: &[RawTurn; 2], offers: &Offers) -> bool {
         if self.closed(None).is_err() { return false; }
         let l = self.root_lists();
         let [Some(i), Some(j)] = [0, 1].map(|x| l[x].iter().position(|a| a.turn() == turns[x])) else { return false };
-        self.move_to(i, j, cfg)
+        self.move_to(i, j, offers)
     }
     /// The same when only the position the game came to is known: of the pairs of turns that lead to `now`, the one most lines went through.
     /// With batches still out it waits for them a moment, and as long as it may (`due`) where the game went on to a position that is there.
-    pub fn advance_to(&mut self, e: &Engine, old_root: &State, now: &State, cfg: &PvConfig) -> bool {
+    pub fn advance_to(&mut self, e: &Engine, old_root: &State, now: &State, offers: &Offers) -> bool {
         let Ok(closed) = self.closed(self.by.map(|b| b.min(Instant::now() + SHORTLY))) else { return false };
         let Some((i, j)) = self.leads_to(e, old_root, now) else { return false };
         if !closed && self.closed(self.by) != Ok(true) {
             self.lost = true;
             return false;
         }
-        self.move_to(i, j, cfg)
+        self.move_to(i, j, offers)
     }
     fn leads_to(&self, e: &Engine, old_root: &State, now: &State) -> Option<(usize, usize)> {
         let l = self.root_lists();
@@ -274,11 +292,11 @@ impl<C: Chip> Lines<C> {
         });
         next.map(|(_, i, j)| (i, j))
     }
-    fn move_to(&mut self, i: usize, j: usize, cfg: &PvConfig) -> bool {
+    fn move_to(&mut self, i: usize, j: usize, offers: &Offers) -> bool {
         let there = unsafe { gs_lines_advance(self.tree, i as u32, j as u32) };
         if there {
             self.led = 0;
-            self.ready_root(cfg);
+            self.ready_root(offers);
         }
         there
     }
@@ -287,29 +305,28 @@ impl<C: Chip> Lines<C> {
         (id != NONE).then(|| self.at(id as usize))
     }
 
-    /// The root's turns get their even part (`PvConfig::even_root`), those that are ruled out go, and each has its price.
-    fn ready_root(&mut self, cfg: &PvConfig) {
-        self.edit_root(cfg, |l| widen(l, cfg.even, cfg.even_root));
+    /// The root's turns get their even part (`Offers::even_root`), and each has its price.
+    fn ready_root(&mut self, offers: &Offers) {
+        self.edit_root(offers, |l| widen(l, offers.even_root));
     }
-    /// At 256 lines, 512 and so on (`PvConfig::lead_at`).
+    /// At 256 lines, 512 and so on.
     fn look_ahead(&mut self, l: &Lead) {
         let n = self.visits();
-        if l.cfg.lead_at == 0 || n < l.cfg.lead_at || self.led > 0 && n < 2 * self.led { return; }
+        if n < LEAD_AT || self.led > 0 && n < 2 * self.led { return; }
         let mut onward = if self.led == 0 { Onward::default() } else { std::mem::take(&mut self.onward) };
         self.led = n;
-        self.edit_root(l.cfg, |a| lead_turns(l.e, l.net, l.cfg, l.root, a, &mut onward));
+        self.edit_root(l.offers, |a| lead_turns(l.e, l.net, l.offers, l.root, a, &mut onward));
         self.onward = onward;
     }
     /// Changes the root's lists; turns may be added at their ends.
-    fn edit_root(&mut self, cfg: &PvConfig, change: impl FnOnce(&mut [Vec<Act>; 2])) {
+    fn edit_root(&mut self, offers: &Offers, change: impl FnOnce(&mut [Vec<Act>; 2])) {
         let mut l = self.root_lists();
         change(&mut l);
-        hold_root(&mut l, &cfg.root_gos);
         for (x, l) in l.iter_mut().enumerate() {
             l.truncate(ROOT_ROOM);
             let list: Vec<GAct> = l.iter().map(|a| GAct { code: a.code(), prior: a.prior, n: a.n, w: a.w }).collect();
             unsafe { gs_lines_set_root_list(self.tree, x as u32, list.as_ptr(), list.len() as u32) };
-            let price: Vec<f32> = if cfg.priced(x) { l.iter().map(|a| cfg.price(x, &a.turn())).collect() } else { Vec::new() };
+            let price: Vec<f32> = if offers.priced(x) { l.iter().map(|a| offers.price(x, &a.turn())).collect() } else { Vec::new() };
             unsafe { gs_lines_price(self.tree, x as u32, price.as_ptr(), price.len() as u32) };
         }
     }
@@ -370,10 +387,12 @@ impl<C: Chip> Lines<C> {
         self.valued = self.valued.saturating_sub(1);
         self.out.pop_front()
     }
-    fn settle(&mut self) {
-        let Some((slot, n)) = self.taken() else { return };
+    /// Err: its answers cannot be true.
+    fn settle(&mut self) -> Result<(), Lost> {
+        let Some((slot, n)) = self.taken() else { return Ok(()) };
         let (asks, got) = self.chip.answers(slot);
-        unsafe { gs_lines_settle(self.tree, asks.as_ptr(), got.as_ptr(), n as u32, self.came.0, self.came.1) };
+        self.lost |= !unsafe { gs_lines_settle(self.tree, asks.as_ptr(), got.as_ptr(), n as u32, self.came.0, self.came.1) };
+        if self.lost { Err(Lost) } else { Ok(()) }
     }
     /// Every line gets its result, and nothing is out any more. false: not before `GRACE` after `until`. The lines still out count with their turns' averages
     /// then, and whoever goes on with the tree has to do this first.
@@ -383,7 +402,7 @@ impl<C: Chip> Lines<C> {
         loop {
             while !self.out.is_empty() {
                 if !self.wait(left(until))? { return Ok(false); }
-                self.settle();
+                self.settle()?;
             }
             if !self.hand_over() { break; }
         }

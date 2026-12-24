@@ -1,12 +1,7 @@
-//! The bridge from the client's strategy hook to the fleet's shared store.
-//!
-//! At `hello` the match is written to the store and, when the opponent is the target of a
-//! running experiment and this bot takes part, the next arm of that experiment is returned
-//! as the playbook settings to play. At `end` the result is written back. A failure here
-//! (store locked, disk full, anything) never reaches the match: the bot plays the playbook
-//! from its file and says so in its log.
+//! Every match into the fleet's shared store: a row as it begins, and its result as it ends. A failure here (store locked, disk full, anything) never
+//! reaches the match.
 
-use crate::session::{MatchInfo, Strategist};
+use crate::session::{Listener, MatchInfo};
 use fleet::store::{now_ms, MatchStart, Store};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -17,16 +12,14 @@ pub struct FleetHook {
     pub bot: String,
     pub version: String,
     pub release: Option<String>,
-    /// take arms from the experiment plan (false: only report results)
-    pub experiments: bool,
-    /// names of our own bots; games against them are marked and never used for experiments
+    /// names of our own bots; games against them are marked
     pub ours: Vec<String>,
     store: Option<Store>,
 }
 
 impl FleetHook {
-    pub fn new(db: PathBuf, bot: &str, version: &str, release: Option<String>, experiments: bool, ours: Vec<String>) -> FleetHook {
-        FleetHook { db, bot: bot.to_string(), version: version.to_string(), release, experiments, ours, store: None }
+    pub fn new(db: PathBuf, bot: &str, version: &str, release: Option<String>, ours: Vec<String>) -> FleetHook {
+        FleetHook { db, bot: bot.to_string(), version: version.to_string(), release, ours, store: None }
     }
 
     /// Opens the store on first use and again after any failure. Waits are short: `hello`
@@ -55,33 +48,19 @@ impl FleetHook {
     }
 }
 
-impl Strategist for FleetHook {
-    fn assign(&mut self, m: &MatchInfo, base: &str) -> Option<(String, Value)> {
+impl Listener for FleetHook {
+    fn begun(&mut self, m: &MatchInfo, plays: &str) {
         let start = self.start(m);
-        let ours = self.ours.iter().any(|o| *o == m.opponent);
-        let experiments = self.experiments;
+        let ours = self.ours.contains(&m.opponent);
         let bot = self.bot.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let store = self.store()?;
-            match store.assign(&start, base, experiments, ours) {
-                Ok(a) => a.map(|a| (a.playbook_name(), a.settings)),
-                Err(e) => {
-                    eprintln!("[{bot}] fleet assign failed: {e}");
-                    None
-                }
-            }
+            let Some(store) = self.store() else { return };
+            if let Err(e) = store.match_started(&start, plays, None, ours, "live", now_ms()) { eprintln!("[{bot}] fleet match not stored: {e}"); }
         }));
-        match result {
-            Ok(Some(x)) => Some(x),
-            Ok(None) => None,
-            Err(_) => {
-                self.store = None;
-                None
-            }
-        }
+        if result.is_err() { self.store = None; }
     }
 
-    fn finish(&mut self, _m: &MatchInfo, line: &Value) {
+    fn ended(&mut self, _m: &MatchInfo, line: &Value) {
         let bot = self.bot.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let Some(store) = self.store() else { return false };
