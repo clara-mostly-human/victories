@@ -100,6 +100,16 @@ impl Exact {
         }
     }
 
+    /// The hp each of these turns of the fighter `seat` gives up over the next `ticks`, against the answer that punishes it most. None: over, or no time for all.
+    pub fn gives(&self, s: &State, seat: usize, turns: &[RawTurn], ticks: u32, secs: f64) -> Option<Vec<f32>> {
+        if s.result.is_some() || ticks == 0 {
+            return None;
+        }
+        let mut c = self.ctx(seat, &Ask { ticks, secs, ..Ask::default() }, Instant::now());
+        let v = value(&mut c, s, ticks);
+        turns.iter().map(|t| if c.stop { None } else { gives_up(&mut c, s, ticks, *t, v).filter(|_| !c.stop).map(|g| g.max(0.0) as f32) }).collect()
+    }
+
     /// What `s` is worth to the fighter `seat`, and what each of its first moves gives up. None: over, or no time for the worth.
     pub fn ask(&self, s: &State, seat: usize, ask: &Ask) -> Option<Answer> {
         if s.result.is_some() || ask.ticks == 0 {

@@ -10,8 +10,7 @@ mod endworth;
 mod flight;
 #[allow(dead_code)]
 mod onetick;
-#[allow(dead_code)]
-mod situation;
+pub mod situation;
 #[allow(dead_code, unused_imports)]
 mod solver;
 #[allow(dead_code)]
