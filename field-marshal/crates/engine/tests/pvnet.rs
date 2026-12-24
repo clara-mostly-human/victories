@@ -397,3 +397,67 @@ fn the_search_can_shoot_into_the_lanes_of_a_fighter_out_of_sight() {
         assert!(dark > 40 && added > 300 && no_line > 50 && far > 50);
     }
 }
+
+/// The other fighter, out of sight, can neither step nor dash for as long as a shot flies: then each shot either hits it where it stands or never does, and the
+/// shots of one step must have their shares by just that.
+#[test]
+fn shots_out_of_sight_have_their_shares_by_their_odds_to_hit() {
+    use victris_engine::rules::AttackKind;
+    use victris_engine::turn::AttackIn;
+    let net = random_net(41);
+    let wide = Offers::default().even_root;
+    for map in ["columns-21", "pillars-21"] {
+        let e = Engine::shipped(map);
+        let shot = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+        let open: Vec<[i32; 2]> = (0..e.map.h).flat_map(|y| (0..e.map.w).map(move |x| [x, y])).filter(|p| !e.map.is_wall(*p)).collect();
+        let mut seen = 0;
+        for k in 0..160usize {
+            let (a, b) = (open[k * 37 % open.len()], open[(k * 101 + 13) % open.len()]);
+            if a == b || can_see(&e.rules, &e.map, a, b) {
+                continue;
+            }
+            let mut s = e.new_match(k as i64);
+            (s.fighters[0].pos, s.fighters[1].pos) = (a, b);
+            (s.fighters[1].cd_move, s.fighters[1].cd_dash) = (20, 20);
+            // its hp after so many ticks in which it stands there
+            let hp = |t: RawTurn, ticks: usize| {
+                let mut n = s;
+                e.step(&mut n, &[t, RawTurn::IDLE]);
+                (1..ticks).for_each(|_| if n.result.is_none() { e.step(&mut n, &[RawTurn::IDLE; 2]); });
+                n.fighters[1].hp
+            };
+            let mut search = Plain::new(&e, &net, &s, Offers::default());
+            search.run(300, true);
+            let acts = &search.root().turns[0];
+            let shoots = |t: &RawTurn| matches!(t.attack, AttackIn::Named { attack, .. } if attack as usize == shot);
+            let step = |t: &RawTurn| RawTurn { attack: AttackIn::None, ..*t };
+            let mut done: Vec<RawTurn> = Vec::new();
+            for t in acts.iter().map(|a| a.turn()).filter(shoots) {
+                if done.contains(&step(&t)) {
+                    continue;
+                }
+                done.push(step(&t));
+                let (mut hit, mut miss, mut late) = (Vec::new(), Vec::new(), false);
+                for a in acts.iter().filter(|a| shoots(&a.turn()) && step(&a.turn()) == step(&t)) {
+                    let hits = [8, 9].map(|ticks| hp(a.turn(), ticks) < hp(step(&t), ticks));
+                    late |= hits[0] != hits[1];
+                    if hits[0] { hit.push(a.prior) } else { miss.push(a.prior) }
+                }
+                // (the odds look eight ticks ahead: one that arrives just after that counts or not)
+                if late || hit.is_empty() || miss.is_empty() {
+                    continue;
+                }
+                seen += 1;
+                let flat = wide / (hit.len() + miss.len()) as f32;
+                let ratio = ((1.0 - wide) / hit.len() as f32 + flat) / flat;
+                for h in &hit {
+                    for m in &miss {
+                        assert!((h / m / ratio - 1.0).abs() < 1e-3, "{map}: a shot that hits has {h}, one that never does {m}, and should have {ratio} times as much");
+                    }
+                }
+            }
+        }
+        println!("{map}: {seen} steps with shots that hit and shots that don't");
+        assert!(seen > 40, "{map}: only {seen}");
+    }
+}

@@ -34,10 +34,10 @@ pub fn read(v: &Value) -> Result<(Mind, String), String> {
     let networks = Path::new(word("networks")?.unwrap_or_default());
     let opened = open(networks, on, POSITIONS)?;
     let aside = if on == On::Processor(THREADS) { None } else { Some(open(networks, On::Processor(THREADS), ASIDE)?) };
-    for map in &opened.maps {
-        let e = Engine::shipped(map);
+    for net in &opened.nets {
+        let e = Engine::shipped(&net.map);
         // Some seconds a map, which the first turns on it would take else. A match can begin before: what isn't there yet is worked out when it is asked for.
-        let walls = super::offers(map).corner;
+        let walls = super::offers(&net.map).corner;
         std::thread::spawn(move || {
             if walls { e.map.work_out_shots(true); }
             dark::work_out(&e);

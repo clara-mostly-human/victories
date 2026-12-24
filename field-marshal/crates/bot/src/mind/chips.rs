@@ -37,7 +37,8 @@ static SILENT: AtomicBool = AtomicBool::new(false);
 
 /// A tree with nothing in it yet, the maps it can be planted on, and how many batches it has out at once.
 pub struct Opened {
-    pub(super) maps: Vec<String>,
+    /// one for each of the maps
+    pub(super) nets: Vec<PvNet>,
     pub(super) tree: Tree,
     pub(super) out: usize,
     pub(super) leaves: rank::Leaves,
@@ -68,5 +69,5 @@ pub(super) fn opened(networks: &Path, on: On, positions: u32, silent: &'static A
         }
     };
     let tree = Lines::new(chip, &Rules::new(WAITING, room.positions, room.turns));
-    Ok(Opened { maps: nets.iter().map(|n| n.map.clone()).collect(), tree, out, leaves: if on == On::Engine { LEAVES } else { 0 } })
+    Ok(Opened { nets, tree, out, leaves: if on == On::Engine { LEAVES } else { 0 } })
 }

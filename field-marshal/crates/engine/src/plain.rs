@@ -34,8 +34,9 @@ pub struct Plain<'a> {
     root: usize,
     pub nodes: Vec<Node>,
     kids: HashMap<(usize, usize, usize), usize>,
-    /// lines at the root when shots ahead were last looked for
+    /// lines at the root when shots ahead were last looked for, and what was found out for them
     led: u32,
+    onward: Onward,
 }
 
 /// `x` with the 11 digits that a half float has: so the search has the shares beside a position's lines.
@@ -46,7 +47,7 @@ pub fn half(x: f32) -> f32 {
 
 impl<'a> Plain<'a> {
     pub fn new(e: &'a Engine, net: &'a PvNet, at: &State, offers: Offers) -> Plain<'a> {
-        let mut p = Plain { e, net, offers, at: *at, root: 0, nodes: Vec::new(), kids: HashMap::new(), led: 0 };
+        let mut p = Plain { e, net, offers, at: *at, root: 0, nodes: Vec::new(), kids: HashMap::new(), led: 0, onward: Onward::default() };
         let first = p.read(at);
         p.nodes.push(first);
         p.ready();
@@ -88,7 +89,7 @@ impl<'a> Plain<'a> {
             let n = self.root().n;
             if lead && n >= LEAD_AT && (self.led == 0 || n >= 2 * self.led) {
                 self.led = n;
-                lead_turns(self.e, None, &self.offers, &self.at, &mut self.nodes[self.root].turns, &mut Onward::default());
+                lead_turns(self.e, self.net, &self.offers, &self.at, &mut self.nodes[self.root].turns, &mut self.onward);
             }
             self.line();
         }
@@ -124,7 +125,7 @@ impl<'a> Plain<'a> {
         let [Some(i), Some(j)] = [0, 1].map(|x| self.root().turns[x].iter().position(|a| a.turn() == turns[x])) else { return false };
         let Some(&to) = self.kids.get(&(self.root, i, j)).filter(|k| !self.nodes[**k].over) else { return false };
         self.e.step(&mut self.at, turns);
-        (self.root, self.led) = (to, 0);
+        (self.root, self.led, self.onward) = (to, 0, Onward::default());
         self.ready();
         true
     }

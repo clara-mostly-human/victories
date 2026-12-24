@@ -64,15 +64,15 @@ fn live<'a>(e: &Engine, net: &'a PvNet) -> Live<'a> {
 fn live_root(l: &Live) -> Root { l.root().map(|l| l.iter().map(|a| (a.0, a.1)).collect()) }
 
 /// A search in the forest, with what the live one has around its loop. `lead`: shots ahead of a moving target come at 256 lines, 512 and so on.
-struct Search<'a> { e: &'a Engine, offers: Offers, lead: bool, tree: Tree }
+struct Search<'a> { e: &'a Engine, net: &'a PvNet, offers: Offers, lead: bool, tree: Tree }
 impl<'a> Search<'a> {
     /// The root as `lines` has it: its lists with their shares, and its value.
-    fn new(e: &'a Engine, mind: &Arc<Mind>, stream: usize, net: &PvNet, offers: &Offers, lead: bool, s: &State) -> Search<'a> {
+    fn new(e: &'a Engine, mind: &Arc<Mind>, stream: usize, net: &'a PvNet, offers: &Offers, lead: bool, s: &State) -> Search<'a> {
         let mut l = live(e, net);
         l.plant(0, s, offers).unwrap();
         let acts = l.root_lists().map(told);
         let tree = mind.plot(stream).plant(s, GAims::new(&[[None; 3]; 2], [offers.bits(); 2]), l.at(0).v, [&acts[0], &acts[1]], 1000).unwrap();
-        Search { e, offers: *offers, lead, tree }
+        Search { e, net, offers: *offers, lead, tree }
     }
     fn lists(&self) -> [Vec<Act>; 2] { self.tree.root().3.map(|l| l.iter().map(|a| Act::of(a.code, a.prior, a.n, a.w)).collect()) }
     fn edit(&mut self, change: impl FnOnce(&mut [Vec<Act>; 2])) {
@@ -89,8 +89,8 @@ impl<'a> Search<'a> {
             let n = self.tree.root().0;
             if self.lead && n >= LEAD_AT && (led == 0 || n >= 2 * led) {
                 led = n;
-                let (e, offers) = (self.e, self.offers);
-                self.edit(|l| lead_turns(e, None, &offers, s, l, &mut onward));
+                let (e, net, offers) = (self.e, self.net, self.offers);
+                self.edit(|l| lead_turns(e, net, &offers, s, l, &mut onward));
             }
             if n >= stop { break; }
             let next = if !self.lead { stop } else if led == 0 { LEAD_AT } else { 2 * led };
@@ -144,7 +144,7 @@ fn the_same_lines(map: &str) {
         theirs.iter_mut().for_each(|l| l.plant(0, &s, &offers).unwrap());
         let mut ours = Search::new(&e, &mind, i, &net, &offers, true, &s);
         for tick in 0..2 {
-            for l in &mut theirs { assert_eq!(l.run(lines, None, 1, Some(&Lead { e: &e, offers: &offers, root: &s, net: None })), Ok(lines)); }
+            for l in &mut theirs { assert_eq!(l.run(lines, None, 1, Some(&Lead { e: &e, offers: &offers, root: &s, net: &net })), Ok(lines)); }
             let had = ours.tree.root().0;
             ours.run(&s, lines);
             assert_eq!(ours.tree.root().0, had + lines, "{map} position {i} tick {tick}");
@@ -187,7 +187,7 @@ fn pairs_get_their_lines(map: &str) {
     let (mut n, mut off, mut yard) = (0, 0.0, 0.0);
     for (i, s) in positions(&e, 0..4, 10).into_iter().enumerate() {
         let mut theirs = [live(&e, &net), live(&e, &near)];
-        let lead = Lead { e: &e, offers: &offers, root: &s, net: None };
+        let lead = Lead { e: &e, offers: &offers, root: &s, net: &net };
         for l in &mut theirs {
             l.plant(0, &s, &offers).unwrap();
             assert_eq!(l.run(lines, None, 1, Some(&lead)), Ok(lines));

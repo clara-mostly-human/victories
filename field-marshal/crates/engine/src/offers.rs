@@ -120,8 +120,8 @@ pub fn widen(acts: &mut [Vec<Act>; 2], wide: f32) {
 
 /// Shots ahead of a moving target, for a root whose lists have lines: the most searched shots of each fighter at the other get copies at the tiles the other can be
 /// on after its own turn, with the shares of its lines that go there. Out of sight the most searched steps get such shots, past corners and off a wall, also where
-/// no line reaches the tile the other stands on now. `net`: with the network's word for where the other goes on, those have their shares by their odds to hit.
-pub fn lead_turns(e: &Engine, net: Option<&PvNet>, offers: &Offers, root: &State, acts: &mut [Vec<Act>; 2], onward: &mut Onward) {
+/// no line reaches the tile the other stands on now, each with a share by its odds to hit: `net` says where the other goes on.
+pub fn lead_turns(e: &Engine, net: &PvNet, offers: &Offers, root: &State, acts: &mut [Vec<Act>; 2], onward: &mut Onward) {
     let Some(shot) = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })) else { return };
     let speed = match e.rules.attacks[shot].kind {
         AttackKind::Projectile { speed, bounces, .. } if bounces > 0 => speed,
@@ -165,7 +165,7 @@ pub fn lead_turns(e: &Engine, net: Option<&PvNet>, offers: &Offers, root: &State
             });
         }
         shots.truncate(LEAD_SHOTS);
-        let steps: Vec<RawTurn> = if dark && net.is_some() { shots.iter().map(|&i| RawTurn { attack: AttackIn::None, ..acts[x][i].turn() }).collect() } else { Vec::new() };
+        let steps: Vec<RawTurn> = if dark { shots.iter().map(|&i| RawTurn { attack: AttackIn::None, ..acts[x][i].turn() }).collect() } else { Vec::new() };
         // the tiles the other fighter can be on after its move, each with the share of its lines that went there
         let mut aims: Vec<([i32; 2], f32)> = vec![(at, 0.0)];
         let theirs = &acts[o];
@@ -239,7 +239,7 @@ pub fn lead_turns(e: &Engine, net: Option<&PvNet>, offers: &Offers, root: &State
                 added = true;
             }
         }
-        if let (false, Some(net)) = (steps.is_empty(), net) {
+        if !steps.is_empty() {
             by_odds(e, net, offers.even_root, root, x, shot, &steps, &mut acts[x], onward);
             added = true;
         }

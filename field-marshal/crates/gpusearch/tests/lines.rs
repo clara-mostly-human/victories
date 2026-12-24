@@ -45,7 +45,7 @@ fn same_game(map: &str, offers: Offers, lead: bool) {
         // (in two parts, so that the second goes on from a tree at rest)
         for part in [300, 900] {
             one.run(part, lead);
-            let ahead = Lead { e: &e, offers: &offers, root: &s, net: None };
+            let ahead = Lead { e: &e, offers: &offers, root: &s, net: &net };
             assert_eq!(many.run(part, None, 2, lead.then_some(&ahead)), Ok(part));
             alike(&one, &many, &format!("{map} tick {t}"));
         }
@@ -149,7 +149,7 @@ fn game(map: &str, store: u32) -> (u32, Vec<(f32, Root)>) {
     let mut ticks = Vec::new();
     l.plant(0, &s, &offers).unwrap();
     for t in 0..14 {
-        assert_eq!(l.run(3000, None, 2, Some(&Lead { e: &e, offers: &offers, root: &s, net: None })), Ok(3000));
+        assert_eq!(l.run(3000, None, 2, Some(&Lead { e: &e, offers: &offers, root: &s, net: &net })), Ok(3000));
         adds_up(&l);
         let root = l.root();
         // the pairs of the two likeliest turns of each

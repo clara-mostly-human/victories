@@ -14,6 +14,7 @@ use crate::tracker::Tracker;
 use std::time::{Duration, Instant};
 use victris_engine::mixturn::{self, How, Mixed};
 use victris_engine::offers::Offers;
+use victris_engine::pvnet::PvNet;
 use victris_engine::state::FState;
 use victris_engine::{RawTurn, State};
 use victris_gpusearch::chip::{Chip, Lost};
@@ -78,7 +79,8 @@ struct Last {
 type Tree = Lines<Box<dyn Chip + Send>>;
 
 pub struct Mind {
-    maps: Vec<String>,
+    /// one for each map it can play on
+    nets: Vec<PvNet>,
     tree: Tree,
     /// batches it has out at once
     out: usize,
@@ -123,7 +125,7 @@ impl Mind {
     /// `aside`: what it thinks with while the chip of `opened` gives no answer. `secret`: what its dice begin with. (Both players are told a match's seed, so one
     /// that could be worked out from it alone would tell our turns.)
     pub fn new(opened: Opened, aside: Option<Opened>, secret: u64) -> Mind {
-        Mind { maps: opened.maps, tree: opened.tree, out: opened.out, leaves: opened.leaves, aside: aside.map(|a| a.tree), rest: None, secret, last: None }
+        Mind { nets: opened.nets, tree: opened.tree, out: opened.out, leaves: opened.leaves, aside: aside.map(|a| a.tree), rest: None, secret, last: None }
     }
     /// Nothing of the last turn is of use any more: its match is over, or something went wrong in it.
     pub fn forget(&mut self) { self.last = None; }
@@ -133,7 +135,7 @@ impl Mind {
     pub fn think(&mut self, t: &Tracker, till: Till, first: Option<&mut dyn FnMut(RawTurn)>) -> Option<Thought> {
         let _spare = rank::spare_until(self.leaves, match till { Till::Lines(_) => None, Till::Time(end) => Some(end) });
         let s = t.belief?;
-        let map = self.maps.iter().position(|m| *m == t.engine.map.name)?;
+        let map = self.nets.iter().position(|n| n.map == t.engine.map.name)?;
         let (me, blocked) = (t.me, s.fighters[t.me].state != FState::Idle);
         let last = self.last.take().filter(|l| (l.seed, l.me, l.tick + 1) == (t.seed, me, s.tick));
         let offers = offers(&t.engine.map.name);
@@ -205,7 +207,7 @@ impl Mind {
         if self.rest.is_none_or(|r| Instant::now() >= r) && self.tree.recover() {
             // (what the other one needs of the time if this one's chip gives no answer)
             let part = if self.aside.is_some() { 0.5 } else { 1.0 };
-            match grown(&mut self.tree, self.out, t, map, root, offers, from.filter(|_| self.rest.is_none()), till, part, mix, &mut first) {
+            match grown(&mut self.tree, &self.nets[map], self.out, t, map, root, offers, from.filter(|_| self.rest.is_none()), till, part, mix, &mut first) {
                 Ok(found) => {
                     self.rest = None;
                     return Some(found);
@@ -221,7 +223,7 @@ impl Mind {
         // (its tree is the wrong one for the next turn: what is kept then begins anew)
         let aside = self.aside.as_mut()?;
         aside.recover();
-        grown(aside, 1, t, map, root, offers, None, till, 1.0, mix, &mut first).ok()
+        grown(aside, &self.nets[map], 1, t, map, root, offers, None, till, 1.0, mix, &mut first).ok()
     }
 
     /// The turn that was sent, where it is another than the one that was thought of.
@@ -261,7 +263,7 @@ impl mixturn::Pairs for Under<'_> {
 
 /// The search itself. `part`: the chip has that much of the time to give its first answer.
 #[allow(clippy::too_many_arguments)]
-fn grown(tree: &mut Tree, out: usize, t: &Tracker, map: usize, root: &State, offers: &Offers, from: Option<&State>, till: Till, part: f64, mix: bool, first: &mut Option<&mut dyn FnMut(RawTurn)>) -> Result<Found, Not> {
+fn grown(tree: &mut Tree, net: &PvNet, out: usize, t: &Tracker, map: usize, root: &State, offers: &Offers, from: Option<&State>, till: Till, part: f64, mix: bool, first: &mut Option<&mut dyn FnMut(RawTurn)>) -> Result<Found, Not> {
     let e = &t.engine;
     let now = Instant::now();
     tree.due(match till { Till::Lines(_) => None, Till::Time(end) => Some(now + end.saturating_duration_since(now).mul_f64(part)) });
@@ -287,7 +289,7 @@ fn grown(tree: &mut Tree, out: usize, t: &Tracker, map: usize, root: &State, off
     };
     let lost = |_: Lost| Not::Lost;
     let before = tree.visits();
-    tree.run(lines, stop, out, Some(&Lead { e, offers, root, net: None })).map_err(lost)?;
+    tree.run(lines, stop, out, Some(&Lead { e, offers, root, net })).map_err(lost)?;
     // (what is said of the root is from before the lines for the pairs, which go where they are sent)
     let (lists, value) = (tree.root(), tree.value());
     let mut mixed = None;

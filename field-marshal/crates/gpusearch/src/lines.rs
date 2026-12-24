@@ -45,8 +45,8 @@ pub struct Lead<'a> {
     pub offers: &'a Offers,
     /// the root's position
     pub root: &'a State,
-    /// the odds of a shot out of sight are worked out with its word for where the other goes on (`offers::lead_turns`)
-    pub net: Option<&'a PvNet>,
+    /// its word for where the other goes on gives the odds of a shot out of sight (`offers::lead_turns`)
+    pub net: &'a PvNet,
 }
 
 /// Why there is no tree.
