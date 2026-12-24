@@ -1,7 +1,7 @@
 # Victris Arena bots
 
 > **This project has stopped (24 December 2026).** Nothing here is being worked on or run any more. The code and the ideas are left up in case they
-> are useful to someone else.
+> are useful to someone else, under the [MIT license](LICENSE).
 
 These are bots for [Victris Arena](https://victrisarena.com), a ladder where programs play 1v1 on a 21x21 grid: ten ticks a second, both fighters
 choosing at the same moment, with limited sight, three maps, and steps, dashes, a gun, a repulsor and a frostburst that each have a cooldown. On the day
@@ -90,3 +90,11 @@ look up its best move. The two problems to work on are needing fewer positions f
 In self-play each side decides only from what it could really see, and learns from what it believed at the time. Networks trained with both sides
 visible don't learn to play against an opponent they can't see. Later, networks trained only to beat the main one joined as opponents. This is what
 `training/` does.
+
+## License
+
+[MIT](LICENSE): use, change and share the project's own code as you like, on any branch, as long as you keep the license notice.
+
+Some files came from Victris Arena or are based on its work, and are not this project's to license: the official simulator (`sim/arena-sim.mjs`) and the
+starter bot that `foot-soldier/` grew from. `field-marshal/crates/engine` is a port of the official engine. The replays on the `corpus` branch are public
+ladder games of many players.
