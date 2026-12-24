@@ -7,8 +7,9 @@
 // is found by its number and a child by its pair of numbers. Nothing is searched for and there is no table beside the tree.
 //
 // The picking rule: each fighter by itself takes the turn with the best result so far plus a pull towards turns that the network likes and that few lines took.
-// Lines that wait for an answer count as the average of what they went through. A position where half the lines wait stops the next ones, which keep their
-// visits until the next answers and then take them back. (A known fault: the replies that most lines want at once end up with too few of them.) Up to
+// Lines that wait for an answer count as the average of what they went through. A line that finds no room, at a position whose answer is still out or where half
+// the lines wait, stops, and after the next answers it ends with what that position is worth then: if it were given up, the turns that end the game at once, which
+// always have room, would be all that is left to choose from. Up to
 // `TOGETHER` lines go down as one, one for every `HEAVY` that a position and both turns have had: where that many have been, a few that start together
 // take the same turns anyway, or nearly so. With one line at a time it is the plain search of `victris_engine::plain`, line for line (`tests/lines.rs`).
 #pragma once
@@ -39,7 +40,7 @@ constexpr uint TOGETHER = 8;
 constexpr uint HEAVY = 128;
 constexpr uint DEPTH = 80;         // turns; a line ends there
 constexpr uint WALKERS = 6;        // lines on their way down at once: while one waits for memory the others go on
-constexpr uint TIRED = 256;        // lines stopped in a row until none begins any more before the next answers
+constexpr uint TIRED = 1024;       // lines stopped in a row until none begins any more before the next answers (with 16 the core waited for the chip half of the time)
 constexpr uint FIRST_KIDS = 8;
 constexpr uint MOST_SIZE = 6;      // a block of size s has room for FIRST_TURNS << s turns a side, 256 at most
 constexpr uint SMALL_LINES = 65000;  // (a small block counts in 16 bits)
@@ -128,9 +129,9 @@ struct Tree {
     std::vector<std::array<uint, 2>> list; // and where its lists of turns begin
     uint count, answered;                // positions there are; whose answers came
     uint part, tops[PARTS];              // the length of a part of the chip's store of lists; where the last list in each ends
-    uint waiting, walking, tired, goal;
+    uint waiting, walking, held, tired, goal; // lines that wait for an answer, are on their way down, have stopped
     std::vector<Line> line;
-    std::vector<uint> idle, stopped, walk; // lines not in use; that found a position full; on their way down
+    std::vector<uint> idle, stopped, walk; // lines not in use; that found no room; on their way down
     std::vector<Wanted> wanted;
     Start start;
     uint given_by, given;                // TURN: the fighter and its turn
@@ -465,7 +466,7 @@ static uint next_reply(Tree& t, uint many) {
 }
 // a line leaves the root, if one may
 static bool begin(Tree& t) {
-    uint many = t.alone ? 1 : std::max(std::min(TOGETHER, block(t, t.root)->n / HEAVY), 1u), on = t.waiting + t.walking;
+    uint many = t.alone ? 1 : std::max(std::min(TOGETHER, block(t, t.root)->n / HEAVY), 1u), on = t.waiting + t.walking, all = t.told.lines + on + t.held;
     size_t kept = t.walking - t.walk.size();  // (room for the lines that go down as part of another one)
     if (t.start == Start::PAIRS) {
         // (one at a time from the root on, so that each knows which pair the one before it took)
@@ -474,8 +475,8 @@ static bool begin(Tree& t) {
         if (next_pair(t) == NONE) return false;
         many = 1;
     }
-    if (on + many > t.rules.waiting || t.told.lines + on + many > t.goal || t.idle.size() < kept + many) many = 1;
-    if (on >= t.rules.waiting || t.tired >= TIRED || t.idle.size() <= kept || t.told.lines + on >= t.goal) return false;
+    if (on + many > t.rules.waiting || all + many > t.goal || t.idle.size() < kept + many) many = 1;
+    if (on >= t.rules.waiting || t.tired >= TIRED || t.idle.size() <= kept || all >= t.goal) return false;
     uint slot = t.idle.back();
     t.idle.pop_back();
     Line& l = t.line[slot];
@@ -555,13 +556,17 @@ template <bool LARGE> static inline End take(Tree& t, uint slot, Block* d, uint 
     // (without room for a larger block its further turns wait until the store was moved together)
     if (outgrown(d) && t.top + units_of(d->size + 1u) <= t.room) grow(t, l.at, d->size + 1u);
     if (kid == NULL) {
-        if (full(t)) return STOPPED;
+        if (full(t)) {
+            l.at = NONE;
+            return STOPPED;
+        }
         add_position(t, l.step[len].at, i, j, slot);
         return WAITS;
     }
     uint at = to & KID_AT;
     if (!leads) {
         // its answer is not there, or the game is over there
+        l.at = at;
         const Block* k = block(t, at);
         if (k->result == 0) return STOPPED;
         v = k->v;
@@ -597,7 +602,10 @@ static inline End step_on(Tree& t, uint slot, float& v) {
     bool root = l.at == t.root;
     if (root && t.start == Start::PAIRS) {
         uint pair = next_pair(t);
-        if (pair == NONE) return STOPPED;
+        if (pair == NONE) {
+            l.at = NONE;
+            return STOPPED;
+        }
         i = pair >> 16;
         j = pair & 0xffff;
     } else if (root && t.start == Start::TURN) {
@@ -622,18 +630,18 @@ static inline void count(Tree& t, Line& l, float v, uint waited) {
     for (uint k = l.len; k-- > 0;) {
         Step& s = l.step[k];
         Block* d = block(t, s.at = now_at(t, s.at));
-        count_as(t, d, s, v, -v, 1.0f);
+        count_as(t, d, s, v, -v, (float)l.many);
         d->weave -= (ushort)waited;
     }
-    t.told.lines++;
+    t.told.lines += l.many;
     t.told.deep = std::max(t.told.deep, l.len);
 }
 static void end(Tree& t, uint slot, End how, float v) {
     Line& l = t.line[slot];
     if (how == STOPPED) {
-        // (it keeps its visits until the next answers, so that the next lines look elsewhere)
         t.told.stopped++;
         t.tired++;
+        t.held += l.many;
         t.stopped.push_back(slot);
         return;
     }
@@ -672,27 +680,40 @@ static int walk(Tree& t, int lines) {
     }
     return ended;
 }
-// the lines that were stopped take their visits back
-static void unstop(Tree& t) {
+// a line that never was: its visits are taken back
+static void forget(Tree& t, Line& l) {
+    for (uint k = 0; k < l.len; k++) {
+        Step& s = l.step[k];
+        Block* d = block(t, s.at = now_at(t, s.at));
+        count_as(t, d, s, 0.0f, 0.0f, (float)l.many);
+        d->n -= l.many;
+        if (d->size == 0) {
+            d->lines[0][s.turn[0]] -= (ushort)l.many;
+            d->lines[1][s.turn[1]] -= (ushort)l.many;
+        } else {
+            Turns o = turns_of(d);
+            o.lines[s.turn[0]] -= l.many;
+            o.lines[o.room + s.turn[1]] -= l.many;
+        }
+    }
+}
+// The lines that found no room end with what the position is worth where they stopped. Those whose answer is still out go on waiting, but for the
+// `last` time: there is none to come. (Where the store was full, or no pair was left, there is no position to ask.)
+static void end_stopped(Tree& t, bool last) {
+    size_t left = 0;
     for (uint slot : t.stopped) {
         Line& l = t.line[slot];
-        for (uint k = 0; k < l.len; k++) {
-            Step& s = l.step[k];
-            Block* d = block(t, s.at = now_at(t, s.at));
-            count_as(t, d, s, 0.0f, 0.0f, (float)l.many);
-            d->n -= l.many;
-            if (d->size == 0) {
-                d->lines[0][s.turn[0]] -= (ushort)l.many;
-                d->lines[1][s.turn[1]] -= (ushort)l.many;
-            } else {
-                Turns o = turns_of(d);
-                o.lines[s.turn[0]] -= l.many;
-                o.lines[o.room + s.turn[1]] -= l.many;
-            }
+        const Block* d = l.at == NONE ? NULL : block(t, l.at = now_at(t, l.at));
+        if (d != NULL && d->state == AWAY && !last) {
+            t.stopped[left++] = slot;
+            continue;
         }
+        if (d == NULL || d->state == AWAY) forget(t, l);
+        else count(t, l, d->result != 0 ? d->v : (d->w + d->v) / (float)(d->n + 1), 0);
+        t.held -= l.many;
         t.idle.push_back(slot);
     }
-    t.stopped.clear();
+    t.stopped.resize(left);
     t.tired = 0;
 }
 
@@ -875,7 +896,6 @@ static bool keep(Tree& t, uint most, int x, uint turn) {
 // The answers of a batch, `wanted` as it was handed over. They may come in two parts: first the values, which is all that the waiting lines need, then the
 // lists of turns. Between the two no line goes on from there. false: an answer cannot be true, and the tree is of no more use than for a look at its root.
 static bool settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool values, bool lists) {
-    unstop(t);
     if (lists) t.answered += n;
     for (uint i = 0; i < n; i++) {
         // (which lines end here and where they went is known: their memory is asked for a few answers ahead)
@@ -934,6 +954,7 @@ static bool settle(Tree& t, const GAsk* asks, const GGot* got, uint n, bool valu
             *kid_of(block(t, d->up = now_at(t, d->up)), d->tag & 0xffff, d->tag >> 16) &= ~KID_SHUT;
         }
     }
+    end_stopped(t, false);
     return true;
 }
 // The next batch, at most `most` positions. Returns how many.
@@ -953,7 +974,7 @@ static uint batch(Tree& t, GAsk* out, uint most) {
 // A new tree: the first position is the chip's number 0, and its answer is the first thing wanted.
 static void plant(Tree& t) {
     t.top = 1;  // (0 says "nothing")
-    t.count = t.answered = t.waiting = t.walking = t.tired = 0;
+    t.count = t.answered = t.waiting = t.walking = t.held = t.tired = 0;
     for (uint p = 0; p < PARTS; p++) t.tops[p] = p == 0 ? LIST0 : p * t.part;
     t.walk.clear();
     t.stopped.clear();

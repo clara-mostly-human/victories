@@ -63,8 +63,8 @@ impl From<Lost> for Not {
     fn from(_: Lost) -> Not { Not::Lost }
 }
 
-/// What a search did since its tree was planted: lines, those that had their result at once, walks (a line may be sent down more
-/// than once), stops at a full position, positions asked for, the longest line, positions that did not fit.
+/// What a search did since its tree was planted: lines, those that had their result at once, walks down the tree, lines that found no room and ended with what the position there was worth,
+/// positions asked for, the longest line, positions that did not fit.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Told {
@@ -83,7 +83,7 @@ extern "C" {
     fn gs_lines_plant(t: *mut c_void);
     fn gs_lines_walk(t: *mut c_void, many: i32) -> i32;
     fn gs_lines_finish(t: *mut c_void);
-    fn gs_lines_unstop(t: *mut c_void);
+    fn gs_lines_end(t: *mut c_void);
     fn gs_lines_goal(t: *mut c_void, goal: u32);
     fn gs_lines_wanted(t: *const c_void) -> u32;
     fn gs_lines_batch(t: *mut c_void, out: *mut GAsk, most: u32) -> u32;
@@ -406,7 +406,7 @@ impl<C: Chip> Lines<C> {
             }
             if !self.hand_over() { break; }
         }
-        unsafe { gs_lines_unstop(self.tree) };
+        unsafe { gs_lines_end(self.tree) };
         self.open = false;
         Ok(true)
     }

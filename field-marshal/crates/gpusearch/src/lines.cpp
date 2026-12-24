@@ -17,7 +17,8 @@ void gs_lines_finish(Tree* t) {
     while (!t->walk.empty()) lines::walk(*t, 1);
     t->rules.waiting = most;
 }
-void gs_lines_unstop(Tree* t) { lines::unstop(*t); }
+// after the last answers: no line waits any more
+void gs_lines_end(Tree* t) { lines::end_stopped(*t, true); }
 // no more than so many lines, counted from the planting
 void gs_lines_goal(Tree* t, unsigned goal) { t->goal = goal; }
 unsigned gs_lines_wanted(const Tree* t) { return (unsigned)t->wanted.size(); }

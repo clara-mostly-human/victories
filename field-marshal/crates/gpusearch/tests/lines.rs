@@ -8,7 +8,7 @@ use victris_engine::offers::Offers;
 use victris_engine::plain::{self, Plain};
 use victris_engine::pvnet::PvNet;
 use victris_engine::state::Since;
-use victris_engine::{Engine, State};
+use victris_engine::{Engine, Fighter, State};
 use victris_gpusearch::chip::{Chip, GAct, GAsk, GGot, Lost, Room, Slow, SLOTS};
 use victris_gpusearch::lines::{At, Lead, Lines, Not, Rules};
 use victris_gpusearch::{GAims, GPos, Tables};
@@ -107,6 +107,30 @@ fn many_lines_at_once_go_where_single_ones_go() {
     }
     println!("on average {:.4}, {:.1}%", worth / n, 100.0 * off / n as f64);
     assert!(worth / n < 0.01 && off / (n as f64) < 0.2, "{} {}", worth / n, off / n as f64);
+}
+
+/// What a position is worth does not hang on how many lines are under way. Here either fighter can kill the other at once (a real turn on pillars that was lost: the bot was 99% sure to win and
+/// died). Solved as a table of all 1,224 pairs of turns, each played by the engine and searched by 200 lines one after the other, it is worth .36 to fighter 0 for this network. A search that
+/// gives up the lines that find no room says .54 with 256 lines under way and .67 with 2,048: the pairs that end the game at once always have room, and one of them, our death, got no line at all.
+#[test]
+fn it_sees_a_death_however_many_lines_are_under_way() {
+    let (e, net) = (Engine::shipped("pillars-21"), net("pillars-21"));
+    let mut s = State { tick: 262, since: Since::NOBODY, zone_radius: 9, ..e.new_match(3) };
+    for (pad, tick) in s.pads.iter_mut().zip([312, 291, 445, 439]) { (pad.available, pad.respawn_tick) = (false, tick); }
+    let fighter = |f: &Fighter, pos, hp, cd_move, cd_attack, power_until| Fighter { pos, hp, cd_move, cd_attack, power_until, ..*f };
+    s.fighters[0] = fighter(&s.fighters[0], [10, 12], 7, 0, [0; 4], 288);
+    s.fighters[1] = fighter(&s.fighters[1], [8, 10], 12, 1, [5, 5, 0, 0], 294);
+    let said = [1, 16, 256, 2048].map(|waiting| {
+        let mut l = lines(&net, &e, waiting, 200_000, false);
+        l.plant(0, &s, &Offers::default()).unwrap();
+        assert_eq!(l.run(60_000, None, 2, None), Ok(60_000));
+        adds_up(&l);
+        // (all that began have counted)
+        assert_eq!((l.told().lines, l.told().walks), (60_000, 60_000));
+        l.value()
+    });
+    println!("worth with 1, 16, 256 and 2,048 lines at once: {said:.3?}");
+    assert!(said.iter().all(|v| (0.15..0.46).contains(v)), "{said:?}");
 }
 
 /// The same position with the two fighters in each other's place.
