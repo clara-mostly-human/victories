@@ -29,6 +29,8 @@ extern "C" {
     pub(crate) fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
     fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
     pub(crate) fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
+    #[cfg(test)]
+    fn gm_mute(g: *mut c_void, place: i32);
     fn gm_why(g: *mut c_void, did: u32, of: u32);
     pub(crate) fn gm_anew(g: *mut c_void) -> i32;
     pub(crate) fn gm_out(g: *mut c_void) -> i32;
@@ -543,14 +545,16 @@ impl Chip for Metal {
         if state == 1 && wait <= 0.0 { return Ok(false); }
         let (from, patience) = (Instant::now(), patience());
         while state == 1 {
+            // (the clock first, then the look: another program may hold this thread up at any point, and what came meanwhile is not lost)
             let t = from.elapsed().as_secs_f64();
+            state = unsafe { gm_nine_state(self.nine, place) };
+            if state != 1 { break; }
             if t >= patience {
                 eprintln!("gpu search: no values in {:.0} ms", t * 1e3);
                 return Err(Lost);
             }
             if t >= wait { break; }
             std::hint::spin_loop();
-            state = unsafe { gm_nine_state(self.nine, place) };
         }
         if state < 0 {
             eprintln!("gpu search: the Neural Engine failed; from now on the GPU runs the network");
@@ -635,5 +639,29 @@ impl Chip for Metal {
             k.fill(GKnown::default());
         }
         all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::PATIENT;
+    use victris_engine::Engine;
+
+    /// Metal says of a batch that it is done, but its event never does: the search takes its answers, and the next batch goes as always.
+    #[test]
+    fn a_batch_that_is_done_is_not_lost_when_nobody_says_so() {
+        let (net, e) = (PvNet::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/pv/columns-21.json")).unwrap().widened(), Engine::shipped("columns-21"));
+        let mut m = match Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &FlowHow { armed: 0, ..FlowHow::with_room(20_000) }, 64, false) {
+            Ok(m) => m,
+            Err(why) => return println!("nothing to check on this machine: {why}"),
+        };
+        m.tree().1[0] = m.tables().pack(&e.new_match(3)).unwrap();
+        for (id, mute) in [(1, false), (2, true), (3, false), (4, true)] {
+            m.asks(0)[0] = GAsk { id, from: 0, code: [0; 2] };
+            m.start(0, 1);
+            if mute { unsafe { gm_mute(m.maps[0].g.0, 0) }; }
+            assert_eq!(m.done(0, PATIENT), Ok(true), "batch {id}");
+        }
     }
 }

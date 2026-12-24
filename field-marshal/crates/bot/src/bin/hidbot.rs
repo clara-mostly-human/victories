@@ -275,9 +275,7 @@ fn blind(r: &Replay, boards: &[State], i: usize, open: &[usize], every: usize, i
             }
         }
     }
-    let mut t = Tracker::for_engine(r.engine.clone(), i, r.seed);
-    (t.shot_origin, t.heard_shot, t.unseen_deeds, t.healing) = (pb.track_shot_origin, pb.track_heard_shot, pb.track_unseen, pb.track_healing);
-    t.dark = marshal::dark::begin(pb, &r.engine);
+    let mut t = Tracker::for_engine(r.engine.clone(), i, r.seed).with(pb);
     let (guns, Some(d)) = (weapons(&r.engine), t.dark.as_ref()) else { return String::new() };
     let stood = |k: usize| -> Vec<(P, [u8; 3])> { boards[k + 1..].iter().take(5).map(|b| (b.fighters[i].pos, waits(b, i, &guns).0[..3].try_into().unwrap())).collect() };
     // (a hit counts in the turn from which on it could not be helped: that is what the picture gives the price of)
@@ -356,9 +354,7 @@ fn main() {
                 }
                 let mut out = String::new();
                 for (name, pb) in &books {
-                    let mut t = Tracker::for_engine(r.engine.clone(), i, r.seed);
-                    (t.shot_origin, t.heard_shot, t.unseen_deeds, t.healing) = (pb.track_shot_origin, pb.track_heard_shot, pb.track_unseen, pb.track_healing);
-                    t.dark = marshal::dark::begin(pb, &r.engine);
+                    let t = Tracker::for_engine(r.engine.clone(), i, r.seed).with(pb);
                     let mut now = Now { s: boards[0], t, prev: None, events: Vec::new() };
                     let mut past = Vec::new();
                     let mut since = 0;

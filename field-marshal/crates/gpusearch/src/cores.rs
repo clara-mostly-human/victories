@@ -487,20 +487,26 @@ impl Cores {
         let least = || if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
         let patience = || if ends { f64::INFINITY } else { self.hasty.unwrap_or(0.0).max(least()) };
         if self.is_silent() { return silence(wait, patience()); }
-        let state = || self.work.place[slot].state.load(Acquire);
+        let state = || {
+            let far = self.work.place[slot].state.load(Acquire);
+            #[cfg(test)]
+            tests::looked();
+            far
+        };
         let mut now = state();
         // (the core looks after every few lines, and the clock would cost it more than the look)
         if now < far && wait > 0.0 {
             let (from, patience) = (Instant::now(), patience());
-            while now < far {
+            loop {
+                // The clock first, then the look: another program may hold this thread up at any point, and what came meanwhile is not lost.
                 let t = from.elapsed().as_secs_f64();
-                if t >= patience {
-                    rank::say(format!("gpu search: no answer of the slow cores and the Neural Engine in {:.0} ms", t * 1e3));
-                    return Err(Lost);
-                }
-                if t >= wait { break; }
-                if !self.work.one(false) { std::hint::spin_loop(); }
                 now = state();
+                if now >= far || t >= wait.min(patience) { break; }
+                if !self.work.one(false) { std::hint::spin_loop(); }
+            }
+            if now < far && wait >= patience {
+                rank::say(format!("gpu search: no answer of the slow cores and the Neural Engine in {:.0} ms", from.elapsed().as_secs_f64() * 1e3));
+                return Err(Lost);
             }
         }
         if now == FAILED {
@@ -646,6 +652,11 @@ mod tests {
     pub(super) fn held() {
         if HELD.fetch_update(Relaxed, Relaxed, |k| k.checked_sub(1)) == Ok(1) { std::thread::sleep(Duration::from_millis(100)); }
     }
+    /// The search's thread stands still for 100 ms after so many more looks at how far a batch is. 0: it does not.
+    static LOOKS: AtomicU32 = AtomicU32::new(0);
+    pub(super) fn looked() {
+        if LOOKS.fetch_update(Relaxed, Relaxed, |k| k.checked_sub(1)) == Ok(1) { std::thread::sleep(Duration::from_millis(100)); }
+    }
     /// One test at a time.
     static TURN: Mutex<()> = Mutex::new(());
 
@@ -700,5 +711,18 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         assert!(c.back());
         assert_eq!(c.work.place[0].state.load(Relaxed), VALUED, "its lists were made after all");
+    }
+
+    /// The search's own thread is held up right after a look, for longer than a batch may take, and the batch is there when it goes on.
+    #[test]
+    fn a_batch_that_came_while_the_search_was_held_up_is_not_lost() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = cores(1);
+        for look in [1, 2] {
+            LATE.store(20, Relaxed);
+            ask(&mut c, 0, 1 + look, 1);
+            LOOKS.store(look, Relaxed);
+            assert_eq!(c.done(0, PATIENT), Ok(true), "held up after look {look}");
+        }
     }
 }
