@@ -17,6 +17,7 @@ pub mod corenet;
 pub mod cores;
 pub mod flow;
 pub mod game;
+pub mod lines;
 pub mod many;
 pub mod notes;
 pub mod rank;
