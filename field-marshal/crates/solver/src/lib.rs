@@ -244,6 +244,54 @@ pub fn count(c: &Crossing, e: &Engine, s: &State, x: usize, table: &[f32]) -> Ve
     (0..GOS).filter(|g| habits::may(e, s, x, *g)).map(one).collect()
 }
 
+/// A weapon used with one of our moves.
+pub struct Aim {
+    pub weapon: usize,
+    /// the tile aimed at; the push has none
+    pub at: Option<[i32; 2]>,
+    /// the hp it takes from each of the things the other can do: its moves this turn, or for the frost burst the places it can be in when that goes off
+    pub hits: Vec<i32>,
+}
+
+/// What the push and the frost burst of fighter `x` hit when used with move `go`, whichever of them is ready. (Not the gun, which has a flight of its own.)
+pub fn aims(c: &Crossing, e: &Engine, s: &State, x: usize, go: usize) -> Vec<Aim> {
+    let (m, [_, push, frost]) = (c.m, weapons(e));
+    let theirs: Vec<usize> = (0..GOS).filter(|g| habits::may(e, s, 1 - x, *g)).collect();
+    let after = |attack: AttackIn, h: usize| {
+        let (mut n, mut t) = (*s, [RawTurn::IDLE; 2]);
+        (t[x], t[1 - x]) = (RawTurn { attack, ..turn_of(go) }, turn_of(h));
+        e.step(&mut n, &t);
+        n
+    };
+    let mut out = Vec::new();
+    if s.fighters[x].cd_attack[push] == 0 {
+        let attack = AttackIn::Named { attack: push as u8, target: TargetIn::Missing };
+        let hits = theirs.iter().map(|h| after(AttackIn::None, *h).fighters[1 - x].hp - after(attack, *h).fighters[1 - x].hp).collect();
+        out.push(Aim { weapon: push, at: None, hits });
+    }
+    if s.fighters[x].cd_attack[frost] == 0 {
+        let all = parallel(m.tiles.len(), |k| {
+            let at = m.tile(m.tiles[k]);
+            let mut places = std::collections::BTreeSet::new();
+            let mut blast = None;
+            for h in &theirs {
+                let n = after(AttackIn::Named { attack: frost as u8, target: TargetIn::Tile(at) }, *h);
+                let a = n.areas().iter().find(|a| a.owner as usize == x && a.pos == at && a.launched_tick == s.tick)?;
+                let f = c.feet_of(e, &n, [1 - x, x]);
+                let wait = f.waits.iter().position(|w| *w == wait_of(&n, 1 - x))?;
+                let turns = (a.explodes_tick - n.tick + 1) as usize;
+                places.extend(c.ahead(&f, 0, m.place(m.tile_at(n.fighters[1 - x].pos)), wait, turns).last().unwrap().list.iter().map(|p| p.0));
+                blast = Some((a.pos, a.radius, a.damage));
+            }
+            let (pos, radius, damage) = blast?;
+            let hit = |p: usize| e.map.in_blast(pos, radius, m.tile(m.tiles[p]));
+            Some(Aim { weapon: frost, at: Some(at), hits: places.iter().map(|p| if hit(*p as usize) { damage } else { 0 }).collect() })
+        });
+        out.extend(all.into_iter().flatten());
+    }
+    out
+}
+
 /// A crossing for counting alone: no habits in it.
 pub fn crossing<'a>(e: &Engine, facts: &'a victris_engine::movemap::facts::Facts, pack: &'a Pack) -> Crossing<'a> {
     Crossing::new(e, facts, pack, vec![0.0; habits::WEIGHTS])
@@ -281,6 +329,29 @@ mod tests {
             assert!(s.hidden.iter().all(|b| !can_see(&e.rules, &e.map, s.tile, *b)));
             assert!(s.slam.iter().all(|b| (0..2).all(|k| (b[k] - s.tile[k]).abs() <= e.rules.dash_distance + 1)));
         }
+    }
+
+    /// The frost burst goes off when the count says: who stands in it then loses what the count says.
+    #[test]
+    fn the_burst_hits_who_is_in_it_when_it_goes_off() {
+        let e = Engine::shipped("columns-21");
+        let (pack, _) = Pack::new(&e, "");
+        let facts = Facts::of_feet(&e);
+        let c = crossing(&e, &facts, &pack);
+        let mut s = open(&e, [true; 2]);
+        (s.fighters[0].pos, s.fighters[1].pos) = ([9, 7], [8, 9]);
+        let all = aims(&c, &e, &s, 0, 0);
+        let on = all.iter().find(|a| a.at == Some([8, 9])).unwrap();
+        let hits = on.hits.iter().filter(|h| **h > 0).count();
+        assert!(hits > 0 && hits <= 9 && on.hits.len() > 100);
+        let hp = s.fighters[1].hp;
+        let frost = AttackIn::Named { attack: weapons(&e)[2] as u8, target: TargetIn::Tile([8, 9]) };
+        e.step(&mut s, &[RawTurn { attack: frost, ..RawTurn::IDLE }, RawTurn::IDLE]);
+        let turns = s.areas()[0].explodes_tick - s.tick + 1;
+        (1..turns).for_each(|_| { e.step(&mut s, &[RawTurn::IDLE; 2]); });
+        assert_eq!(s.fighters[1].hp, hp);
+        e.step(&mut s, &[RawTurn::IDLE; 2]);
+        assert_eq!(s.fighters[1].hp, hp - on.hits.iter().max().unwrap());
     }
 
     type Seen = BTreeSet<(usize, usize, [[i32; 2]; 2], [[i32; 3]; 2])>;
