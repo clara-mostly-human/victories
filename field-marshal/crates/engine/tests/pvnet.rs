@@ -413,70 +413,6 @@ fn a_lesson_without_shares_teaches_the_value_and_leaves_the_moves_alone() {
 }
 
 #[test]
-fn weighing_compares_our_turns_against_what_is_expected_and_their_best_answer() {
-    let e = Engine::shipped("columns-21");
-    let net = random_net(17);
-    let mut s = e.new_match(5);
-    let mut weighed_ticks = 0;
-    for _ in 0..40 {
-        if s.result.is_some() {
-            break;
-        }
-        let mut search = Search::new(&e, &net, PvConfig::default());
-        search.iterate(&s, 600);
-        let before = search.root();
-        let total: u32 = before[0].iter().map(|a| a.1).sum();
-        let w = search.weigh(&s, 0, 400, 0.5);
-        assert!(!w.is_empty() && w.len() <= 8);
-        if w.len() > 1 {
-            weighed_ticks += 1;
-            // only turns the search took seriously are weighed, and no turn twice
-            for (k, a) in w.iter().enumerate() {
-                let seen = before[0].iter().find(|b| b.0 == a.turn).expect("a weighed turn is one of the root's");
-                assert!(seen.1 as u64 * 50 >= total as u64, "a turn with {} of {} visits was weighed", seen.1, total);
-                assert!(w[..k].iter().all(|b| b.turn != a.turn));
-                // what it is worth lies between its expected result and its result against their answer
-                let (lo, hi) = (a.expected.min(a.worst), a.expected.max(a.worst));
-                assert!(a.worth >= lo - 1e-4 && a.worth <= hi + 1e-4, "worth {} outside {} to {}", a.worth, lo, hi);
-                assert!((-1.0..=1.0).contains(&a.expected) && (-1.0..=1.0).contains(&a.worst));
-                // their answer is one turn, the same against every turn of ours
-                assert_eq!(a.worst_to, w[0].worst_to);
-            }
-            // the most visited turn is always among them
-            let top = before[0].iter().max_by_key(|a| a.1).unwrap().0;
-            assert!(w.iter().any(|a| a.turn == top));
-            // the turn to play is the search's own choice, unless another did better against the mix
-            // (turns with equally many visits: any of them can be its choice)
-            let most = before[0].iter().map(|a| a.1).max().unwrap();
-            let chosen = before[0].iter().any(|a| a.0 == w[0].turn && a.1 == most);
-            assert!(chosen || w[0].worth > w.iter().find(|a| a.turn == top).unwrap().worth);
-            // it spent lines, and no more than it was given
-            let after: u32 = search.root()[0].iter().map(|a| a.1).sum();
-            assert!(after > total && after <= total + 400, "{} lines spent of 400", after - total);
-            // the same search weighed again the same way gives the same turn
-            let mut again = Search::new(&e, &net, PvConfig::default());
-            again.iterate(&s, 600);
-            assert_eq!(again.weigh(&s, 0, 400, 0.5)[0].turn, w[0].turn);
-            // all trust: worth is the expected result, and no answer is looked for
-            let mut all = Search::new(&e, &net, PvConfig::default());
-            all.iterate(&s, 600);
-            assert!(all.weigh(&s, 0, 400, 1.0).iter().all(|a| (a.worth - a.expected).abs() < 1e-6 && a.worst_to == RawTurn::IDLE));
-            // none: the result against their best answer alone
-            let mut none = Search::new(&e, &net, PvConfig::default());
-            none.iterate(&s, 600);
-            let n = none.weigh(&s, 0, 400, 0.0);
-            assert!(n.iter().all(|a| (a.worth - a.worst).abs() < 1e-6));
-        }
-        let pair = [w[0].turn, search.best(1)];
-        e.step(&mut s, &pair);
-    }
-    assert!(weighed_ticks > 10, "most ticks give a choice to weigh");
-    // nothing searched: the plain answer, no lines
-    let mut empty = Search::new(&e, &net, PvConfig::default());
-    assert_eq!(empty.weigh(&e.new_match(5), 0, 100, 0.5).len(), 1);
-}
-
-#[test]
 fn threads_share_one_tree_and_leave_its_counts_whole() {
     let e = Engine::shipped("columns-21");
     let net = random_net(17);
@@ -637,11 +573,6 @@ fn a_position_no_line_was_played_on_from_is_searched_like_a_fresh_one() {
                 assert!(many.advance_to(&s, &c));
                 assert_eq!(many.iterate_threads(&c, 300, 3, None), 300);
                 assert_eq!(many.root()[0].iter().map(|a| a.1).sum::<u32>(), 300);
-                // weighing right after the move reads the root's lists too
-                let mut moved = Search::new(&e, &net, PvConfig::default());
-                moved.iterate(&s, 400);
-                assert!(moved.advance_to(&s, &c));
-                assert!(!moved.weigh(&c, 0, 100, 0.5).is_empty());
             }
         }
         // threads going on from a tree one thread made: the positions it left without lists get them
@@ -889,6 +820,136 @@ fn the_search_can_lead_its_shots_and_expects_the_other_fighter_to() {
 }
 
 #[test]
+fn the_search_can_shoot_along_any_line_and_throw_frost_beside_the_other_fighter() {
+    use victris_engine::rules::AttackKind;
+    use victris_engine::turn::{AttackIn, TargetIn};
+    let e = Engine::shipped("columns-21");
+    let net = random_net(31);
+    let kind = |want: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| want(&a.kind)).unwrap() as u8;
+    let (shot, frost) = (kind(|k| matches!(k, AttackKind::Projectile { .. })), kind(|k| matches!(k, AttackKind::Area { .. })));
+    let aim = |t: &RawTurn, with: u8| match t.attack {
+        AttackIn::Named { attack, target: TargetIn::Tile(p) } if attack == with => Some(p),
+        _ => None,
+    };
+    let (mut more_shots, mut beside, mut tried, mut on_it) = (0, 0, 0, 0);
+    for seed in 0..10 {
+        let game = random_game(&e, 700 + seed, 300);
+        let mut s = e.new_match(game.seed);
+        for (k, t) in game.ticks.iter().enumerate() {
+            if k % 5 == 3 && s.result.is_none() {
+                let run = |rays: usize, frosts: usize| {
+                    let mut search = Search::new(&e, &net, PvConfig { lead_at: 100, rays, frosts, ..Default::default() });
+                    search.iterate(&s, 500);
+                    search.root()
+                };
+                let (leads, both) = (run(0, 0), run(4, 2));
+                for x in 0..2 {
+                    let at = s.fighters[1 - x].pos;
+                    assert_eq!(both[x].iter().map(|a| a.1).sum::<u32>(), 500);
+                    // off, a frost is only thrown at the other fighter's tile
+                    assert!(leads[x].iter().all(|a| aim(&a.0, frost).is_none_or(|p| p == at)));
+                    for (i, a) in both[x].iter().enumerate() {
+                        assert!(both[x][..i].iter().all(|b| b.0 != a.0), "a turn is in the list twice");
+                        let (far_shot, side) = (aim(&a.0, shot).is_some_and(|p| p != at), aim(&a.0, frost).is_some_and(|p| p != at));
+                        if !far_shot && !side {
+                            continue;
+                        }
+                        let mut pair = [RawTurn::IDLE; 2];
+                        pair[x] = a.0;
+                        let mut after = s;
+                        e.step(&mut after, &pair);
+                        let with = if side { frost } else { shot };
+                        assert!(after.fighters[x].cd_attack[with as usize] > 0 || after.result.is_some(), "the engine did not take {:?}", a.0);
+                        tried += (a.1 > 0) as u32;
+                        if side {
+                            beside += 1;
+                            // the blast still takes in the tile the other fighter stands on
+                            on_it += after.areas[..after.n_areas as usize].iter().any(|b| b.owner as usize == x && e.map.in_blast(b.pos, b.radius, at)) as u32;
+                        } else if leads[x].iter().all(|b| b.0 != a.0) {
+                            more_shots += 1;
+                        }
+                    }
+                }
+            }
+            e.step(&mut s, &t.turns);
+        }
+    }
+    println!("{more_shots} more aims for shots, {beside} frost throws beside the other fighter, {tried} of all copies tried");
+    assert!(more_shots >= 20 && beside >= 50 && tried >= 50);
+    assert_eq!(on_it, beside);
+}
+
+/// `PvConfig::lanes`: at a fighter out of sight the root also has shots at where it can be after its own turn. Each of them hits, in the engine
+/// itself, a fighter that stands where one of its turns takes it; in sight, with the gun empty and without the switch there are none.
+#[test]
+fn the_search_can_shoot_into_the_lanes_of_a_fighter_out_of_sight() {
+    use victris_engine::observe::can_see;
+    use victris_engine::rules::AttackKind;
+    use victris_engine::turn::AttackIn;
+    let net = random_net(37);
+    for map in ["columns-21", "pillars-21"] {
+        let e = Engine::shipped(map);
+        let shot = e.rules.attacks.iter().position(|a| matches!(a.kind, AttackKind::Projectile { .. })).unwrap();
+        let shoots = |t: &RawTurn| matches!(t.attack, AttackIn::Named { attack, .. } if attack as usize == shot);
+        let open: Vec<[i32; 2]> = (0..e.map.h).flat_map(|y| (0..e.map.w).map(move |x| [x, y])).filter(|p| !e.map.is_wall(*p)).collect();
+        let (mut dark, mut light, mut added, mut no_line, mut far) = (0, 0, 0, 0, 0);
+        for k in 0..160usize {
+            let (a, b) = (open[k * 37 % open.len()], open[(k * 101 + 13) % open.len()]);
+            if a == b {
+                continue;
+            }
+            let mut s = e.new_match(k as i64);
+            (s.fighters[0].pos, s.fighters[1].pos) = (a, b);
+            if k % 4 == 3 {
+                s.fighters[1].cd_attack[shot] = 5;
+            }
+            let run = |lanes: bool| {
+                let mut search = Search::new(&e, &net, PvConfig { lead_at: 100, corner: [3; 2], lanes, ..Default::default() });
+                search.iterate(&s, 300);
+                search.root()
+            };
+            let (with, without) = (run(true), run(false));
+            let seen = can_see(&e.rules, &e.map, a, b);
+            if seen { light += 1 } else { dark += 1 }
+            for x in 0..2 {
+                assert_eq!(with[x].iter().map(|a| a.1).sum::<u32>(), 300);
+                let mut list = Vec::new();
+                victris_engine::pvnet::turns_full(&e, &s, x, &[None; 3], 3, &mut list);
+                if seen || s.fighters[x].cd_attack[shot] > 0 {
+                    assert_eq!(with[x].len(), without[x].len(), "{map}: more turns in sight or with an empty gun");
+                    continue;
+                }
+                let mut theirs = Vec::new();
+                victris_engine::pvnet::turns_full(&e, &s, 1 - x, &[None; 3], 0, &mut theirs);
+                theirs.retain(|t| t.attack == AttackIn::None);
+                for (i, (t, _, _)) in with[x].iter().enumerate() {
+                    assert!(with[x][..i].iter().all(|b| b.0 != *t), "{map}: a turn is in the list twice");
+                    if !shoots(t) || list.contains(t) {
+                        continue;
+                    }
+                    added += 1;
+                    no_line += list.iter().all(|u| !shoots(u) || u.mv != t.mv || u.dash != t.dash) as u32;
+                    far += (victris_engine::geom::chebyshev(a, b) > e.rules.sight_radius) as u32;
+                    let hits = theirs.iter().any(|u| {
+                        let (mut pair, mut n, mut to) = ([*t; 2], s, s);
+                        (pair[x], pair[1 - x]) = (RawTurn::IDLE, *u);
+                        e.step(&mut to, &pair);
+                        n.fighters[1 - x].pos = to.fighters[1 - x].pos;
+                        (pair[x], pair[1 - x]) = (*t, RawTurn::IDLE);
+                        e.step(&mut n, &pair);
+                        (0..20).for_each(|_| if n.result.is_none() && n.fighters[1 - x].hp == s.fighters[1 - x].hp { e.step(&mut n, &[RawTurn::IDLE; 2]); });
+                        n.fighters[1 - x].hp < s.fighters[1 - x].hp
+                    });
+                    assert!(hits, "{map}: {t:?} from {:?} at {:?} hits none of its turns", s.fighters[x].pos, s.fighters[1 - x].pos);
+                }
+            }
+        }
+        println!("{map}: {dark} pairs out of sight, {light} in sight; {added} shots into lanes, {no_line} after a step with no shot in the list, {far} further off than sight goes");
+        assert!(dark > 40 && light > 10 && added > 300 && no_line > 50 && far > 50);
+    }
+}
+
+#[test]
 fn a_full_tree_makes_room_and_goes_on_growing() {
     // the tree holds at most `max_nodes` positions; full, it drops the half the fewest lines
     // ran through and the search carries on (it used to take no new positions from then on)
@@ -1011,72 +1072,4 @@ fn told_the_other_fighters_turn_a_fighter_answers_that_turn() {
         e.step(&mut s, &pair);
     }
     assert!(answered > 6, "only {answered} ticks had a choice to answer with");
-}
-
-#[test]
-fn turns_rated_the_same_are_set_against_the_answers_and_the_table_solved() {
-    let e = Engine::shipped("arena-21");
-    let net = random_net(31);
-    let mut s = e.new_match(4);
-    let mut solved = 0u32;
-    for tick in 0..20 {
-        if s.result.is_some() {
-            break;
-        }
-        let x = tick % 2;
-        let mut search = Search::new(&e, &net, PvConfig::default());
-        assert!(search.rated_same(x, 0.02).is_empty() && search.mixed(&s, x, 100, 0.02).0.is_empty(), "nothing searched yet");
-        search.iterate(&s, 600);
-        let before = search.root();
-        let top = search.best(x);
-        // no turn can be rated the same with a margin below nothing: the most visited turn alone, and no line run
-        let (alone, _) = search.mixed(&s, x, 200, -3.0);
-        assert_eq!((alone.len(), alone[0].turn, alone[0].share), (1, top, 1.0));
-        assert_eq!(search.root()[x].iter().map(|a| a.1).sum::<u32>(), 600);
-        // with a wide margin: the most visited turn first of at most four, each with a tenth of its visits
-        let same = search.rated_same(x, 3.0);
-        let most = before[x].iter().map(|a| a.1).max().unwrap();
-        assert_eq!(same[0].0, top);
-        assert!(same.len() <= 4 && same.iter().all(|a| a.1 * 10 >= most));
-        assert!(same.windows(2).skip(1).all(|w| w[0].1 >= w[1].1));
-        let (table, worth) = search.mixed(&s, x, 400, 3.0);
-        if same.len() > 1 && before[1 - x].len() > 1 {
-            // our turns in the table are those rated the same, in that order, and the shares are shares
-            assert_eq!(table.len(), same.len());
-            for (t, a) in table.iter().zip(same.iter()) {
-                assert_eq!((t.turn, t.visits), (a.0, a.1));
-                assert!(t.share >= 0.0 && t.share <= 1.0 + 1e-4);
-            }
-            assert!((table.iter().map(|t| t.share).sum::<f32>() - 1.0).abs() < 1e-3);
-            // no line began with a turn outside the table, and the table got lines
-            let after = search.root();
-            let mut more = 0u32;
-            for (b, a) in before[x].iter().zip(after[x].iter()) {
-                if same.iter().any(|t| t.0 == a.0) {
-                    more += a.1 - b.1;
-                } else {
-                    assert_eq!(a.1, b.1);
-                }
-            }
-            assert!(more >= 200 && more <= 400 + 32, "{more} lines went to the table");
-            // the solved mix leaves no answer in the table better than the table's worth (regret matching, to a small error),
-            // and the worth is no less than what the best single turn is left with
-            let guard = table.iter().map(|t| t.worst).fold(f32::MIN, f32::max);
-            assert!(worth >= guard - 0.02, "worth {worth} below the best single turn's worst cell {guard}");
-            assert!(table.iter().all(|t| after[1 - x].iter().any(|a| a.0 == t.worst_to)));
-            solved += 1;
-        } else {
-            assert_eq!((table.len(), table[0].turn), (1, top));
-        }
-        // the same search solves the same table
-        let mut again = Search::new(&e, &net, PvConfig::default());
-        again.iterate(&s, 600);
-        let (twice, worth2) = again.mixed(&s, x, 400, 3.0);
-        assert_eq!(twice.len(), table.len());
-        assert!(twice.iter().zip(table.iter()).all(|(a, b)| a.turn == b.turn && a.share == b.share) && worth2 == worth);
-        let mut pair = [search.best(0), search.best(1)];
-        pair[x] = table.iter().max_by(|a, b| a.share.total_cmp(&b.share)).unwrap().turn;
-        e.step(&mut s, &pair);
-    }
-    assert!(solved > 3, "only {solved} ticks had a table to solve");
 }

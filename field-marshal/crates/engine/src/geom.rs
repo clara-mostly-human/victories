@@ -290,10 +290,9 @@ pub fn ray_tiles<const N: usize>(r: &Ray, sa: i64, sb: i64, out: &mut RayBuf<N>)
     }
 }
 
-/// How many of a shot's one-tick sweeps a thread remembers (`shot_tiles`), as a power of two, and the most tiles
-/// in one that is remembered. A program with hundreds of threads that search elsewhere sets fewer before they
-/// begin: 4096 are 0.6 MB a thread.
-pub static SWEEP_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(12);
+/// How many of a shot's one-tick sweeps a thread remembers (`shot_tiles`), and the most tiles
+/// in one that is remembered.
+const SWEEPS: usize = 4096;
 const SWEEP_TILES: usize = 7;
 
 /// One remembered sweep: the tiles as steps from the ray's origin.
@@ -321,13 +320,13 @@ pub fn shot_tiles(r: &Ray, sa: i64, sb: i64, out: &mut ShotBuf) {
     }
     // never 0: the first part is at least 1
     let key = (r.d[0] + 2048) as u64 | ((r.d[1] + 2048) as u64) << 12 | (sa as u64) << 24 | (sb as u64) << 44;
-    let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize;
+    debug_assert!(slot < SWEEPS);
     SWEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.is_empty() {
-            kept.resize(1 << SWEEP_BITS.load(std::sync::atomic::Ordering::Relaxed), Sweep { key: 0, len: 0, step: [[0; 2]; SWEEP_TILES], entry: [Q { n: 0, d: 1 }; SWEEP_TILES] });
+            kept.resize(SWEEPS, Sweep { key: 0, len: 0, step: [[0; 2]; SWEEP_TILES], entry: [Q { n: 0, d: 1 }; SWEEP_TILES] });
         }
-        let slot = (hash >> (64 - kept.len().trailing_zeros())) as usize;
         let k = &mut kept[slot];
         if k.key == key {
             out.len = k.len as usize;

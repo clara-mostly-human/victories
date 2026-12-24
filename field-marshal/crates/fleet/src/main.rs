@@ -3,8 +3,12 @@
 //!   fleet status                                  every bot: running? which release? today's record
 //!   fleet run <bot>                               the supervisor (launchd runs this)
 //!   fleet gateway                                 one process holding the ladder connections of every bot with "gateway": true
-//!   fleet install <bot> | watch | collector | online | autopilot | status | gateway      install a launchd agent
-//!   fleet uninstall <bot> | watch | collector | online | autopilot | status | gateway
+//!   fleet chip                                    the router: how much of the GPU, the Neural Engine and the fast cores each search may use (see `chip`)
+//!   fleet chip status | report [--since 2h]       who has what now; who got how much and how many lines, by what the bots saw
+//!   fleet chip replay <log ...> [--way ranked|even|clock] [--only bot,bot] [--silent bot,bot] [--rules file.json] [--out file]
+//!                                                 the moves of a log shared out again by other rules (--even: whatever the bots saw)
+//!   fleet install <bot> | watch | collector | online | autopilot | status | gateway | chip      install a launchd agent
+//!   fleet uninstall <bot> | watch | collector | online | autopilot | status | gateway | chip
 //!   fleet stop <bot> | resume <bot> | restart <bot>
 //!   fleet deploy <bot> <release> [--version vN] [--force "<reason>"]
 //!   fleet label <bot> <vN> [--release r]          the version label the gateway queues a bot under
@@ -31,6 +35,9 @@
 //!   fleet release promote <id> [--force "<reason>"]
 //!   fleet release mark <id> <status> --reason "<why>"
 //!
+//!   fleet duel <new> <old> [--games 200] [--at-once 1] [--seed 1]    the play test: two release folders, each bot with its own file, whole games
+//!   fleet speed <folder> [<folder> ..]            the speed test: the lines a move of each, alone, on the same positions
+//!
 //!   fleet collect import                          bring in replays the GitHub workflow fetched (corpus branch)
 //!   fleet collect run | once [--max N] | index    the local collector (off: it disturbs the live bots)
 //!   fleet corpus [--min-rating 2400] [--bot name] [--ours | --not-ours] [--since 24h] [--limit N] [--count]
@@ -45,6 +52,7 @@
 
 use fleet::collect::{self, Collector};
 use fleet::config::Config;
+use fleet::duel::{self, Side};
 use fleet::plan::PENDING_MS;
 use fleet::release::{self, EvidenceOptions, GateOptions};
 use fleet::stats::{table, Filter};
@@ -61,7 +69,7 @@ struct Args {
 }
 
 /// Flags that take no value.
-const SWITCHES: [&str; 10] = ["--all", "--no-tests", "--ours", "--not-ours", "--count", "--experiments", "--json", "--rebuild", "--control-only", "--with-lost"];
+const SWITCHES: [&str; 11] = ["--even", "--all", "--no-tests", "--ours", "--not-ours", "--count", "--experiments", "--json", "--rebuild", "--control-only", "--with-lost"];
 
 impl Args {
     fn parse(raw: &[String]) -> Args {
@@ -653,6 +661,57 @@ fn release_cmd(root: &Path, store: &Store, cfg: &Config, a: &Args) -> Result<(),
     Ok(())
 }
 
+/// Where the bots of a test write their logs.
+fn test_logs() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("fleet-test-{}", std::process::id()))
+}
+
+/// The mean over a bot's matches: on each map, and all together.
+fn lines_in_words(lines: &[(String, f64)]) -> String {
+    let mean = |v: Vec<f64>| if v.is_empty() { "?".to_string() } else { format!("{:.0}", v.iter().sum::<f64>() / v.len() as f64) };
+    let by_map: Vec<String> = victris_engine::shipped::MAP_NAMES.iter().map(|m| format!("{m} {}", mean(lines.iter().filter(|l| l.0 == *m).map(|l| l.1).collect()))).collect();
+    format!("{} new lines a move ({})", mean(lines.iter().map(|l| l.1).collect()), by_map.join(", "))
+}
+
+/// The play test (see `fleet::duel`).
+fn duel(root: &Path, a: &Args) -> Result<i32, String> {
+    let logs = test_logs();
+    let sides = [Side::release(Path::new(a.word(1, "the new release's folder")?), "new", &logs)?, Side::release(Path::new(a.word(2, "the old release's folder")?), "old", &logs)?];
+    let (games, at_once, seed) = (a.num("--games")?.unwrap_or(200), a.num("--at-once")?.unwrap_or(1), a.num("--seed")?.unwrap_or(1));
+    // Live bots come first: no game starts while the load guard says stop.
+    let ready = || while fleet::online::pause_file(root).exists() { std::thread::sleep(Duration::from_secs(5)) };
+    let played = duel::duel(&sides, games, at_once, seed, ready, |g| {
+        let side = |d: &duel::Did| json!({ "mean": d.mean_ms.round(), "max": d.max_ms.round() });
+        println!("{}", json!({
+            "map": g.map, "seed": g.seed, "a_seat": g.seat + 1, "result": if g.score == 1.0 { "win" } else if g.score == 0.0 { "loss" } else { "draw" }, "reason": g.reason, "ticks": g.ticks,
+            "a_timeouts": g.did[0].late, "b_timeouts": g.did[1].late, "a_refused": g.did[0].refused, "b_refused": g.did[1].refused, "a_ms": side(&g.did[0]), "b_ms": side(&g.did[1]),
+        }));
+    })?;
+    eprintln!("the new one scores {}", duel::points(&played));
+    for m in victris_engine::shipped::MAP_NAMES {
+        eprintln!("  {m}: {}", duel::points(&played.iter().filter(|g| g.map == m).cloned().collect::<Vec<_>>()));
+    }
+    for (i, name) in ["new", "old"].iter().enumerate() {
+        let (late, refused) = played.iter().fold((0, 0), |s, g| (s.0 + g.did[i].late, s.1 + g.did[i].refused));
+        let longest = played.iter().map(|g| g.did[i].max_ms).fold(0.0, f64::max);
+        eprintln!("  {name}: {}; longest turn {longest:.0} ms, {late} too late, {refused} parts refused", lines_in_words(&duel::lines(&sides[i])));
+    }
+    let _ = std::fs::remove_dir_all(logs);
+    Ok(0)
+}
+
+/// The speed test (see `fleet::duel`).
+fn speed(a: &Args) -> Result<i32, String> {
+    let logs = test_logs();
+    a.word(1, "a release's folder")?;
+    for (i, folder) in a.words[1..].iter().enumerate() {
+        let lines = duel::speed(&Side::release(Path::new(folder), &format!("bot-{i}"), &logs)?)?;
+        println!("{folder}: {}", lines_in_words(&lines));
+    }
+    let _ = std::fs::remove_dir_all(logs);
+    Ok(0)
+}
+
 /// One health pass: bring in results the bots did not write themselves, and restart a bot
 /// that is alive but has gone silent.
 fn watch(root: &Path, store: &Store, cfg: &Config) -> Result<(), String> {
@@ -689,7 +748,7 @@ fn watch(root: &Path, store: &Store, cfg: &Config) -> Result<(), String> {
 }
 
 /// Agents that are not bots.
-const SERVICES: [&str; 6] = ["watch", "collector", "online", "autopilot", "status", "gateway"];
+const SERVICES: [&str; 7] = ["watch", "collector", "online", "autopilot", "status", "gateway", "chip"];
 
 /// Once a day: a snapshot of the store, and old tick logs of the bots we run compressed.
 /// Nothing is deleted except our own snapshots beyond the newest seven.
@@ -741,10 +800,71 @@ fn agent_spec(root: &Path, what: &str) -> (String, Vec<String>, std::path::PathB
         "collector" => ("com.victris.fleet-collector".into(), vec![bin, "collect".into(), "run".into()], root.join("logs").join("fleet-collector.log"), None),
         "autopilot" => ("com.victris.fleet-autopilot".into(), vec![bin, "autopilot".into(), "run".into()], root.join("logs").join("fleet-autopilot.log"), None),
         "gateway" => ("com.victris.fleet-gateway".into(), vec![bin, "gateway".into()], root.join("logs").join("fleet-gateway.log"), None),
+        // (from a copy of its own, so putting it in changes nothing the gateway would start from)
+        "chip" => ("com.victris.fleet-chip".into(), vec![data_dir(root).join("bin").join("fleet-chip").display().to_string(), "chip".into()], root.join("logs").join("fleet-chip.log"), None),
         "status" => ("com.victris.fleet-status".into(), vec![bin, "serve".into()], root.join("logs").join("fleet-status.log"), None),
         "online" => ("com.victris.fleet-online".into(), vec![bin, "online".into(), "run".into()], root.join("logs").join("fleet-online.log"), None),
         bot => (label(bot), vec![bin, "run".into(), bot.to_string()], root.join("logs").join(bot).join("run.log"), None),
     }
+}
+
+/// `fleet chip ...`: the router, and what its log says. Needs no store.
+fn chip(root: &Path, a: &Args) -> Result<i32, String> {
+    use fleet::chip::{replay, serve, Rules, Way};
+    let settings = |path: &Path| -> Result<Rules, String> {
+        let text = std::fs::read_to_string(path).map_err(|x| format!("{}: {x}", path.display()))?;
+        Ok(Rules::from_json(&serde_json::from_str(&text).map_err(|x| format!("{}: {x}", path.display()))?))
+    };
+    let rules = match a.get("--rules") {
+        Some(f) => settings(Path::new(f))?,
+        None => settings(&root.join("fleet").join("bots.json")).unwrap_or_default(),
+    };
+    match a.words.get(1).map(String::as_str) {
+        None | Some("run") => {
+            unsafe {
+                libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+                libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+            }
+            serve::run(root, &|| STOP.load(Ordering::Relaxed))?;
+        }
+        Some("status") => println!("{}", serde_json::to_string_pretty(&serve::status(root)?).unwrap_or_default()),
+        Some("report") => {
+            let from = since(a.get("--since").unwrap_or("2h"))?;
+            let mut moves = Vec::new();
+            for f in replay::files(root, from) {
+                moves.extend(replay::read(&f)?.into_iter().filter(|m| m.at_us as i64 / 1000 >= from));
+            }
+            print!("{}", replay::summary(&moves, &rules));
+        }
+        Some("replay") => {
+            if a.words.len() < 3 {
+                return Err("usage: fleet chip replay <log ...>".into());
+            }
+            let mut moves = Vec::new();
+            for f in &a.words[2..] {
+                moves.extend(replay::read(Path::new(f))?);
+            }
+            let names = |k: &str| a.get(k).map(|t| t.split(',').map(str::to_string).collect::<Vec<String>>());
+            if let Some(only) = names("--only") {
+                moves.retain(|m| only.contains(&m.bot));
+            }
+            let way = match a.get("--way") {
+                None => rules.way,
+                Some("ranked") => Way::Ranked,
+                Some("even") => Way::Even,
+                Some("clock") => Way::Clock,
+                Some(other) => return Err(format!("--way {other}: ranked, even or clock")),
+            };
+            let given = replay::run(&moves, Rules { way, ..rules.clone() }, &names("--silent").unwrap_or_default());
+            if let Some(out) = a.get("--out") {
+                let text: String = given.iter().map(|m| format!("{}\n", m.to_json(0))).collect();
+                std::fs::write(out, text).map_err(|x| format!("{out}: {x}"))?;
+            }
+            print!("{}", replay::summary(&given, &rules));
+        }
+        Some(other) => return Err(format!("fleet chip {other}: `fleet help` shows the commands")),
+    }
+    Ok(0)
 }
 
 /// `fleet attach <bot> [--release r] -- <command...>`: attaches a bot process the fleet does
@@ -898,6 +1018,15 @@ fn main_inner() -> Result<i32, String> {
         fleet::mock::run_engine(a.num("--think-ms")?.unwrap_or(5), a.num("--die-at")?, a.get("--provisional") == Some("yes"));
         return Ok(0);
     }
+    if cmd == "duel" {
+        return duel(&root, &a);
+    }
+    if cmd == "speed" {
+        return speed(&a);
+    }
+    if cmd == "chip" {
+        return chip(&root, &a);
+    }
     if cmd == "health" {
         return health(&root, a.has("--json"));
     }
@@ -917,7 +1046,7 @@ fn main_inner() -> Result<i32, String> {
                     return Err(format!("no token file bots/{what}: register the bot first"));
                 }
             }
-            supervise::install_self(&root)?;
+            supervise::install_self(&root, if what == "chip" { "fleet-chip" } else { "fleet" })?;
             let (lbl, args, log, interval) = agent_spec(&root, what);
             // A bot's supervisor takes as long to stop as its match takes to finish, and
             // launchd will not load the new agent while the old one is still there. So the

@@ -1,0 +1,44 @@
+{
+  "default": {
+    "name": "learned/wide+blind-columns",
+    "tree_ms": 450,
+    "tree_value": 1.0,
+    "tree_gen": 13,
+    "tree_dash_burst": true,
+    "tree_depth_buff": 24,
+    "tree_quiet_buff": 10,
+    "tree_threads": 1,
+    "tree_reuse": true,
+    "tree_slam_prior": 0.228,
+    "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/wide",
+    "tree_pv_nodes": 150000,
+    "tree_pv_fog_ticks": 10,
+    "tree_pv_lead": 256,
+    "tree_pv_fog_maps": [
+      "columns-21",
+      "pillars-21"
+    ],
+    "tree_pv_corner_shots": true,
+    "tree_pv_wall_shots": true,
+    "tree_pv_corner_maps": [
+      "columns-21",
+      "pillars-21"
+    ],
+    "maps": {
+      "columns-21": {
+        "tree_pv_dir": "/Volumes/Projects/victris/data/scout-nets/blind-small-a",
+        "tree_pv_open": true,
+        "tree_pv_unseen_lead": true,
+        "tree_pv_fog_ticks": 1000,
+        "tree_pv_carry": true,
+        "track_unseen": true,
+        "track_healing": true,
+        "tree_pv_fog_timers": true,
+        "track_shot_origin": true,
+        "track_heard_shot": true
+      }
+    }
+  },
+  "opponents": {},
+  "_note": "foot-soldier, Dec 22 2026: columns with a 128x64 network taught from the isolation self-play's lessons (each side saw only its own view), which decides every tick, also out of sight; the other maps as before. Way back and checks: foot-soldier-blind.md beside this file."
+}

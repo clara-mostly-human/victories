@@ -121,13 +121,7 @@ fn main() {
     for (k, f) in files.iter().chain(value_files.iter()).enumerate() {
         let b = std::fs::read(f).unwrap_or_else(|_| panic!("cannot read {f}"));
         let first = data.len();
-        // lessons of games in isolation (`ownplay`): each side's believed positions, as saved
-        for g in victris_engine::ownlog::Game::read_all(&b) {
-            assert!(g.map == map, "{f} is from {}", g.map);
-            game_start.push(data.len());
-            data.extend(g.recs.iter().map(|r| r.sample(g.z)));
-        }
-        for g in GameLog::read_all(if b.starts_with(b"OWN1") { &[] } else { &b }) {
+        for g in GameLog::read_all(&b) {
             let at = data.len();
             let replayed = match known {
                 0 => g.samples(&e, &mut data),

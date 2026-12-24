@@ -20,7 +20,17 @@ use std::collections::HashMap;
 /// What a fighter still waits for: blocked, step, dash, gun, push, frost.
 pub type Waits = [u8; 6];
 /// As a wait of ours in a setup: any.
-const ANY: u8 = u8::MAX;
+pub(crate) const ANY: u8 = u8::MAX;
+
+/// Which attacks are the gun, the push and the frost burst.
+pub fn weapons(e: &Engine) -> [usize; 3] {
+    let kind = |f: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| f(&a.kind)).unwrap_or(0);
+    [
+        kind(|k| matches!(k, AttackKind::Projectile { .. })),
+        kind(|k| matches!(k, AttackKind::Burst { .. })),
+        kind(|k| matches!(k, AttackKind::Area { .. })),
+    ]
+}
 
 /// `Waits` of fighter `i` and for how many ticks its power-up still runs, the one to come counted.
 pub fn waits(s: &State, i: usize, weapons: &[usize; 3]) -> (Waits, i32) {
@@ -52,8 +62,19 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn on(&self, me: &(Waits, i32), them: &(Waits, i32)) -> bool {
-        (0..6).all(|k| me.0[k] <= self.most[k] && them.0[k] >= self.least[k]) && me.1 >= self.power as i32 && (!self.no_power || them.1 == 0)
+    /// Is it on, by what both wait for and how long their power-ups still run?
+    pub fn on(&self, me: &(Waits, i32), them: &(Waits, i32)) -> bool {
+        self.feet(&[me.0[0], me.0[1], me.0[2]], &[them.0[0], them.0[1], them.0[2]]) && self.armed(me, them)
+    }
+
+    /// The part of it that asks for the feet: blocked, step, dash.
+    pub fn feet(&self, me: &[u8; 3], them: &[u8; 3]) -> bool {
+        (0..3).all(|k| me[k] <= self.most[k] && them[k] >= self.least[k])
+    }
+
+    /// The part of it that asks for the weapons and the power-ups.
+    pub fn armed(&self, me: &(Waits, i32), them: &(Waits, i32)) -> bool {
+        (3..6).all(|k| me.0[k] <= self.most[k] && them.0[k] >= self.least[k]) && me.1 >= self.power as i32 && (!self.no_power || them.1 == 0)
     }
 }
 
@@ -80,12 +101,7 @@ impl Book {
     /// Reads the file's text for the map and rules of `e`. Lines that cannot be used are returned
     /// with the reason.
     pub fn read(e: &Engine, text: &str) -> (Book, Vec<String>) {
-        let kind = |f: fn(&AttackKind) -> bool| e.rules.attacks.iter().position(|a| f(&a.kind)).unwrap_or(0);
-        let weapons = [
-            kind(|k| matches!(k, AttackKind::Projectile { .. })),
-            kind(|k| matches!(k, AttackKind::Burst { .. })),
-            kind(|k| matches!(k, AttackKind::Area { .. })),
-        ];
+        let weapons = weapons(e);
         let (w, h) = (e.map.w, e.map.h);
         let floor = |p: P| p[0] >= 0 && p[1] >= 0 && p[0] < w && p[1] < h && !e.map.is_wall(p);
         // a mirror may be used when it takes the map onto itself
@@ -119,14 +135,26 @@ impl Book {
     pub fn on(&self, s: &State, x: usize) -> Option<On<'_>> {
         let (at, to) = (s.fighters[x].pos, s.fighters[1 - x].pos);
         let mut waiting = None;
+        self.best(at, to, |t| {
+            let (me, them) = waiting.get_or_insert_with(|| (waits(s, x, &self.weapons), waits(s, 1 - x, &self.weapons)));
+            t.on(me, them)
+        })
+    }
+
+    /// The setup with the most `net` for a fighter on `at` against one on `to` that passes `on`.
+    pub fn best(&self, at: P, to: P, mut on: impl FnMut(&Entry) -> bool) -> Option<On<'_>> {
         let mut best: Option<On> = None;
         for &mirror in &self.mirrors {
             let Some(list) = self.at.get(&(flip(at, mirror, self.size), flip(to, mirror, self.size))) else { continue };
-            let (me, them) = waiting.get_or_insert_with(|| (waits(s, x, &self.weapons), waits(s, 1 - x, &self.weapons)));
-            let found = list.iter().take_while(|t| best.is_none_or(|b| t.net > b.entry.net)).find(|t| t.on(me, them));
+            let found = list.iter().take_while(|t| best.is_none_or(|b| t.net > b.entry.net)).find(|t| on(t));
             best = found.map(|entry| On { entry, mirror }).or(best);
         }
         best
+    }
+
+    /// Every setup of the file for a fighter on `at` against one on `to`, in no order.
+    pub fn all(&self, at: P, to: P) -> impl Iterator<Item = &Entry> {
+        self.mirrors.iter().filter_map(move |m| self.at.get(&(flip(at, *m, self.size), flip(to, *m, self.size)))).flatten()
     }
 
     /// The turns to play for a setup that is on, each with its share.
@@ -145,7 +173,7 @@ fn flip(p: P, m: (bool, bool), (w, h): (i32, i32)) -> P {
 }
 
 /// One line: our tile, theirs, the turns and the rest.
-fn entry(e: &Engine, v: &Value, line: u32) -> Result<(P, P, Vec<(f32, RawTurn)>, Entry), String> {
+pub(crate) fn entry(e: &Engine, v: &Value, line: u32) -> Result<(P, P, Vec<(f32, RawTurn)>, Entry), String> {
     let pair = |k: &str| -> Option<[i32; 2]> {
         let a = v.get(k)?.as_array()?;
         Some([a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32])
@@ -198,7 +226,7 @@ fn entry(e: &Engine, v: &Value, line: u32) -> Result<(P, P, Vec<(f32, RawTurn)>,
     ))
 }
 
-fn mirrored(t: &RawTurn, m: (bool, bool), w: i32, h: i32) -> RawTurn {
+pub(crate) fn mirrored(t: &RawTurn, m: (bool, bool), w: i32, h: i32) -> RawTurn {
     use crate::geom::DIR_VEC;
     let dir = |d: DirIn| match d {
         DirIn::Dir(d) => {
@@ -217,3 +245,37 @@ fn mirrored(t: &RawTurn, m: (bool, bool), w: i32, h: i32) -> RawTurn {
     RawTurn { mv: dir(t.mv), dash: dir(t.dash), attack, shout: t.shout }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movemap::{position, Wait};
+
+    const LINE: &str = r#"{"id":"a","me":[2,8],"them":[1,3],"me_step":[0,0],"me_dash":[0,1],"them_step":[2,9],"them_dash":[2,11],"needs":{"gun":0,"push":1,"frost":null,"power":false},"theirs":{"gun":2,"push":null,"frost":null},"them_no_power":true,"gain":20.0,"net":9.0,"ticks":3,"moves":[[1.0,{"attack":{"name":"ranged","target":[0,4]},"move":"N"}]],"them_blocked":1}"#;
+
+    #[test]
+    fn a_setup_is_found_in_its_mirror_images_with_its_turn_turned() {
+        let e = Engine::shipped("columns-21");
+        let (b, refused) = Book::read(&e, LINE);
+        assert!(refused.is_empty() && b.lines == 1, "{refused:?}");
+        let (w, h) = (e.map.w, e.map.h);
+        for (x, y) in [(false, false), (true, false), (false, true), (true, true)] {
+            let f = |p: P| [if x { w - 1 - p[0] } else { p[0] }, if y { h - 1 - p[1] } else { p[1] }];
+            let mut s = position(&e, [f([1, 3]), f([2, 8])], [Wait { step: 2, dash: 11, held: 1 }, Wait { step: 0, dash: 0, held: 0 }]);
+            // their gun is loaded: not on
+            assert!(b.on(&s, 1).is_none());
+            s.fighters[0].cd_attack[b.weapons[0]] = 3;
+            let on = b.on(&s, 1).expect("on");
+            assert_eq!((on.entry.gain, on.entry.net), (20.0, 9.0));
+            // a power-up of theirs in its last tick still counts
+            let mut last = s;
+            last.fighters[0].power_until = last.tick;
+            assert!(b.on(&last, 1).is_none());
+            let t = b.turns(&on)[0].1;
+            assert_eq!(t.mv, DirIn::Dir(if y { 4 } else { 0 }));
+            assert_eq!(t.attack, AttackIn::Named { attack: b.weapons[0] as u8, target: TargetIn::Tile(f([0, 4])) });
+            // ours may not wait longer than it says, and it is ours, not theirs
+            s.fighters[1].cd_dash = 2;
+            assert!(b.on(&s, 1).is_none() && b.on(&s, 0).is_none());
+        }
+    }
+}

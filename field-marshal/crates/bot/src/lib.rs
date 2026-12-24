@@ -4,18 +4,14 @@
 //! log and playbook choices; they share this code and the engine.
 
 pub mod arena;
+pub mod chip;
 pub mod fleet_hook;
-pub mod family;
-pub mod flight;
 pub mod gpu;
+pub mod gpuflow;
+pub mod dark;
+pub mod link;
 pub mod policy;
 pub mod session;
-pub mod situation;
-pub mod laidon;
-pub mod narrow;
-pub mod shotmask;
-pub mod worked;
-pub mod solved;
-pub mod store;
+pub mod layers;
+pub mod strategy;
 pub mod tracker;
-pub mod window;

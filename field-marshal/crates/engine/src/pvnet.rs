@@ -78,8 +78,7 @@ const N_SOON: usize = 2 * PADS;
 /// Number of inputs of one view.
 pub const IN_SOON: usize = B_SOON + N_SOON;
 // how long ago the side whose knowledge the position is (`State::since`) last saw the other fighter and each pad that may have been taken
-// since: two numbers each, up to 10 and up to 40 ticks. The same for the view of that side itself and for the other fighter's; the second block
-// is no longer written, but older programs and the chip's search still read it for the other's view: `PvNet::one_ages` gives it the first one's weights.
+// since: two numbers each, up to 10 and up to 40 ticks. First for the view of that side itself, then the same for the other fighter's view.
 // Nobody's knowledge, or seen now: none of them.
 const B_SINCE: usize = IN_SOON;
 const N_SINCE: usize = 2 * (1 + PADS);
@@ -403,9 +402,7 @@ fn encode_as(e: &Engine, s: &State, x: usize, see: Option<f32>, out: &mut Inputs
     }
     out.n2 = out.n;
     if s.since.who < 2 {
-        // The first block for either view: lessons teach a fighter's moves from its own view alone, so the other's moves, asked with
-        // the ages in the second block, were read from inputs no lesson had taught (until Dec 23). See `PvNet::one_ages`.
-        let b = B_SINCE;
+        let b = B_SINCE + if s.since.who as usize == x { 0 } else { N_SINCE };
         let mut ago = |k: usize, seen: i16| {
             let n = (s.tick - seen as i32).max(0);
             out.put(b + 2 * k, n.min(10) as f32 / 10.0);
@@ -452,14 +449,15 @@ pub fn turns_with(e: &Engine, s: &State, x: usize, aim: &[Option<P>], out: &mut 
     turns_full(e, s, x, aim, 0, out)
 }
 
-/// Added to `corner` of `turns_full`.
+/// `turns_full`'s `corner` bit for a frost burst judged from the tile the turn ends on.
 pub const REACH: u8 = 4;
-/// `turns_full`'s `corner` bit for the two kinds of turn that the lists left out: a shot or a frost at a fighter out of sight that a DASH brings into view, and the step
-/// onto the other fighter's own tile, with or without the repulsor.
+/// `turns_full`'s `corner` bit for the two kinds of turn the lists left out: a shot or a frost at a fighter out of sight that a
+/// dash brings into view, and the step onto the other fighter's own tile, plain or with the repulsor.
 pub const WHOLE: u8 = 8;
-/// A bit beside those two for the graphics chip's lists (`forest`), `PvConfig::dodge`.
+/// A bit beside those two that `turns_full` passes over: whoever sees a shot that would hit it has its shares on the turns that
+/// get it out (`pvsearch::ways_out`). The list is the same.
 pub const DODGE: u8 = 16;
-/// And with it `PvConfig::dodge_into`.
+/// The same bit for `PvConfig::dodge_into`: nor do they go to a turn that takes it into the line of a shot it sees (`pvsearch::ways_past`). With `DODGE` only.
 pub const INTO: u8 = 32;
 
 /// `turns_with`, and with `corner` the shot is also on offer at a fighter that is out of sight
@@ -472,12 +470,18 @@ pub const INTO: u8 = 32;
 /// `corner` 2 adds the shot off one wall (`MapData::shot_aim_off_wall`) where no straight ray
 /// reaches the other's tile: the same shot on offer, on more tiles.
 ///
-/// `corner` + 4 (`REACH`): a frost burst is on offer where the rules take it, seen from the tile the turn ends on, as the engine judges it: also when a step or
-/// dash brings the other within its range, and not when the turn takes it out of range or sight. Without it the range counts from the tile the turn begins on.
+/// `corner` 3 adds the frost burst at a fighter out of sight, one aim for each tile it is thrown
+/// from (`MapData::throw_aim`): at the other's tile when the step brings it into view, else beside
+/// it, where the blast takes it in all the same.
 ///
-/// `corner` + 8 (`WHOLE`): two kinds of turn that real players use and the list never had. (1) A dash that brings a hidden fighter into view goes with the shot (and, with
-/// `corner` 3, the frost) at it, as a step does: the aim is judged from where the dash ends. (2) The step onto the other fighter's tile, plain or with the repulsor: it
-/// goes there if the other leaves this tick, and stays put if not, so the repulsor finds it beside us either way.
+/// `corner` + 4 (`REACH`): a frost burst is on offer where the rules take it, seen from the tile the turn ends on, as the engine
+/// judges it: also when a step or dash brings the other within its range, and not when the turn takes it out of range or sight.
+/// Without it the range counts from the tile the turn begins on.
+///
+/// `corner` + 8 (`WHOLE`): two kinds of turn that real players use and the list never had. (1) A dash that brings a hidden
+/// fighter into view goes with the shot (and, with `corner` 3, the frost) at it, as a step does: the aim is judged from where
+/// the dash ends. (2) The step onto the other fighter's tile, plain or with the repulsor: it goes there if the other leaves this
+/// tick, and stays put if not, so the repulsor finds it beside us either way.
 pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8, out: &mut Vec<RawTurn>) {
     out.clear();
     let (reach, whole, corner) = (corner & REACH != 0, corner & WHOLE != 0, corner & !(REACH | WHOLE | DODGE | INTO));
@@ -537,44 +541,13 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
         };
         e.map.shot_aim(from, o.pos).or_else(|| if corner > 1 { off_wall() } else { None }).filter(|a| !targets.contains(&Some(*a)))
     };
-    // `corner` 3: the frost burst at a fighter out of sight, one aim for each tile it is thrown from: the other's own tile when the step
-    // brings it into view, else the tile beside it that is in view and whose blast holds it and the most of the tiles around it (the first
-    // of equals, row by row). The rules only let a frost be aimed at a tile in view.
     let frost_dark = if corner > 2 && !in_sight {
         e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Area { .. })).map(|(i, _)| i as u8)
     } else {
         None
     };
-    let frost_beside = |from: P| -> Option<P> {
-        let far = area_range.min(e.rules.sight_radius);
-        let open = |c: P| c != from && chebyshev(from, c) <= far && !e.map.is_wall(c) && e.map.has_line_of_sight(from, c);
-        if chebyshev(from, o.pos) > far + 1 {
-            return None;
-        }
-        if open(o.pos) {
-            return Some(o.pos);
-        }
-        let mut best: Option<(i32, P)> = None;
-        for y in -1..=1 {
-            for x in -1..=1 {
-                let c = [o.pos[0] + x, o.pos[1] + y];
-                if c == o.pos || c[0] < 0 || c[1] < 0 || c[0] >= e.map.w || c[1] >= e.map.h || !open(c) || !e.map.in_blast(c, 1, o.pos) {
-                    continue;
-                }
-                let mut n = 0;
-                for v in -1..=1 {
-                    for u in -1..=1 {
-                        let p = [o.pos[0] + u, o.pos[1] + v];
-                        n += (p[0] >= 0 && p[1] >= 0 && p[0] < e.map.w && p[1] < e.map.h && e.map.in_blast(c, 1, p)) as i32;
-                    }
-                }
-                if best.is_none_or(|b| n > b.0) {
-                    best = Some((n, c));
-                }
-            }
-        }
-        best.map(|b| b.1).filter(|c| !targets.contains(&Some(*c)))
-    };
+    // (not a second copy of a blind aim beside the other)
+    let past_wall = |from: P| e.map.throw_aim(from, o.pos, area_range.min(e.rules.sight_radius)).filter(|a| *a == o.pos || !targets.contains(&Some(*a)));
     let burst_far = if burst.is_none() && f.cd_dash == 0 && d <= 3 + e.rules.dash_distance {
         e.rules.attacks.iter().enumerate().find(|(i, a)| f.cd_attack[*i] == 0 && matches!(a.kind, AttackKind::Burst { .. })).map(|(i, _)| i as u8)
     } else {
@@ -605,10 +578,8 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
                 }
             }
         }
-        if let Some(a) = frost_dark {
-            if let Some(t) = from.and_then(|p| frost_beside(p)) {
-                out.push(mv.with_attack(a, t));
-            }
+        if let (Some(a), Some(t)) = (frost_dark, from.and_then(|p| past_wall(p))) {
+            out.push(mv.with_attack(a, t));
         }
     };
     with_attacks(RawTurn::IDLE, false, Some(f.pos), f.pos, out);
@@ -630,6 +601,7 @@ pub fn turns_full(e: &Engine, s: &State, x: usize, aim: &[Option<P>], corner: u8
     }
     if f.cd_dash == 0 {
         for dir in 0..8u8 {
+            // where it ends: at the first wall, or beside the other
             let mut end = f.pos;
             for _ in 0..if reach || whole { e.rules.dash_distance } else { 0 } {
                 let next = add(end, DIR_VEC[dir as usize]);
@@ -688,301 +660,6 @@ fn block<'w, const B: usize>(out: &mut [f32], bias: &[f32], at: usize, n: usize,
     out[at..at + B].copy_from_slice(&acc);
 }
 
-/// `block::<128>` with 512-bit registers written out: the same fused steps in the same order.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-#[inline(always)]
-fn wide<'w>(out: &mut [f32], bias: &[f32], at: usize, n: usize, input: &impl Fn(usize) -> (f32, &'w [f32])) {
-    use std::arch::x86_64::*;
-    let (o, b) = (&mut out[at..at + 128], &bias[at..at + 128]);
-    // SAFETY: every load and store is inside a slice checked to hold 128 numbers
-    unsafe {
-        let mut a: [__m512; 8] = std::array::from_fn(|j| _mm512_loadu_ps(b.as_ptr().add(16 * j)));
-        for k in 0..n {
-            let (x, row) = input(k);
-            let row = &row[at..at + 128];
-            let x = _mm512_set1_ps(x);
-            for j in 0..8 {
-                a[j] = _mm512_fmadd_ps(x, _mm512_loadu_ps(row.as_ptr().add(16 * j)), a[j]);
-            }
-        }
-        for j in 0..8 {
-            _mm512_storeu_ps(o.as_mut_ptr().add(16 * j), a[j]);
-        }
-    }
-}
-
-/// `wide` for 256 units: a row's weights are read in longer runs.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-#[inline(always)]
-fn wider<'w>(out: &mut [f32], bias: &[f32], at: usize, n: usize, input: &impl Fn(usize) -> (f32, &'w [f32])) {
-    use std::arch::x86_64::*;
-    let (o, b) = (&mut out[at..at + 256], &bias[at..at + 256]);
-    // SAFETY: every load and store is inside a slice checked to hold 256 numbers
-    unsafe {
-        let mut a: [__m512; 16] = std::array::from_fn(|j| _mm512_loadu_ps(b.as_ptr().add(16 * j)));
-        for k in 0..n {
-            let (x, row) = input(k);
-            let row = &row[at..at + 256];
-            let x = _mm512_set1_ps(x);
-            for j in 0..16 {
-                a[j] = _mm512_fmadd_ps(x, _mm512_loadu_ps(row.as_ptr().add(16 * j)), a[j]);
-            }
-        }
-        for j in 0..16 {
-            _mm512_storeu_ps(o.as_mut_ptr().add(16 * j), a[j]);
-        }
-    }
-}
-
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-#[inline(always)]
-fn wide<'w>(out: &mut [f32], bias: &[f32], at: usize, n: usize, input: &impl Fn(usize) -> (f32, &'w [f32])) {
-    block::<128>(out, bias, at, n, input);
-}
-
-/// One layer for two fighters' numbers at once: `outs[v][j] = bias[j] + the sum over the inputs of xs[v][i] times row i's weight
-/// to unit j`, each sum built in the order `layer` builds it, so it comes out the same to the last bit. A weight is read from
-/// memory once for both fighters: for a layer larger than the nearest cache that reading, not the sums, is what takes the time.
-/// Rows are `h` weights each, one after the other. Only for 512-bit registers; false (and nothing done) without them.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-fn layer_two(outs: [&mut [f32]; 2], bias: &[f32], rows: &[f32], xs: [&[f32]; 2]) -> bool {
-    use std::arch::x86_64::*;
-    let h = bias.len();
-    let n = xs[0].len();
-    assert!(xs[1].len() == n && rows.len() == n * h && outs.iter().all(|o| o.len() == h));
-    let [o0, o1] = outs;
-    // blocks of 8 registers a fighter, the last one as many as are left, its last register only as wide as is left
-    let mut at = 0;
-    while at < h {
-        let left = h - at;
-        // SAFETY: every register read or written lies inside `h` numbers from `at`, by `two`'s own mask, and the lengths are checked
-        unsafe {
-            macro_rules! two {
-                ($r:literal) => {{
-                    let rest = left.min(16 * $r) - 16 * ($r - 1);
-                    let m: __mmask16 = if rest >= 16 { !0 } else { (1u16 << rest) - 1 };
-                    let mask = |j: usize| if j + 1 == $r { m } else { !0 };
-                    let mut a: [__m512; $r] = std::array::from_fn(|j| _mm512_maskz_loadu_ps(mask(j), bias.as_ptr().add(at + 16 * j)));
-                    let mut b = a;
-                    let mut row = rows.as_ptr().add(at);
-                    for i in 0..n {
-                        let x = _mm512_set1_ps(*xs[0].get_unchecked(i));
-                        let y = _mm512_set1_ps(*xs[1].get_unchecked(i));
-                        for j in 0..$r {
-                            let w = if j + 1 == $r { _mm512_maskz_loadu_ps(m, row.add(16 * j)) } else { _mm512_loadu_ps(row.add(16 * j)) };
-                            // under 128 units `layer` multiplies and adds in two roundings: so here, for the same numbers
-                            if left >= 128 {
-                                a[j] = _mm512_fmadd_ps(x, w, a[j]);
-                                b[j] = _mm512_fmadd_ps(y, w, b[j]);
-                            } else {
-                                a[j] = _mm512_add_ps(a[j], _mm512_mul_ps(x, w));
-                                b[j] = _mm512_add_ps(b[j], _mm512_mul_ps(y, w));
-                            }
-                        }
-                        row = row.wrapping_add(h);
-                    }
-                    for j in 0..$r {
-                        _mm512_mask_storeu_ps(o0.as_mut_ptr().add(at + 16 * j), mask(j), a[j]);
-                        _mm512_mask_storeu_ps(o1.as_mut_ptr().add(at + 16 * j), mask(j), b[j]);
-                    }
-                    at += 16 * $r;
-                }};
-            }
-            match left.div_ceil(16) {
-                1 => two!(1),
-                2 => two!(2),
-                3 => two!(3),
-                4 => two!(4),
-                5 => two!(5),
-                6 => two!(6),
-                7 => two!(7),
-                _ => two!(8),
-            }
-        }
-    }
-    true
-}
-
-/// `layer_two` with the weights in one run of memory (`pack_rows`), for layers of whole blocks of 128 units: the same steps in the
-/// same order, so the same numbers to the last bit; the nearest cache is filled ahead of the reads.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-fn layer_packed(outs: [&mut [f32]; 2], bias: &[f32], rows: &Packed, xs: [&[f32]; 2]) {
-    use std::arch::x86_64::*;
-    let h = bias.len();
-    let n = xs[0].len();
-    assert!(h % 128 == 0 && xs[1].len() == n && rows.0.len() * 16 == n * h && outs.iter().all(|o| o.len() == h));
-    let [o0, o1] = outs;
-    let mut row = rows.0.as_ptr() as *const f32;
-    for at in (0..h).step_by(128) {
-        // SAFETY: the lengths are checked above; a prefetch past the end does nothing
-        unsafe {
-            let mut a: [__m512; 8] = std::array::from_fn(|j| _mm512_loadu_ps(bias.as_ptr().add(at + 16 * j)));
-            let mut b = a;
-            for i in 0..n {
-                let x = _mm512_set1_ps(*xs[0].get_unchecked(i));
-                let y = _mm512_set1_ps(*xs[1].get_unchecked(i));
-                for j in 0..8 {
-                    _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(AHEAD + 16 * j) as *const i8);
-                    let w = _mm512_load_ps(row.add(16 * j));
-                    a[j] = _mm512_fmadd_ps(x, w, a[j]);
-                    b[j] = _mm512_fmadd_ps(y, w, b[j]);
-                }
-                row = row.wrapping_add(128);
-            }
-            for j in 0..8 {
-                _mm512_storeu_ps(o0.as_mut_ptr().add(at + 16 * j), a[j]);
-                _mm512_storeu_ps(o1.as_mut_ptr().add(at + 16 * j), b[j]);
-            }
-        }
-    }
-}
-
-/// The second layer's weights as whole numbers of 16 bits: half the memory to go through, and twice the products a step. Each unit has a scale of
-/// its own, as large as keeps its sum within 32 bits whatever the inputs (which are within 1), so a weight is off by about a 10,000th of the largest.
-#[derive(Clone, Debug)]
-pub struct Short {
-    /// blocks of 128 units; in each, for every two inputs, their two weights to each unit side by side
-    w: Vec<Shorts>,
-    /// by unit: what its sum is multiplied by
-    back: Vec<f32>,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C, align(64))]
-struct Shorts([i16; 32]);
-
-/// Whether networks read from here on use `Short`.
-pub static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// An input of 1 as a whole number.
-const ONE: f32 = 2048.0;
-
-/// `n` rows of `h` weights for `layer_short`.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-fn pack_short(rows: &[f32], h: usize) -> Option<Short> {
-    let n = rows.len() / h;
-    if h % 128 != 0 || n % 2 != 0 || !std::arch::is_x86_feature_detected!("avx512vnni") {
-        return None;
-    }
-    let scale: Vec<f32> = (0..h)
-        .map(|j| {
-            let (sum, top) = (0..n).fold((0.0f32, 1e-9f32), |(s, t), i| (s + rows[i * h + j].abs(), t.max(rows[i * h + j].abs())));
-            (2.0e9 / ONE / (sum + 1e-6)).min(32000.0 / top)
-        })
-        .collect();
-    let mut w = Vec::with_capacity(n * h / 32);
-    for at in (0..h).step_by(128) {
-        for i in (0..n).step_by(2) {
-            for j in 0..8 {
-                w.push(Shorts(std::array::from_fn(|k| {
-                    let u = at + 16 * j + k / 2;
-                    (rows[(i + k % 2) * h + u] * scale[u]).round() as i16
-                })));
-            }
-        }
-    }
-    Some(Short { w, back: scale.iter().map(|s| 1.0 / (s * ONE)).collect() })
-}
-
-/// `layer_packed` with whole numbers (`Short`).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn layer_short(outs: [&mut [f32]; 2], bias: &[f32], rows: &Short, xs: [&[f32]; 2]) {
-    use std::arch::x86_64::*;
-    let h = bias.len();
-    let n = xs[0].len();
-    assert!(h % 128 == 0 && n % 2 == 0 && n <= 1024 && xs[1].len() == n && rows.w.len() * 32 == n * h && rows.back.len() == h && outs.iter().all(|o| o.len() == h));
-    let mut whole = [[Shorts([0; 32]); 32]; 2];
-    for (x, w) in xs.iter().zip(whole.iter_mut()) {
-        let to = w.as_mut_ptr() as *mut i16;
-        let one = _mm512_set1_ps(ONE);
-        for i in (0..n / 16 * 16).step_by(16) {
-            let v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(x.as_ptr().add(i)), one));
-            _mm256_storeu_si256(to.add(i) as *mut __m256i, _mm512_cvtsepi32_epi16(v));
-        }
-        for i in n / 16 * 16..n {
-            *to.add(i) = (x[i] * ONE).round() as i16;
-        }
-    }
-    let (x, y) = (whole[0].as_ptr() as *const i32, whole[1].as_ptr() as *const i32);
-    let [o0, o1] = outs;
-    let mut row = rows.w.as_ptr() as *const i32;
-    for at in (0..h).step_by(128) {
-        let mut a = [_mm512_setzero_si512(); 8];
-        let mut b = a;
-        for i in 0..n / 2 {
-            let (x, y) = (_mm512_set1_epi32(*x.add(i)), _mm512_set1_epi32(*y.add(i)));
-            for j in 0..8 {
-                _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(AHEAD + 16 * j) as *const i8);
-                let w = _mm512_load_si512(row.add(16 * j) as *const __m512i);
-                a[j] = _mm512_dpwssd_epi32(a[j], x, w);
-                b[j] = _mm512_dpwssd_epi32(b[j], y, w);
-            }
-            row = row.wrapping_add(128);
-        }
-        for j in 0..8 {
-            let (back, from) = (_mm512_loadu_ps(rows.back.as_ptr().add(at + 16 * j)), _mm512_loadu_ps(bias.as_ptr().add(at + 16 * j)));
-            _mm512_storeu_ps(o0.as_mut_ptr().add(at + 16 * j), _mm512_fmadd_ps(_mm512_cvtepi32_ps(a[j]), back, from));
-            _mm512_storeu_ps(o1.as_mut_ptr().add(at + 16 * j), _mm512_fmadd_ps(_mm512_cvtepi32_ps(b[j]), back, from));
-        }
-    }
-}
-
-/// `layer_short` for one view.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn layer_short_one(out: &mut [f32], bias: &[f32], rows: &Short, xs: &[f32]) {
-    use std::arch::x86_64::*;
-    let (h, n) = (bias.len(), xs.len());
-    assert!(h % 128 == 0 && n % 16 == 0 && n <= 1024 && rows.w.len() * 32 == n * h && rows.back.len() == h && out.len() == h);
-    let mut whole = [Shorts([0; 32]); 32];
-    let to = whole.as_mut_ptr() as *mut i16;
-    let one = _mm512_set1_ps(ONE);
-    for i in (0..n).step_by(16) {
-        let v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xs.as_ptr().add(i)), one));
-        _mm256_storeu_si256(to.add(i) as *mut __m256i, _mm512_cvtsepi32_epi16(v));
-    }
-    let x = whole.as_ptr() as *const i32;
-    let mut row = rows.w.as_ptr() as *const i32;
-    for at in (0..h).step_by(128) {
-        let mut a = [_mm512_setzero_si512(); 8];
-        for i in 0..n / 2 {
-            let x = _mm512_set1_epi32(*x.add(i));
-            for j in 0..8 {
-                _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(AHEAD + 16 * j) as *const i8);
-                a[j] = _mm512_dpwssd_epi32(a[j], x, _mm512_load_si512(row.add(16 * j) as *const __m512i));
-            }
-            row = row.wrapping_add(128);
-        }
-        for j in 0..8 {
-            let (back, from) = (_mm512_loadu_ps(rows.back.as_ptr().add(at + 16 * j)), _mm512_loadu_ps(bias.as_ptr().add(at + 16 * j)));
-            _mm512_storeu_ps(out.as_mut_ptr().add(at + 16 * j), _mm512_fmadd_ps(_mm512_cvtepi32_ps(a[j]), back, from));
-        }
-    }
-}
-
-/// How far ahead `layer_packed` asks for weights.
-const AHEAD: usize = 128 * 6;
-
-/// `n` rows of `h` weights in the order `layer_packed` reads them.
-fn pack_rows(rows: &[f32], h: usize) -> Packed {
-    let n = rows.len() / h;
-    let mut out = Vec::with_capacity(rows.len() / 16);
-    for at in (0..h).step_by(128) {
-        for i in 0..n {
-            for j in 0..8 {
-                out.push(Wide(rows[i * h + at + 16 * j..i * h + at + 16 * j + 16].try_into().unwrap()));
-            }
-        }
-    }
-    Packed(out)
-}
-
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-fn layer_two(_: [&mut [f32]; 2], _: &[f32], _: &[f32], _: [&[f32]; 2]) -> bool {
-    false
-}
-
 /// A whole layer before its units' curve: `out[j] = bias[j] + the sum over the n inputs of
 /// input k's value times its weight to unit j`, in blocks of 32 units (then 8, 4 and single
 /// ones for what is left).
@@ -990,22 +667,6 @@ fn layer_two(_: [&mut [f32]; 2], _: &[f32], _: &[f32], _: [&[f32]; 2]) -> bool {
 fn layer<'w>(out: &mut [f32], bias: &[f32], n: usize, input: impl Fn(usize) -> (f32, &'w [f32])) {
     let h = out.len();
     let mut at = 0;
-    // 128 at once with 512-bit registers, which take twice as many units a step
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    while at + 256 <= h {
-        wider(out, bias, at, n, &input);
-        at += 256;
-    }
-    if cfg!(target_feature = "avx512f") {
-        while at + 128 <= h {
-            wide(out, bias, at, n, &input);
-            at += 128;
-        }
-    }
-    while at + 64 <= h {
-        block::<64>(out, bias, at, n, &input);
-        at += 64;
-    }
     while at + 32 <= h {
         block::<32>(out, bias, at, n, &input);
         at += 32;
@@ -1097,21 +758,7 @@ pub struct PvNet {
     pub h1: usize,
     pub h2: usize,
     pub w: Vec<f32>,
-    /// the second layer's weights in the order `layer_packed` reads them, made from `w` at its first use (so `w` must not change after)
-    pub pack: std::sync::OnceLock<Packed>,
-    /// the same as whole numbers of 16 bits, for `layer_short`; None where the processor has not the step it takes
-    pub short: std::sync::OnceLock<Option<Short>>,
-    /// the first layer's, for `hidden_many`
-    pub first: std::sync::OnceLock<Packed>,
 }
-
-/// Weights for `layer_packed`: a block of units after the other, each block row by row, at an address the registers like.
-#[derive(Clone, Debug)]
-pub struct Packed(Vec<Wide>);
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C, align(64))]
-struct Wide([f32; 16]);
 
 /// The network's reading of a position.
 pub struct Eval {
@@ -1140,7 +787,7 @@ impl PvNet {
             *v = r(0.15);
         }
         // the two outputs start at zero
-        PvNet { map: map.to_string(), n_in: IN, h1, h2, w, pack: Default::default(), short: Default::default(), first: Default::default() }
+        PvNet { map: map.to_string(), n_in: IN, h1, h2, w }
     }
 
     /// Where each part of this network's weights starts.
@@ -1173,7 +820,12 @@ impl PvNet {
         w.extend_from_slice(&self.w[..old.b1]);
         w.resize(IN * self.h1, 0.0);
         w.extend_from_slice(&self.w[old.b1..]);
-        PvNet { map: self.map.clone(), n_in: IN, h1: self.h1, h2: self.h2, w, pack: Default::default(), short: Default::default(), first: Default::default() }
+        PvNet { map: self.map.clone(), n_in: IN, h1: self.h1, h2: self.h2, w }
+    }
+
+    /// Whether it has learned anything from how long ago things were seen (`State::since`).
+    pub fn reads_since(&self) -> bool {
+        self.n_in == IN && self.w[B_SINCE * self.h1..IN * self.h1].iter().any(|w| *w != 0.0)
     }
 
     /// One pass over one view's inputs.
@@ -1201,219 +853,6 @@ impl PvNet {
             p.a2[j] = act(p.z2[j]);
         }
         p.g = w[l.vb] + dot(&w[l.vw..l.vw + h2], &p.a2[..h2]);
-    }
-
-    /// `hidden` for both fighters' views of one position: each view's score, with its second hidden layer left in `a2`.
-    pub fn hidden_two(&self, x: &[Inputs; 2], p: &mut [Pass; 2]) {
-        let (h1, h2) = (self.h1, self.h2);
-        let l = self.layout();
-        let w = &self.w;
-        for f in 0..2 {
-            let (x, p) = (&x[f], &mut p[f]);
-            layer(&mut p.z1[..h1], &w[l.b1..l.b1 + h1], self.count(x), |k| {
-                let i = x.idx[k] as usize;
-                (x.val[k], &w[l.t1 + i * h1..l.t1 + (i + 1) * h1])
-            });
-            for j in 0..h1 {
-                p.a1[j] = act(p.z1[j]);
-            }
-        }
-        let [p, q] = p;
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-        let packed = h2 % 128 == 0 && if let Some(rows) = self.short.get_or_init(|| if SHORT.load(std::sync::atomic::Ordering::Relaxed) { pack_short(&w[l.t2..l.t2 + h1 * h2], h2) } else { None }) {
-            // SAFETY: `pack_short` made the table only where the processor has the steps
-            unsafe { layer_short([&mut p.z2[..h2], &mut q.z2[..h2]], &w[l.b2..l.b2 + h2], rows, [&p.a1[..h1], &q.a1[..h1]]) };
-            true
-        } else {
-            let rows = self.pack.get_or_init(|| pack_rows(&w[l.t2..l.t2 + h1 * h2], h2));
-            layer_packed([&mut p.z2[..h2], &mut q.z2[..h2]], &w[l.b2..l.b2 + h2], rows, [&p.a1[..h1], &q.a1[..h1]]);
-            true
-        };
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-        let packed = false;
-        if !packed && !layer_two([&mut p.z2[..h2], &mut q.z2[..h2]], &w[l.b2..l.b2 + h2], &w[l.t2..l.t2 + h1 * h2], [&p.a1[..h1], &q.a1[..h1]]) {
-            for p in [&mut *p, &mut *q] {
-                let a1 = &p.a1;
-                layer(&mut p.z2[..h2], &w[l.b2..l.b2 + h2], h1, |i| (a1[i], &w[l.t2 + i * h2..l.t2 + (i + 1) * h2]));
-            }
-        }
-        for p in [p, q] {
-            for j in 0..h2 {
-                p.a2[j] = act(p.z2[j]);
-            }
-            p.g = w[l.vb] + dot(&w[l.vw..l.vw + h2], &p.a2[..h2]);
-        }
-    }
-
-    /// `hidden` in whole numbers where the processor has the steps (`Short`), as `hidden_two` does it.
-    pub fn hidden_one(&self, x: &Inputs, p: &mut Pass) {
-        let two = [self; 2];
-        Self::hidden_each(two, [x, x], [Some(p), None]);
-    }
-
-    /// `hidden_two` with a network of its own for each fighter's view.
-    pub fn hidden_pair(nets: [&PvNet; 2], x: &[Inputs; 2], p: &mut [Pass; 2]) {
-        if std::ptr::eq(nets[0], nets[1]) {
-            return nets[0].hidden_two(x, p);
-        }
-        let [p, q] = p;
-        Self::hidden_each(nets, [&x[0], &x[1]], [Some(p), Some(q)]);
-    }
-
-    fn hidden_each(nets: [&PvNet; 2], x: [&Inputs; 2], p: [Option<&mut Pass>; 2]) {
-        for (f, p) in p.into_iter().enumerate() {
-            let Some(p) = p else { continue };
-            let (net, x) = (nets[f], x[f]);
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-            {
-                let (h1, h2) = (net.h1, net.h2);
-                let l = net.layout();
-                let w = &net.w;
-                if h2 % 128 == 0 {
-                    if let Some(rows) = net.short.get_or_init(|| if SHORT.load(std::sync::atomic::Ordering::Relaxed) { pack_short(&w[l.t2..l.t2 + h1 * h2], h2) } else { None }) {
-                        layer(&mut p.z1[..h1], &w[l.b1..l.b1 + h1], net.count(x), |k| {
-                            let i = x.idx[k] as usize;
-                            (x.val[k], &w[l.t1 + i * h1..l.t1 + (i + 1) * h1])
-                        });
-                        for j in 0..h1 {
-                            p.a1[j] = act(p.z1[j]);
-                        }
-                        // SAFETY: `pack_short` made the table only where the processor has the steps
-                        unsafe { layer_short_one(&mut p.z2[..h2], &w[l.b2..l.b2 + h2], rows, &p.a1[..h1]) };
-                        for j in 0..h2 {
-                            p.a2[j] = act(p.z2[j]);
-                        }
-                        p.g = w[l.vb] + dot(&w[l.vw..l.vw + h2], &p.a2[..h2]);
-                        continue;
-                    }
-                }
-            }
-            net.hidden(x, p);
-        }
-    }
-
-    /// `numbers_two` with a network of its own for each fighter.
-    pub fn numbers_pair(nets: [&PvNet; 2], a2: [&[f32]; 2], logits: &mut [[f32; CLASSES]; 2]) {
-        if std::ptr::eq(nets[0], nets[1]) {
-            return nets[0].numbers_two(a2, logits);
-        }
-        for f in 0..2 {
-            let (net, a2) = (nets[f], a2[f]);
-            let (l, w) = (net.layout(), &net.w);
-            layer(&mut logits[f], &w[l.pb..l.pb + CLASSES], net.h2, |j| (a2[j], &w[l.tp + j * CLASSES..l.tp + (j + 1) * CLASSES]));
-        }
-    }
-
-    /// `hidden_two` for many positions together, the same numbers to the last bit. The weights are gone through once, in pieces that
-    /// fit the nearest cache, and every position takes its sums from a piece before the next one is fetched: a large network's weights
-    /// come from slow memory, and fetching them is then shared by all the positions.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    pub fn hidden_many(&self, x: &[&[Inputs; 2]], p: &mut [[Pass; 2]]) {
-        use std::arch::x86_64::*;
-        const ROWS: usize = 64;
-        let (h1, h2) = (self.h1, self.h2);
-        let l = self.layout();
-        let w = &self.w;
-        assert!(x.len() == p.len() && h1 % 128 == 0 && h2 % 128 == 0);
-        let first = self.first.get_or_init(|| pack_rows(&w[l.t1..l.t1 + self.n_in * h1], h1));
-        let rows = self.pack.get_or_init(|| pack_rows(&w[l.t2..l.t2 + h1 * h2], h2));
-        // SAFETY: the packed weights are `n_in` by `h1` and `h1` by `h2` numbers in blocks of 128 units, every input's number is
-        // checked to be under `n_in`, and a prefetch past the end does nothing
-        unsafe {
-            for at in (0..h1).step_by(128) {
-                let table = (first.0.as_ptr() as *const f32).add(at * self.n_in);
-                let bias = w.as_ptr().add(l.b1 + at);
-                for (x, p) in x.iter().zip(p.iter_mut()) {
-                    for (x, p) in x.iter().zip(p.iter_mut()) {
-                        let n = self.count(x);
-                        let (idx, val) = (&x.idx[..n], &x.val[..n]);
-                        let mut a: [__m512; 8] = std::array::from_fn(|j| _mm512_loadu_ps(bias.add(16 * j)));
-                        for (k, (i, v)) in idx.iter().zip(val).enumerate() {
-                            assert!((*i as usize) < self.n_in);
-                            if let Some(i) = idx.get(k + 6) {
-                                for j in 0..8 {
-                                    _mm_prefetch::<_MM_HINT_T0>(table.wrapping_add(*i as usize * 128 + 16 * j) as *const i8);
-                                }
-                            }
-                            let row = table.add(*i as usize * 128);
-                            let v = _mm512_set1_ps(*v);
-                            for j in 0..8 {
-                                a[j] = _mm512_fmadd_ps(v, _mm512_load_ps(row.add(16 * j)), a[j]);
-                            }
-                        }
-                        for j in 0..8 {
-                            _mm512_storeu_ps(p.z1.as_mut_ptr().add(at + 16 * j), a[j]);
-                        }
-                    }
-                }
-            }
-            for p in p.iter_mut().flatten() {
-                for j in 0..h1 {
-                    p.a1[j] = act(p.z1[j]);
-                }
-                p.z2[..h2].copy_from_slice(&w[l.b2..l.b2 + h2]);
-            }
-            let mut piece = rows.0.as_ptr() as *const f32;
-            let step = ROWS * 128 / x.len().max(1);
-            for at in (0..h2).step_by(128) {
-                for from in (0..h1).step_by(ROWS) {
-                    for (k, p) in p.iter_mut().enumerate() {
-                        // a share of the next piece, on its way while this one is worked on
-                        let next = piece.wrapping_add(ROWS * 128);
-                        let mut c = k * step;
-                        let [p, q] = p;
-                        let mut a: [__m512; 8] = std::array::from_fn(|j| _mm512_loadu_ps(p.z2.as_ptr().add(at + 16 * j)));
-                        let mut b: [__m512; 8] = std::array::from_fn(|j| _mm512_loadu_ps(q.z2.as_ptr().add(at + 16 * j)));
-                        for i in 0..ROWS {
-                            let end = k * step + (i + 1) * step / ROWS;
-                            while c < end {
-                                _mm_prefetch::<_MM_HINT_T1>(next.wrapping_add(c) as *const i8);
-                                c += 16;
-                            }
-                            let row = piece.add(128 * i);
-                            let x = _mm512_set1_ps(*p.a1.get_unchecked(from + i));
-                            let y = _mm512_set1_ps(*q.a1.get_unchecked(from + i));
-                            for j in 0..8 {
-                                let w = _mm512_load_ps(row.add(16 * j));
-                                a[j] = _mm512_fmadd_ps(x, w, a[j]);
-                                b[j] = _mm512_fmadd_ps(y, w, b[j]);
-                            }
-                        }
-                        for j in 0..8 {
-                            _mm512_storeu_ps(p.z2.as_mut_ptr().add(at + 16 * j), a[j]);
-                            _mm512_storeu_ps(q.z2.as_mut_ptr().add(at + 16 * j), b[j]);
-                        }
-                    }
-                    piece = piece.wrapping_add(ROWS * 128);
-                }
-            }
-        }
-        for p in p.iter_mut().flatten() {
-            for j in 0..h2 {
-                p.a2[j] = act(p.z2[j]);
-            }
-            p.g = w[l.vb] + dot(&w[l.vw..l.vw + h2], &p.a2[..h2]);
-        }
-    }
-
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-    pub fn hidden_many(&self, x: &[&[Inputs; 2]], p: &mut [[Pass; 2]]) {
-        for (x, p) in x.iter().zip(p) {
-            self.hidden_two(x, p);
-        }
-    }
-
-    /// `numbers` for both fighters at once, from their second hidden layers.
-    pub fn numbers_two(&self, a2: [&[f32]; 2], logits: &mut [[f32; CLASSES]; 2]) {
-        let l = self.layout();
-        let h2 = self.h2;
-        let w = &self.w;
-        let [m, n] = logits;
-        if !layer_two([m, n], &w[l.pb..l.pb + CLASSES], &w[l.tp..l.tp + h2 * CLASSES], a2) {
-            for (out, a2) in [m, n].into_iter().zip(a2) {
-                layer(out, &w[l.pb..l.pb + CLASSES], h2, |j| (a2[j], &w[l.tp + j * CLASSES..l.tp + (j + 1) * CLASSES]));
-            }
-        }
     }
 
     /// The rest of a pass: the number for each kind of turn, from the second hidden layer that
@@ -1482,15 +921,6 @@ impl PvNet {
         Eval { v0: ((g0 - p.g) * 0.5).tanh(), logits: [l0, p.logits] }
     }
 
-    /// Gives the second block of ages the weights of the first, so that a program that tells the other fighter's view its ages there
-    /// (all made before Dec 23, and the chip's search) reads the same as one that tells them in the first.
-    pub fn one_ages(&mut self) {
-        if self.n_in == IN {
-            self.w.copy_within(B_SINCE * self.h1..(B_SINCE + N_SINCE) * self.h1, (B_SINCE + N_SINCE) * self.h1);
-            (self.pack, self.short, self.first) = Default::default();
-        }
-    }
-
     pub fn save(&self, path: &std::path::Path, note: &serde_json::Value) -> std::io::Result<()> {
         let json = serde_json::json!({ "kind": "pvnet", "map": self.map, "h1": self.h1, "h2": self.h2, "in": self.n_in, "classes": CLASSES, "note": note, "w": self.w });
         std::fs::write(path, serde_json::to_string(&json).unwrap_or_default())
@@ -1509,7 +939,7 @@ impl PvNet {
         if w.len() != layout(n_in, h1, h2).len {
             return None;
         }
-        Some(PvNet { map: v.get("map").and_then(|m| m.as_str()).unwrap_or("").to_string(), n_in, h1, h2, w, pack: Default::default(), short: Default::default(), first: Default::default() })
+        Some(PvNet { map: v.get("map").and_then(|m| m.as_str()).unwrap_or("").to_string(), n_in, h1, h2, w })
     }
 }
 

@@ -7,8 +7,9 @@ publish.workspace = true
 [dependencies]
 victris-engine = { path = "../engine" }
 victris-fleet = { path = "../fleet" }
+victris-exact = { path = "../exact" }
 victris-gpunet = { path = "../gpunet" }
-victris-forest = { path = "../forest" }
+victris-gpusearch = { path = "../gpusearch" }
 serde_json = "1"
 tungstenite = { version = "0.24", features = ["native-tls"] }
 ctrlc = { version = "3", features = ["termination"] }

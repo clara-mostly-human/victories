@@ -27,10 +27,31 @@ fn main() {
     let a = load("--a", "A");
     let b = load("--b", "B");
     // (the ladder bot plays its first moves without the big networks; games here start with them)
-    for dir in [&a.tree_pv_gpu_dir, &b.tree_pv_gpu_dir] {
-        if !dir.is_empty() {
-            marshal::gpu::wait(dir);
+    // (ARENA_STAND_IN=1: this processor in the GPU's place, so that a playbook of a bot with `tree_pv_flow` plays here by the same way as there)
+    marshal::gpuflow::STAND_IN.store(std::env::var("ARENA_STAND_IN").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
+    // (a folder of networks has the stores of the playbooks that name it)
+    let trees = [&a, &b].iter().map(|p| [&a, &b].iter().filter(|q| q.tree_pv_flow && q.tree_pv_gpu_dir == p.tree_pv_gpu_dir).count()).max().unwrap_or(0) * threads.max(1);
+    marshal::gpuflow::STORES.store(trees.max(1), std::sync::atomic::Ordering::Relaxed);
+    for p in [&a, &b] {
+        if !p.tree_pv_gpu_dir.is_empty() {
+            marshal::gpu::wait(&p.tree_pv_gpu_dir);
+            if p.tree_pv_flow {
+                marshal::gpuflow::wait(&p.tree_pv_gpu_dir, p.flow_ways());
+            }
         }
+    }
+    // ARENA_SILENT=EVERY,FOR: every EVERY ms the GPU gives no answers for FOR ms, which shows how the
+    // bot decides on such ticks and after them (with ARENA_THINK=1)
+    if let Some((every, silent)) = std::env::var("ARENA_SILENT").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }) {
+        std::thread::spawn(move || loop {
+            for (on, ms) in [(false, every), (true, silent)] {
+                marshal::gpuflow::SILENT.store(on, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        });
     }
     let t0 = Instant::now();
     // --b-clone: B is the sparring partner cloned from the ladder's strong bots.

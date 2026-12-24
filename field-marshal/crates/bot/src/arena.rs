@@ -85,6 +85,8 @@ fn starts(engine: &Engine) -> Option<std::sync::Arc<Vec<victris_engine::azdata::
 /// play on from there. The saved ticks teach nothing (ARENA_AZ saves them without lessons,
 /// as azgen does with --from); the game, its lessons and its replay carry the saved seed.
 pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from: Option<&victris_engine::azdata::GameLog>) -> GameResult {
+    let books = books.map(|b| b.map(|b| b.on_map(&engine.map.name)));
+    let books = [books[0].as_ref(), books[1].as_ref()];
     let pool = if from.is_none() { starts(engine) } else { None };
     let share: f64 = std::env::var("ARENA_SETUP_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
     // which games start in a trap and which trap: drawn from the seed, so a run is the same every time
@@ -119,6 +121,12 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
         if books[i].map(|b| b.track_shot_origin).unwrap_or(false) {
             trackers[i].shot_origin = true;
         }
+        if books[i].map(|b| b.track_heard_shot).unwrap_or(false) {
+            trackers[i].heard_shot = true;
+        }
+        trackers[i].unseen_deeds = books[i].map(|b| b.track_unseen).unwrap_or(false);
+        trackers[i].healing = books[i].map(|b| b.track_healing).unwrap_or(false);
+        trackers[i].dark = books[i].and_then(|b| crate::dark::begin(b, &engine));
     }
     let mut prev: [Option<RawTurn>; 2] = [None, None];
     let mut events = Vec::new();
@@ -161,7 +169,12 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
     let notes: Option<Vec<String>> = std::env::var("ARENA_AZ_NOTES").ok().map(|v| v.split(',').map(|x| x.trim().to_string()).collect());
     let mut lessons: Vec<victris_engine::azdata::TickLog> = Vec::new();
     let timing = std::env::var_os("ARENA_THINK").is_some();
-    while s.result.is_none() {
+    // ARENA_SLOW=MS (with ARENA_THINK=1): the decisions that took longer than this are printed, with their ticks
+    let slow: Option<f64> = std::env::var("ARENA_SLOW").ok().and_then(|v| v.parse().ok());
+    // ARENA_STOP=N: a game ends after N ticks with no winner, and nothing of it is saved. For
+    // timing decisions, not for scores.
+    let stop: i32 = std::env::var("ARENA_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(i32::MAX);
+    while s.result.is_none() && s.tick < stop {
         let mut pol = [[0u8; victris_engine::pvnet::CLASSES]; 2];
         // where each teaching fighter's search put the other when it could not see it
         let mut guess: [Option<[i32; 2]>; 2] = [None; 2];
@@ -210,8 +223,13 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             let d = decide(&trackers[i], &view, book);
             if timing {
                 note_think(&book.name, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
+                if let Some(over) = slow.filter(|o| thinking.elapsed().as_secs_f64() * 1e3 > *o) {
+                    eprintln!("over {over} ms: {} tick {} {} {:.0} ms, {} lines", book.name, s.tick, d.note, thinking.elapsed().as_secs_f64() * 1e3, d.sims);
+                }
             }
-            if az.is_some() && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
+            // (a turn that the rules take from it teaches nothing about turns)
+            let ours = s.fighters[i].state == victris_engine::state::FState::Idle;
+            if az.is_some() && ours && d.note.starts_with("pv") && teach.as_deref().map(|n| n == book.name).unwrap_or(true)
                 && notes.as_ref().map(|n| n.iter().any(|x| x == d.note)).unwrap_or(true)
             {
                 crate::policy::LAST_ROOT.with(|l| {
@@ -348,7 +366,10 @@ pub fn play_from(engine: &Engine, seed: i64, books: [Option<&Playbook>; 2], from
             }
         }
     }
-    let r = s.result.unwrap();
+    let Some(r) = s.result else {
+        out.ticks = s.tick;
+        return out;
+    };
     if let Some(path) = az {
         // saved only when the saved game replays to the same end (the format must carry every turn exactly)
         if let Some(z) = victris_engine::pvsearch::outcome(&s) {
@@ -448,8 +469,19 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
             e.rules.limits.match_budget_ms = (e.rules.limits.match_budget_ms as f64 * clock) as i32;
         }
     }
+    // (as a bot that has been up for a minute; ARENA_COLD=1: as one whose first match comes at once)
+    if std::env::var_os("ARENA_COLD").is_some() {
+        [Some(a), b].into_iter().flatten().for_each(crate::policy::read_ahead);
+    } else {
+        let names: Vec<String> = engines.iter().map(|e| e.map.name.clone()).collect();
+        [Some(a), b].into_iter().flatten().for_each(|p| crate::policy::ready(p, &names));
+    }
+    // ARENA_TWINS=0: each start is played once, the seats by turns. Two bots that search by lines and draw
+    // nothing play the same game again, mirrored, with the seats swapped: it adds a game but tells nothing.
+    let twins = std::env::var("ARENA_TWINS").map(|v| v != "0").unwrap_or(true);
     let jobs: Vec<(usize, i64, bool)> = (0..pairs)
         .flat_map(|k| (0..engines.len()).flat_map(move |m| [(m, first_seed + k as i64, false), (m, first_seed + k as i64, true)]))
+        .filter(|j| twins || j.2 == ((j.1 - first_seed) % 2 == 1))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut total = Tally::default();
@@ -457,18 +489,14 @@ pub fn run_match_with(a: &Playbook, b: Option<&Playbook>, pairs: u32, first_seed
         let handles: Vec<_> = (0..threads.max(1))
             .map(|_| {
                 scope.spawn(|| {
+                    // (on the cores that a live bot has)
+                    victris_gpusearch::rank::fast();
                     let mut t = Tally::default();
                     loop {
                         let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(&(m, seed, swapped)) = jobs.get(j) else { break };
                         let books = if swapped { [b, Some(a)] } else { [Some(a), b] };
                         let g = play_with(&engines[m], seed, books);
-                        {
-                            let (ia, ib) = if swapped { (1, 0) } else { (0, 1) };
-                            let d = |k: usize| g.stats[k][..4].iter().map(|v| *v as i64).sum::<i64>();
-                            let r = match g.winner { None => 'D', Some(w) if w == ia => 'A', Some(_) => 'B' };
-                            println!("GAME {} {seed} {} {r} ticks {} dealt {} {} zone {} {} power {} {} health {} {}", engines[m].map.name, swapped as u8, g.ticks, d(ia), d(ib), g.stats[ia][4], g.stats[ib][4], g.stats[ia][8], g.stats[ib][8], g.stats[ia][9], g.stats[ib][9]);
-                        }
                         t.games += 1;
                         t.ticks += g.ticks as u64;
                         t.mismatches += g.mismatches;

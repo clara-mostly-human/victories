@@ -436,16 +436,16 @@ pub fn launchd_loaded(label: &str) -> bool {
     Command::new("launchctl").arg("print").arg(format!("gui/{}/{label}", uid())).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
-/// Copies this program to `data/bin/fleet`, so the agents do not run a binary that the next
-/// `cargo build` replaces.
-pub fn install_self(root: &Path) -> Result<PathBuf, String> {
+/// Copies this program to `data/bin/<name>` (`fleet` for every agent but the router's), so the
+/// agents do not run a binary that the next `cargo build` replaces.
+pub fn install_self(root: &Path, name: &str) -> Result<PathBuf, String> {
     let dir = data_dir(root).join("bin");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dest = dir.join("fleet");
+    let dest = dir.join(name);
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if me != dest {
         // Write beside it and rename: a running supervisor keeps the old file.
-        let tmp = dir.join("fleet.new");
+        let tmp = dir.join(format!("{name}.new"));
         std::fs::copy(&me, &tmp).map_err(|e| format!("cannot copy {}: {e}", me.display()))?;
         std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
     }

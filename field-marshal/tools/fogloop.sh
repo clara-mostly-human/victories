@@ -67,8 +67,6 @@
 #                         never shown is then hardly ever tried, so it is never learned
 #   <name>/wander         optional: the share of drawn turns in the lesson games (WANDER,
 #                         0.05 unless given; azgen used 0.25)
-#   osetup     optional, one line: FILE [SHARE]: start positions (as `setup`) for the opponent
-#              pieces only (share 1.0 unless given); the self-play pieces keep `setup`
 #   <name>/opponents.txt  optional, one line each: PAIRS PLAYBOOK.json. That many more pairs of
 #              lesson games a generation with the learner as fighter A against that playbook as
 #              fighter B (a bot forced to one style, say); only the learner's turns teach.
@@ -127,7 +125,7 @@ step() {
 #   live     as the bot plays on the ladder
 book() {
   kind=$1; dir=$2; lines=$3; wander=${4:-0}; seed=${5:-1}; roam=${6:-0}; wide=${7:-0}
-  live='"tree_value": 1.0, "tree_gen": 13, "tree_dash_burst": true, "tree_depth_buff": 24, "tree_quiet_buff": 10, "tree_threads": 1, "tree_reuse": true, "tree_slam_prior": 0.228, "tree_pv_weigh": 0.0, "tree_pv_lead": 256, "tree_pv_nodes": 150000, "tree_pv_fog_maps": ["columns-21", "pillars-21"]'
+  live='"tree_value": 1.0, "tree_gen": 13, "tree_dash_burst": true, "tree_depth_buff": 24, "tree_quiet_buff": 10, "tree_threads": 1, "tree_reuse": true, "tree_slam_prior": 0.228, "tree_pv_lead": 256, "tree_pv_nodes": 150000, "tree_pv_fog_maps": ["columns-21", "pillars-21"]'
   if [ $kind = learner ]; then
     own='"tree_pv_known": true, "tree_pv_open": true, "tree_pv_fog_ticks": 600, "tree_pv_corner_shots": true, "tree_pv_wall_shots": true'
     [ -s "$D/learner" ] && own=$(head -1 "$D/learner")
@@ -149,13 +147,6 @@ generation() {
   if [ -s $H/setup ]; then
     set -- $(head -1 $H/setup)
     [ -n "$1" ] && setup="ARENA_SETUP=$1 ARENA_SETUP_SHARE=${2:-0.5}"
-  fi
-  # $H/osetup = FILE [SHARE]: start positions for the opponent pieces only (SHARE 1.0 unless given);
-  # without it they start as the self-play pieces do (`setup`)
-  osetup="$setup"
-  if [ -s $H/osetup ]; then
-    set -- $(head -1 $H/osetup)
-    [ -n "$1" ] && osetup="ARENA_SETUP=$1 ARENA_SETUP_SHARE=${2:-1.0}"
   fi
   deep=""
   [ -s deep ] && [ -n "$setup" ] && deep="ARENA_SETUP_DEEP=$(head -1 deep | tr -cd '0-9,')"
@@ -216,7 +207,7 @@ generation() {
         case "$op" in ''|'#'*) continue ;; esac
         [ -s "$book_file" ] || continue
         sed "s/@LINES@/$lines/g" "$book_file" > d$p/o$k.json
-        step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ARENA_AZ_TEACH=A $osetup $deep $B/arena --pairs $op --seed $((7000+1000*g+50*k)) --threads $T --a d$p/a.json --b d$p/o$k.json > gen$g.o$k.txt 2>&1"
+        step "env ARENA_MAPS=$map ARENA_CLOCK=20 ARENA_AZ=$D/g$g.tmp ARENA_AZ_TEACH=A $setup $deep $B/arena --pairs $op --seed $((7000+1000*g+50*k)) --threads $T --a d$p/a.json --b d$p/o$k.json > gen$g.o$k.txt 2>&1"
       done < opponents.txt
     fi
     mv g$g.tmp g$g.az
