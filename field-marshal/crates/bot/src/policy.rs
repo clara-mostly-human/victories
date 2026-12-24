@@ -2293,9 +2293,23 @@ struct PvFlown {
     tick: i32,
     root: State,
     ours: RawTurn,
-    stamp: u64,
+    /// None: there is no tree, only what is expected of the opponent (`pv_expected`)
+    stamp: Option<u64>,
     /// the opponent's turns at the root with their lines, for `pv_guess_decide`: they outlast the tree
     theirs: Vec<(RawTurn, u32)>,
+}
+
+/// The opponent's turn as others than the search expect it (`theirs`: with the odds) where we send `ours` in `s`: should it be out of sight on the next tick,
+/// `pv_guess_decide` takes it from there, as it does after a search.
+pub fn pv_expected(t: &Tracker, s: &State, ours: RawTurn, theirs: &[(RawTurn, f32)]) {
+    let key = (t.seed, t.me);
+    let theirs = theirs.iter().map(|(turn, p)| (*turn, (p * 1e6) as u32)).collect();
+    PV_KEPT.with(|k| k.borrow_mut().remove(&key));
+    PV_FLOWN.with(|k| {
+        let mut k = k.borrow_mut();
+        k.retain(|other, _| other.0 == key.0);
+        k.insert(key, PvFlown { tick: s.tick, root: *s, ours, stamp: None, theirs });
+    });
 }
 
 /// Whether the playbook's searches run by `gpuflow`.
@@ -2553,7 +2567,8 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
     let pv_open = !visible && pb.tree_pv_open && t.from_spawn && t.enemy_last_seen.is_none() && !pb.tree_pv_dir.is_empty() && pv_net(&format!("{}/{}.json", pb.tree_pv_dir, e.map.name)).is_some();
     let pv_guess = pv_guess || pv_open;
     if visible && pb.search && pb.layers_seen && !pb.layers.is_empty() {
-        if let Some((turn, hp)) = crate::layers::turn(pb, e, &s, me, t.seed, t.think_cap_ms(pb.tree_ms) as u32) {
+        if let Some((turn, hp, theirs)) = crate::layers::turn(pb, e, &s, me, t.seed, t.think_cap_ms(pb.tree_ms) as u32) {
+            pv_expected(t, &s, turn, &theirs);
             return Decision { turn, sims: 0, score: hp as f64, note: "layers" };
         }
     }
@@ -2715,9 +2730,9 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
             let config = |nodes: u32| victris_engine::pvsearch::PvConfig { tactics: tactics(pb, e), lead_at: pb.tree_pv_lead, rays: pb.tree_pv_rays as usize, frosts: pb.tree_pv_frosts as usize, max_nodes: nodes as usize, blind: pb.blind_for(me), corner: pb.corner_for(me, &e.map.name), known: pb.tree_pv_known, even_root: pb.wide_root(), c: pb.pull(), ..*held };
             // everything but the tree on the GPU
             let mut silent = false;
-            if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().map(|k| k.stamp))).flatten() {
+            if let Some(mut seat) = flow_on(pb).then(|| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, flown.as_ref().and_then(|k| k.stamp))).flatten() {
                 let lines = if pb.tree_iters > 0 { pb.tree_iters } else { u32::MAX };
-                let from = flown.filter(|k| k.tick + 1 == s.tick).map(|k| k.root);
+                let from = flown.filter(|k| k.stamp.is_some() && k.tick + 1 == s.tick).map(|k| k.root);
                 let found = seat.search(e, None, &s, &config(pb.tree_pv_flow_nodes), from.as_ref(), lines, Some(started + std::time::Duration::from_millis(deadline)));
                 silent = matches!(found, Err(crate::gpuflow::Nothing::Silent));
                 if let Ok(f) = found {
@@ -2732,7 +2747,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
                         PV_FLOWN.with(|k| {
                             let mut k = k.borrow_mut();
                             k.retain(|other, _| other.0 == key.0);
-                            k.insert(key, PvFlown { tick: s.tick, root: s, ours: turn, stamp, theirs });
+                            k.insert(key, PvFlown { tick: s.tick, root: s, ours: turn, stamp: Some(stamp), theirs });
                         });
                     }
                     let wide = |x: usize| f.root[x].iter().map(|a| (a.0, a.1, a.2 as f64)).collect::<Vec<_>>();
@@ -4385,7 +4400,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
     let live = lines <= 512 && until.is_none();
     let (count, end) = if live { (u32::MAX, Some(Instant::now() + std::time::Duration::from_millis(5))) } else { (lines, until) };
     if let Some(mut k) = PV_FLOWN.with(|k| k.borrow_mut().remove(&key)) {
-        let seat = crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, Some(k.stamp));
+        let seat = k.stamp.and_then(|stamp| crate::gpuflow::seat(&pb.tree_pv_gpu_dir, pb.flow_ways(), e, Some(stamp)));
         let more = seat.and_then(|mut s| s.ponder(t.me, &k.ours, count, end));
         let done = more.as_ref().map_or(0, |m| m.0);
         if let Some((_, theirs)) = more {

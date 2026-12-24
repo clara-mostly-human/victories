@@ -43,6 +43,8 @@ const KEEN: f32 = 3.5;
 const ANY: f32 = 0.2;
 /// A tile they are on less likely than this is left out.
 const LEAST: f32 = 0.0003;
+/// A place less likely than this is left out of `Unseen::soon`.
+const RARELY: f32 = 0.001;
 /// The turns in which a shot of theirs is reckoned with, and the ticks our own moves are planned for.
 const TURNS: usize = 3;
 pub(crate) const PLAN: usize = 5;
@@ -1020,6 +1022,16 @@ impl<'a> Unseen<'a> {
         let mut all: Vec<_> = self.them.0.iter().enumerate().filter(|x| *x.1 > 1e-6).map(|(k, p)| (m.tile(m.tiles[k / w]), m.waits[k % w], *p)).collect();
         all.sort_by(|a, b| b.2.total_cmp(&a.2));
         all
+    }
+
+    /// Where they can be after this tick: each tile with the step ready and not, with the likeliest wait for the dash there, and how likely that is.
+    pub fn soon(&self) -> Vec<(P, Wait, f32)> {
+        let (m, w) = (self.t.m, self.t.w);
+        self.after(0).chunks(w).enumerate().flat_map(|(a, by_wait)| [false, true].map(|ready| {
+            let all = by_wait.iter().zip(&m.waits).filter(|x| (x.1.step == 0) == ready);
+            let most = all.clone().max_by(|a, b| a.0.total_cmp(b.0)).map_or(m.waits[0], |x| *x.1);
+            (m.tile(m.tiles[a]), most, all.map(|x| x.0).sum())
+        })).filter(|x| x.2 > RARELY).collect()
     }
 
     /// The `n` tiles they are likeliest on, each with its likeliest wait there; how likely each is among these.

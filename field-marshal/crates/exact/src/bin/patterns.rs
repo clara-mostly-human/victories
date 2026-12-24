@@ -1,12 +1,13 @@
 //! patterns TABLES games LIST OUT [--at-once 4] [--every 1] : what a position looks like, for each turn in sight and either side of the played games of LIST, beside what came of it.
 //! patterns TABLES own LIST OUT [--at-once 4] [--part 2] : the same from lessons of the blind self-play (`ownlog`), each side by the position as it believed it;
-//! one tick in `--part` of each side.
+//! one tick in `--part` of each side. At the end: what its own search made of the next 20 ticks on average (-1 lost to 1 won; past the end the result) and of this one, the hp of both
+//! after 24 ticks and whether it won.
 //! patterns TABLES turns LIST OUT [--at-once 4] [--part 20] : what the winner of a game chose: for one turn in sight in `--part` every turn it had, by the position after it (the other
 //! makes its likeliest move). In front: turn, 1 for the one it played, the hp of this tick, 0.
 //! patterns TABLES ways KEY OUT [--at-once 4] : the same for the positions each way of the played-out turns of KEY (json lines of `whatif`) leads to, by the other's likely moves.
 //! patterns TABLES heals LIST OUT [--at-once 4] [--part 3] [--power 1] : the race to the health pads (or the power pads) of the played games: one turn in `--part`, a row of 24 for each pad (`race`).
 //! patterns TABLES moves LIST OUT [--at-once 4] [--part 2] : what each side did in a turn in sight, for one turn in `--part`: `look` from its side, in front the game, the tick, its move
-//! as if the map were folded over like the position (0 stand, 1 to 8 step, 9 to 16 dash) and its attack (-1 none; else its number and 10 times where it is aimed: at the tile the other is on after that move of its, 17: none), at the end how likely the habits held that move, their likeliest one,
+//! as if the map were folded over like the position (0 stand, 1 to 8 step, 9 to 16 dash) and its attack (-1 none; else its number and 10 times the move of the other's it goes for (`aimed`), 17: none), at the end how likely the habits held that move, their likeliest one,
 //! how likely they held that, and how many moves it had.
 //!   (--net NET: by what today's bot, a search of 1600 lines with that network, would do in the other's place, its weapons too, in place of the habits.
 //!    --known 1: beside those, with odds -1, by what the other really did in the game.)
@@ -19,11 +20,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use victris_engine::crossing::onepass::oneturn::near_waits;
 use victris_engine::geom::chebyshev;
-use victris_engine::guess::folded;
+use victris_engine::guess::{aimed, folded};
 use victris_engine::map::PadKind;
 use victris_engine::movemap::facts::Facts;
 use victris_engine::movemap::{turn_of, GOS};
-use victris_engine::turn::{AttackIn, TargetIn};
 use victris_engine::step::zone_radius_at;
 use victris_engine::observe::can_see;
 use victris_engine::ownlog::{Game, BEFORE};
@@ -41,6 +41,8 @@ use victris_engine::Engine;
 use victris_exact::layers::Layers;
 
 const PAD: usize = 86 - WIDE;
+/// Over how many ticks after a turn of the self-play its searches are asked what they made of it.
+const SAID: usize = 20;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,6 +54,7 @@ fn main() {
     let (part, next) = (number("--part", 2), AtomicUsize::new(0));
     let near = near_waits(l.o.c.m);
     let known = number("--known", 0) > 0;
+    let value = args.windows(2).any(|a| a[0] == "--value" && a[1] == "1");
     let net = args.windows(2).find(|a| a[0] == "--net").map(|a| PvNet::load(std::path::Path::new(&a[1])).expect("cannot read the network"));
     let write = |rows: &[f32]| {
         let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -104,12 +107,9 @@ fn main() {
                     odds.sort_by(|a, b| b.1.total_cmp(&a.1));
                     let hit = odds.iter().find(|h| h.0 == go).map_or(0.0, |h| h.1);
                     let folded = |go: usize| folded(&r.engine, f[x].pos, go) as f32;
-                    // (where it is aimed: at the tile the other would be on after which of its moves, 17 for none of them)
+                    // (which move of the other's it goes for, 17 for none of them)
                     let attack = attack_of(&t.turns[x]).filter(|a| f[x].cd_attack[*a] == 0);
-                    let aim = match t.turns[x].attack {
-                        AttackIn::Named { target: TargetIn::Tile(at), .. } => (0..GOS).find(|h| l.o.c.landing(*h, f[1 - x].pos) == at).map_or(17.0, folded),
-                        _ => 17.0,
-                    };
+                    let aim = attack.and_then(|_| aimed(&l.o, &r.engine, &s, x, &RawTurn { attack: t.turns[x].attack, ..turn_of(go) })).map_or(17.0, folded);
                     all.extend([k as f32, s.tick as f32, folded(go), attack.map_or(-1.0, |a| a as f32 + 10.0 * aim)]);
                     all.extend(look(&l.o, &r.engine, &s, x, &near));
                     all.extend([hit, folded(odds[0].0), odds[0].1, odds.len() as f32, x as f32]);
@@ -156,6 +156,9 @@ fn main() {
             if g.z != 0 && last + 1 < l.e.rules.max_ticks as usize {
                 hp[last + 1][(g.z > 0) as usize] = 0.0;
             }
+            // (what each side's own search made of the ticks, for fighter 0; past the end the result)
+            let mut said = vec![[f32::NAN; 2]; last + 1];
+            g.recs.iter().for_each(|r| said[r.tick as usize][r.me as usize & 1] = r.q.unwrap_or(f32::NAN));
             let mut all = Vec::new();
             for r in g.recs.iter().filter(|r| r.kind != BEFORE && (r.tick as usize + r.me as usize) % part == 0 && r.s.fighters.iter().all(|f| f.alive) && can_see(&l.e.rules, &l.e.map, r.s.fighters[0].pos, r.s.fighters[1].pos)) {
                 let (t, x) = (r.tick as usize, r.me as usize);
@@ -163,7 +166,12 @@ fn main() {
                 if lead(t).is_nan() { continue }
                 all.extend([(k * 1000 + n) as f32, t as f32, lead(t + 12) - lead(t), lead(t + 24) - lead(t)]);
                 all.extend(look(&l.o, l.e, &r.s, x, &near));
-                all.extend([0.0; PAD]);
+                let (sign, won) = (if x == 0 { 1.0 } else { -1.0 }, g.z.signum() as f32);
+                let next: Vec<f32> = (t + 1..=t + SAID).map(|t| said.get(t).map_or(won, |q| q[x])).filter(|q| !q.is_nan()).collect();
+                let then = |n: usize| { let h = hp[(t + n).min(last + 1)]; [h[x], h[1 - x]] };
+                all.extend([if next.is_empty() { f32::NAN } else { sign * next.iter().sum::<f32>() / next.len() as f32 }, sign * said[t][x]]);
+                all.extend(then(24));
+                all.push(sign * won);
             }
             write(&all);
         }
@@ -221,6 +229,8 @@ fn main() {
         likely.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut likely: Vec<(RawTurn, f32)> = shares.unwrap_or_else(|| likely.iter().map(|h| (turn_of(h.0), h.1)).collect());
         likely.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // (with --value 1 what the network makes of the position for `x`, in the first number after the look)
+        let of = |to: &victris_engine::state::State| net.as_ref().filter(|_| value).map_or(0.0, |net| { let v = net.eval(l.e, to).v0; if x == 0 { v } else { -v } });
         let mut all = Vec::new();
         for (n, w) in j["ways"].as_array().unwrap().iter().enumerate().filter(|w| w.1["kind"] == "way") {
             let name = |a: Option<usize>| a.map(|a| l.e.rules.attacks[a].name.to_string());
@@ -236,8 +246,10 @@ fn main() {
                 l.e.step(&mut to, &t);
                 let lost = [x, 1 - x].map(|i| (s.fighters[i].hp - to.fighters[i].hp) as f32);
                 all.extend([k as f32, n as f32, *p, lost[1] - lost[0]]);
-                all.extend(if to.result.is_none() && to.fighters.iter().all(|f| f.alive) { look(&l.o, l.e, &to, x, &near).to_vec() } else { vec![0.0; WIDE] });
-                all.extend([0.0; PAD]);
+                let on = to.result.is_none() && to.fighters.iter().all(|f| f.alive);
+                all.extend(if on { look(&l.o, l.e, &to, x, &near).to_vec() } else { vec![0.0; WIDE] });
+                all.push(if on { of(&to) } else { 0.0 });
+                all.extend([0.0; PAD - 1]);
             }
             // (what the other really did there, as if we had known: odds -1, only when asked for)
             if let Some(real) = real {

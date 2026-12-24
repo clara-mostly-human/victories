@@ -4,10 +4,10 @@
 use crate::crossing::onepass::{oneturn::near_waits, OnePass};
 use crate::geom::{chebyshev, P};
 use crate::habits::may;
-use crate::movemap::{turn_of, GOS};
+use crate::movemap::{turn_of, Wait, GOS};
 use crate::observe::can_see;
 use crate::setupbook::weapons;
-use crate::state::{State, NO_BUFF};
+use crate::state::{FState, State, NO_BUFF};
 use crate::step::zone_radius_at;
 use crate::tactics::{played, Weighed};
 use crate::turn::{AttackIn, TargetIn};
@@ -23,22 +23,26 @@ const NOWHERE: i32 = 99;
 /// How much of the other's moves is gone through, the likeliest first.
 pub const LIKELY: f32 = 0.93;
 
+/// A question to one number of a position; the next node is `next`, or the one after it where the number is over `under`. A leaf asks what is never so and leads to itself.
 #[derive(Clone, Copy)]
 struct Node {
     under: f32,
     what: u16,
-    /// under it or as much, over it: the next, or a leaf (the number of it, negative, less one)
-    to: [i16; 2],
+    next: u16,
 }
 
-struct Tree {
-    nodes: Vec<Node>,
-    leaves: Vec<f32>,
-}
+/// How many trees are gone through side by side.
+const ABREAST: usize = 8;
 
 /// Trees whose leaves add up.
 pub struct Forest {
-    trees: Vec<Tree>,
+    /// of all trees, one after another; `next` counts from the first of its tree
+    nodes: Vec<Node>,
+    /// what each node adds: 0 where it isn't a leaf
+    leaves: Vec<f32>,
+    /// for every `ABREAST` trees where they begin (the last ones filled up with a tree that adds nothing) and how many questions the longest way through one of them has
+    begins: Vec<([u32; ABREAST], usize)>,
+    len: usize,
 }
 
 pub struct Patterns(Forest);
@@ -48,6 +52,8 @@ fn danger(e: &Engine, s: &State) -> [[f32; 3]; 2] {
     if s.projectiles().is_empty() && s.areas().is_empty() {
         return [[0.0, 0.0, GOS as f32]; 2];
     }
+    // (a move neither can make is standing still)
+    let can = |go: usize| s.fighters.iter().any(|f| f.state == FState::Idle && if go < 9 { f.cd_move } else { f.cd_dash } == 0);
     let run = |go: usize| {
         let mut n = *s;
         let was = n.fighters.map(|f| f.hp);
@@ -59,7 +65,8 @@ fn danger(e: &Engine, s: &State) -> [[f32; 3]; 2] {
         }
         [0, 1].map(|i| (was[i] - n.fighters[i].hp).max(0) as f32)
     };
-    let all: [[f32; 2]; GOS] = std::array::from_fn(run);
+    let still = run(0);
+    let all: [[f32; 2]; GOS] = std::array::from_fn(|go| if go > 0 && can(go) { run(go) } else { still });
     [0, 1].map(|i| {
         let least = all.iter().map(|x| x[i]).fold(f32::MAX, f32::min);
         [all[0][i], least, all.iter().filter(|x| x[i] <= least).count() as f32]
@@ -190,52 +197,90 @@ impl Forest {
             at += n;
             b.get(at - n..at).ok_or("the patterns end in the middle of a tree")
         };
-        let mut trees = Vec::new();
+        let (mut nodes, mut worth, mut begins, mut ways) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut left = b.len();
         while left > 0 {
             let n = u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;
             let two = |b: &[u8]| i16::from_le_bytes(b.try_into().unwrap());
-            let nodes: Vec<Node> = take((n - 1) * 10)?.chunks_exact(10).map(|c| Node { what: two(&c[..2]) as u16, to: [two(&c[2..4]), two(&c[4..6])], under: f32::from_le_bytes(c[6..].try_into().unwrap()) }).collect();
+            let asks: Vec<(usize, [i16; 2], f32)> = take((n - 1) * 10)?.chunks_exact(10).map(|c| (two(&c[..2]) as u16 as usize, [two(&c[2..4]), two(&c[4..6])], f32::from_le_bytes(c[6..].try_into().unwrap()))).collect();
             let leaves: Vec<f32> = take(n * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
             let fine = |k: &i16| if *k < 0 { ((-1 - k) as usize) < n } else { (*k as usize) < n - 1 };
-            if !nodes.iter().all(|x| x.to.iter().all(fine) && (x.what as usize) < wide) {
+            if !asks.iter().all(|x| x.1.iter().all(fine) && x.0 < wide) {
                 return Err("the patterns lead nowhere".into());
             }
             left -= 2 + (n - 1) * 10 + n * 4;
-            trees.push(Tree { nodes, leaves });
+            // (the two a question leads to side by side, a level at a time)
+            begins.push(nodes.len() as u32);
+            let mut level: Vec<i16> = vec![if asks.is_empty() { -1 } else { 0 }];
+            let (mut placed, mut deep) = (1, 0);
+            while !level.is_empty() {
+                let mut then = Vec::new();
+                for k in &level {
+                    let me = nodes.len() - *begins.last().unwrap() as usize;
+                    let (node, adds) = match *k {
+                        k if k < 0 => (Node { under: f32::INFINITY, what: 0, next: me as u16 }, leaves[(-1 - k) as usize]),
+                        k => {
+                            let (what, to, under) = asks[k as usize];
+                            then.extend(to);
+                            placed += 2;
+                            (Node { under, what: what as u16, next: placed as u16 - 2 }, 0.0)
+                        }
+                    };
+                    if placed > 2 * n {
+                        return Err("the patterns go round in circles".into());
+                    }
+                    nodes.push(node);
+                    worth.push(adds);
+                }
+                deep += (!then.is_empty()) as usize;
+                level = then;
+            }
+            ways.push(deep);
         }
-        Ok(Forest { trees })
+        let len = begins.len();
+        // (the tree that adds nothing)
+        nodes.push(Node { under: f32::INFINITY, what: 0, next: 0 });
+        worth.push(0.0);
+        let nothing = nodes.len() as u32 - 1;
+        let begins = begins.chunks(ABREAST).zip(ways.chunks(ABREAST)).map(|(b, w)| (std::array::from_fn(|k| *b.get(k).unwrap_or(&nothing)), *w.iter().max().unwrap())).collect();
+        Ok(Forest { nodes, leaves: worth, begins, len })
     }
 
     pub fn len(&self) -> usize {
-        self.trees.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.trees.is_empty()
+        self.len == 0
+    }
+
+    /// What every tree adds, in turn.
+    #[inline(always)]
+    fn each(&self, row: &[f32], mut f: impl FnMut(usize, f32)) {
+        for (k, (begins, deep)) in self.begins.iter().enumerate() {
+            let mut at = [0u32; ABREAST];
+            for _ in 0..*deep {
+                for (at, begin) in at.iter_mut().zip(begins) {
+                    let n = &self.nodes[(begin + *at) as usize];
+                    *at = n.next as u32 + (row[n.what as usize] > n.under) as u32;
+                }
+            }
+            at.iter().zip(begins).enumerate().take(self.len - k * ABREAST).for_each(|(i, (at, begin))| f(k * ABREAST + i, self.leaves[(begin + at) as usize]));
+        }
     }
 
     /// The sum of all trees.
     pub fn sum(&self, row: &[f32]) -> f32 {
-        self.trees.iter().map(|t| t.of(row)).sum()
+        let mut out = 0.0;
+        self.each(row, |_, x| out += x);
+        out
     }
 
     /// The sums of `n` lots of trees that take turns.
     pub fn answers(&self, row: &[f32], n: usize) -> Vec<f32> {
         let mut out = vec![0.0; n];
-        self.trees.iter().enumerate().for_each(|(k, t)| out[k % n] += t.of(row));
+        self.each(row, |k, x| out[k % n] += x);
         out
-    }
-}
-
-impl Tree {
-    fn of(&self, row: &[f32]) -> f32 {
-        let mut k = 0i16;
-        while k >= 0 && !self.nodes.is_empty() {
-            let n = &self.nodes[k as usize];
-            k = n.to[(row[n.what as usize] > n.under) as usize];
-        }
-        self.leaves[if self.nodes.is_empty() { 0 } else { (-1 - k) as usize }]
     }
 }
 
@@ -267,6 +312,32 @@ impl Patterns {
             }).sum()
         }).collect()
     }
+
+    /// `meets` by what positions like those brought.
+    pub fn met(&self, o: &OnePass, e: &Engine, s: &State, x: usize, there: &[(P, Wait, f32)]) -> [f32; GOS] {
+        let near = near_waits(o.c.m);
+        meets(e, s, x, there, |n| self.worth(&look(o, e, n, x, &near)))
+    }
+}
+
+/// What each move brings fighter `x`, out of the other's sight, by the two seeing each other after it, each such position by `worth`. `there`: where the other can be then, how it waits,
+/// how likely (`Unseen::soon`). Who has just stepped into the other's view was 1.4 hp worse off after 24 ticks in the ladder's games on columns, the one that waited as much better.
+fn meets(e: &Engine, s: &State, x: usize, there: &[(P, Wait, f32)], worth: impl Fn(&State) -> f32) -> [f32; GOS] {
+    std::array::from_fn(|go| {
+        if !may(e, s, x, go) {
+            return 0.0;
+        }
+        let (mut n, mut turns) = (*s, [RawTurn::IDLE; 2]);
+        turns[x] = turn_of(go);
+        e.step(&mut n, &turns);
+        let at = n.fighters[x].pos;
+        there.iter().filter(|t| t.0 != at && can_see(&e.rules, &e.map, at, t.0)).map(|(b, wait, p)| {
+            let mut n = n;
+            let f = &mut n.fighters[1 - x];
+            (f.pos, f.cd_move, f.cd_dash) = (*b, wait.step, wait.dash);
+            p * worth(&n)
+        }).sum()
+    })
 }
 
 #[cfg(test)]
@@ -298,6 +369,23 @@ mod tests {
         assert_eq!(p.worth(&row), 5.5);
         assert!(Patterns::read(&b[..b.len() - 1]).is_err());
         assert!(Patterns::read(&tree(&[(2, [4, -1], 3.0)], &[5.0, 7.0])).is_err());
+    }
+
+    #[test]
+    fn only_moves_into_view_meet_anyone() {
+        let e = Engine::shipped("columns-21");
+        let mut s = e.new_match(1);
+        (s.fighters[0].pos, s.fighters[1].pos) = ([5, 7], [17, 17]);
+        /// Hidden from [5, 7] by the pillar between; a step north or south from there sees it.
+        const BEHIND: P = [10, 7];
+        let there = [(BEHIND, Wait { step: 1, dash: 5, held: 0 }, 0.5)];
+        let met = meets(&e, &s, 0, &there, |n| {
+            assert_eq!((n.fighters[1].pos, n.fighters[1].cd_move, n.fighters[1].cd_dash), (BEHIND, 1, 5));
+            if n.fighters[0].cd_move > 0 { -3.0 } else { 3.0 }
+        });
+        assert_eq!([met[0], met[1], met[5]], [0.0, -1.5, -1.5]);
+        // (and one that comes out itself is met by standing still)
+        assert_eq!(meets(&e, &s, 0, &[([5, 3], there[0].1, 1.0)], |n| if n.fighters[0].cd_move > 0 { -3.0 } else { 3.0 })[0], 3.0);
     }
 
     #[test]

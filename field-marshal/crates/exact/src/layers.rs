@@ -11,9 +11,9 @@ use victris_engine::heals::Heals;
 use victris_engine::healths::Healths;
 use victris_engine::late::Late;
 use victris_engine::crossing::{onepass::{afar::Afar, hot::Hot, oneturn::near_waits, icy::Icy, padtables::{self, PadTables}, ring::Ring, settled::{Running, Settled}, struck::Struck, OnePass, Paid}, Crossing};
-use victris_engine::geom::chebyshev;
+use victris_engine::geom::{chebyshev, P};
 use victris_engine::mapped;
-use victris_engine::movemap::facts::Facts;
+use victris_engine::movemap::{facts::Facts, turn_of, Wait, GOS};
 use victris_engine::guess::Guess;
 use victris_engine::patterns::{Patterns, LIKELY};
 use victris_engine::searcher::go_name;
@@ -28,7 +28,7 @@ const EXACT: u32 = 3;
 const OURS_NEAR: i32 = 1;
 
 /// What can be changed about the live turn, for tests (`Layers::set`; in the environment VICTRIS_LAYERS_ and the word in capitals).
-const SWITCHES: [&str; 39] = ["guess", "heals", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
+const SWITCHES: [&str; 40] = ["met", "guess", "heals", "like", "flown", "fires", "tiles", "shoved", "blind", "own", "slams", "moved", "healths", "closing", "follow", "ring", "played", "thrown", "taken", "walk", "cooling", "ahead", "mark", "press", "ends", "solver", "unlisted", "blast", "saves", "pads", "icy", "share", "caught", "here", "guard", "plan", "answer", "struck", "deep", "uses"];
 
 pub struct Layers {
     pub e: &'static Engine,
@@ -49,6 +49,8 @@ pub struct Layers {
     /// what the other does this very turn, its weapon too, and how many of its turns the positions are looked at with (0: the habits' moves, no weapon)
     guess: Option<Guess>,
     turns: usize,
+    /// how much it counts, out of the other's sight, what coming into it brings by the patterns (`Patterns::met`)
+    met: f32,
 }
 
 /// What the exact solver says of a turn: as it is, with us not able to dash after it, and with them not able to.
@@ -147,7 +149,7 @@ impl Layers {
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
         o.ring = Some(Ring::of(e, c));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, turns: 0 };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, turns: 0, met: 0.0 };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -207,6 +209,7 @@ impl Layers {
             "mark" => self.shares.mark = v[0],
             "like" => self.shares.like = v[0],
             "guess" => self.turns = v[0] as usize,
+            "met" => self.met = v[0],
             "press" => o.press = v[0],
             "walk" => o.walk = v[0] != 0.0,
             "deep" => o.deep = v[0] as usize,
@@ -268,6 +271,14 @@ impl Layers {
         Some(g.turns(&self.o, self.e, s, 1 - x, &near_waits(self.o.c.m), LIKELY, self.turns))
     }
 
+    /// Everything the one against fighter `x` may do now, with the odds: as guessed, or by habit.
+    pub fn odds(&self, s: &State, x: usize) -> Vec<(RawTurn, f32)> {
+        match &self.guess {
+            Some(g) => g.turns(&self.o, self.e, s, 1 - x, &near_waits(self.o.c.m), 1.0, usize::MAX),
+            None => self.o.usual(self.e, s, x).iter().enumerate().map(|(go, p)| (turn_of(go), *p)).collect(),
+        }
+    }
+
     /// What the look many ticks ahead says, and the milliseconds it took.
     pub fn ahead(&self, s: &State, x: usize, threads: usize) -> (Option<Turn>, f64) {
         let t0 = Instant::now();
@@ -304,6 +315,14 @@ impl Layers {
     /// What the end of a way out of the other's sight is worth to fighter `x`, for the route search (`Unseen::routes`). `power`: how long the other's power-up lasts.
     pub fn afar(&self, s: &State, x: usize, power: i32) -> Afar<'_> {
         Afar::new(&self.o, self.e, s, x, power)
+    }
+
+    /// What each move brings fighter `x`, out of the other's sight, by the two seeing each other after it. `there`: `Unseen::soon`.
+    pub fn met(&self, s: &State, x: usize, there: &[(P, Wait, f32)]) -> [f32; GOS] {
+        match self.patterns.as_ref().filter(|_| self.met != 0.0) {
+            Some(p) => p.met(&self.o, self.e, s, x, there).map(|hp| self.met * hp),
+            None => [0.0; GOS],
+        }
     }
 
     /// The ticks until the last frost of the other's goes off that would hit fighter `x` where it stands, or one of ours near the other.

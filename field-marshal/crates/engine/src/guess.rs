@@ -14,7 +14,7 @@ use crate::{Engine, RawTurn};
 
 /// None, frost, gun, push.
 const WEAPONS: usize = 4;
-/// Where it is aimed: at the tile the other is on after that move of its, or at none of them.
+/// Which move of the other's it goes for (`aimed`), or none.
 const AIMS: usize = GOS + 1;
 /// A turn less likely than this is left out.
 const RARE: f32 = 0.004;
@@ -33,6 +33,52 @@ pub fn folded(e: &Engine, at: P, go: usize) -> usize {
     let (kind, d) = ((go - 1) / 8, DIR_VEC[(go - 1) % 8]);
     let d = [if 2 * at[0] > e.map.w as i32 - 1 { -d[0] } else { d[0] }, if 2 * at[1] > e.map.h as i32 - 1 { -d[1] } else { d[1] }];
     1 + 8 * kind + DIR_VEC.iter().position(|v| *v == d).unwrap()
+}
+
+/// How long a shot or a frost is followed.
+const FLOWN: usize = 8;
+
+/// After which of the other's moves the attack of fighter `i`'s `turn` would hit it, if it stays there.
+fn hits(e: &Engine, s: &State, i: usize, turn: &RawTurn) -> [bool; GOS] {
+    let mut alone = *s;
+    (alone.n_projectiles, alone.n_areas) = (0, 0);
+    alone.fighters.iter_mut().for_each(|f| f.hp = e.rules.max_hp);
+    std::array::from_fn(|h| {
+        if !may(e, s, 1 - i, h) {
+            return false;
+        }
+        let (mut n, mut turns) = (alone, [turn_of(h); 2]);
+        turns[i] = *turn;
+        for _ in 0..FLOWN {
+            e.step(&mut n, &turns);
+            turns = [RawTurn::IDLE; 2];
+            if n.result.is_some() || n.projectiles().is_empty() && n.areas().is_empty() {
+                break;
+            }
+        }
+        // (what the zone takes is nobody's)
+        n.fighters[i].damage_dealt > s.fighters[i].damage_dealt
+    })
+}
+
+/// Which move of the other's the shot or frost of fighter `i`'s `turn` goes for. One aimed at a tile beyond it hits all the same, so it is the move whose own tile is hit after the same
+/// moves as nearly as can be. None: it hits after none of them.
+pub fn aimed(o: &OnePass, e: &Engine, s: &State, i: usize, turn: &RawTurn) -> Option<usize> {
+    goes_for(e, s, i, turn, |h| o.c.landing(h, s.fighters[1 - i].pos))
+}
+
+/// The same, `tile`: where each move of the other's ends.
+fn goes_for(e: &Engine, s: &State, i: usize, turn: &RawTurn, tile: impl Fn(usize) -> P) -> Option<usize> {
+    let AttackIn::Named { attack, target: TargetIn::Tile(at) } = turn.attack else { return None };
+    let really = hits(e, s, i, turn);
+    if really == [false; GOS] {
+        return None;
+    }
+    let can = (0..GOS).filter(|h| may(e, s, 1 - i, *h));
+    can.clone().find(|h| tile(*h) == at).or_else(|| {
+        let apart = |h: usize| hits(e, s, i, &RawTurn { attack: AttackIn::Named { attack, target: TargetIn::Tile(tile(h)) }, ..*turn }).iter().zip(&really).filter(|(a, b)| a != b).count();
+        can.min_by_key(|h| apart(*h))
+    })
 }
 
 impl Guess {
@@ -78,10 +124,11 @@ impl Guess {
                 } else {
                     debug_assert!(w - 1 == gun || w - 1 == frost);
                     row[WIDE + 1] = g as f32;
-                    // (aimed at none of the tiles the other can be on it hits nobody now: as if it was not used)
                     let from = o.c.landing(folded(e, at, g), at);
+                    // (one that hits nobody is spent all the same: away from the other)
+                    let away = [0, 1].map(|k| (2 * from[k] - other[k]).clamp(0, [e.map.w, e.map.h][k] as i32 - 1));
                     for (a, r) in odds(&self.aim.answers(&row, AIMS), |_| true) {
-                        let to = if a < GOS { o.c.landing(folded(e, at, a), other) } else { from };
+                        let to = if a < GOS { o.c.landing(folded(e, at, a), other) } else { away };
                         let turn = if to == from { t } else { with(TargetIn::Tile(to)) };
                         match out.iter_mut().find(|x| x.0 == turn) {
                             Some(x) => x.1 += pq * r,
@@ -138,6 +185,27 @@ mod tests {
         // (on the other side of the map east is west)
         assert_ne!(folded(&e, [17, 10], 3), 3);
         assert_eq!(folded(&e, [3, 10], 3), 3);
+    }
+
+    #[test]
+    fn a_shot_past_the_other_goes_for_it() {
+        // tick 42 of the ladder's game g6316260: with a dash north from [12, 11] a shot at [11, 2], no tile the other can be on after this turn; it hit the other on [12, 6]
+        let e = Engine::shipped("columns-21");
+        let mut s = e.new_match(1);
+        (s.fighters[0].pos, s.fighters[1].pos) = ([12, 11], [12, 6]);
+        let shot = |at: P| RawTurn { attack: AttackIn::Named { attack: weapons(&e)[0] as u8, target: TargetIn::Tile(at) }, ..turn_of(9) };
+        let ends = |h: usize| {
+            let (mut n, mut turns) = (s, [RawTurn::IDLE; 2]);
+            turns[1] = turn_of(h);
+            e.step(&mut n, &turns);
+            n.fighters[1].pos
+        };
+        assert!((0..GOS).all(|h| ends(h) != [11, 2]));
+        let past = goes_for(&e, &s, 0, &shot([11, 2]), ends).unwrap();
+        assert!(hits(&e, &s, 0, &shot([11, 2]))[0] && hits(&e, &s, 0, &shot(ends(past)))[0]);
+        // (one at a tile the other can be on goes for that move, one the other way for none)
+        assert_eq!(goes_for(&e, &s, 0, &shot(ends(8)), ends), Some(8));
+        assert_eq!(goes_for(&e, &s, 0, &shot([12, 19]), ends), None);
     }
 
     #[test]

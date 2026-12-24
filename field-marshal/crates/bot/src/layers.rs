@@ -57,14 +57,14 @@ fn note(dir: &str, e: &Engine, seed: i64, me: usize, line: &Value) {
     }
 }
 
-/// Our turn in `s` and what the tactics and the nudge make of it, in hp. None: no tables for the map, or not read yet.
-pub fn turn(pb: &Playbook, e: &Engine, s: &State, me: usize, seed: i64, ms: u32) -> Option<(RawTurn, f32)> {
+/// Our turn in `s`, what the tactics and the nudge make of it, in hp, and what the other may do now with the odds. None: no tables for the map, or not read yet.
+pub fn turn(pb: &Playbook, e: &Engine, s: &State, me: usize, seed: i64, ms: u32) -> Option<(RawTurn, f32, Vec<(RawTurn, f32)>)> {
     let l = slot(pb, e).get()?.as_ref()?;
     let p = l.turn(s, me, ms.min(pb.layers_ms) as f64 / 1e3, pb.layers_threads)?;
     if let Some(dir) = record() {
         note(dir, e, seed, me, &l.record(s, me, &p));
     }
-    Some((p.turn, p.found.list.first()?.total()))
+    Some((p.turn, p.found.list.first()?.total(), l.odds(s, me)))
 }
 
 /// At how many of the places the other can be the end of a way is looked at.
@@ -79,10 +79,11 @@ pub fn unseen(t: &Tracker, pb: &Playbook, s: &State, had: &RawTurn) -> Option<Ra
     let afar = l.afar(s, me, d.their_power() - s.tick);
     let turns: Vec<RawTurn> = (0..GOS).map(turn_of).collect();
     let routes = crate::dark::routes(t, s, &turns, &Ask { worth: &afar.worth(), of: PLACES })?;
-    let brings = |x: &Route| x.gain - x.danger;
-    let go = (0..GOS).filter(|g| routes[*g].is_some()).max_by(|a, b| brings(routes[*a].as_ref().unwrap()).total_cmp(&brings(routes[*b].as_ref().unwrap())))?;
+    let met = l.met(s, me, &d.soon());
+    let brings = |g: usize| routes[g].as_ref().map(|x: &Route| x.gain - x.danger + met[g]);
+    let go = (0..GOS).filter(|g| routes[*g].is_some()).max_by(|a, b| brings(*a).unwrap().total_cmp(&brings(*b).unwrap()))?;
     if let Some(dir) = record() {
-        let ways: Vec<_> = routes.iter().enumerate().filter_map(|(g, x)| x.as_ref().map(|x| json!({ "go": g, "gain": x.gain, "danger": x.danger, "end": x.way.last().map(|w| w.0) }))).collect();
+        let ways: Vec<_> = routes.iter().enumerate().filter_map(|(g, x)| x.as_ref().map(|x| json!({ "go": g, "gain": x.gain, "danger": x.danger, "met": met[g], "end": x.way.last().map(|w| w.0) }))).collect();
         note(dir, e, t.seed, me, &json!({ "tick": s.tick, "seat": me, "hidden": true, "had": go_of(had), "played": go, "ways": ways, "power": d.their_power() - s.tick, "ms": began.elapsed().as_millis() as u64 }));
     }
     let with = RawTurn { attack: had.attack, ..turns[go] };
