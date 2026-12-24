@@ -293,11 +293,7 @@ fn main() {
                 if who.as_ref().is_some_and(|w| !r.bots[1 - i].starts_with(w)) {
                     continue;
                 }
-                let t = [0, 1].map(|j| {
-                    let mut t = Tracker::for_engine(r.engine.clone(), j, r.seed).with(&books[0]);
-                    t.dark = marshal::dark::begin(if j != *i { &other } else { rule.as_ref().map_or(&books[0], |r| &r.0[0]) }, &r.engine);
-                    t
-                });
+                let t = [0, 1].map(|j| Tracker::for_engine(r.engine.clone(), j, r.seed).with(&books[0]));
                 let mut now = Now { s: r.engine.new_match(r.seed), t, prev: [None; 2], events: Vec::new() };
                 let (mut since, mut nth, mut had) = (0, 0, false);
                 for turn in &r.ticks {
