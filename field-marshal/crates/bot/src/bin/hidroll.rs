@@ -15,21 +15,23 @@
 //! The line says the book's name for why it was tried, and its first move. --show: after it a line for each tick of that game: both places, hp, waits of gun, frost,
 //! push, dash and step, what both do, whether they see each other, and what hits.
 //!
-//! --other D.json: what the other side plays by from the turn on (else as ours does): `take_open` and `unseen_fire` make one that takes what is left open.
-//!
-//! --sight: turns in sight and the switch `seen_open` of the first book instead. Of every such turn whose step `marshal::dark::seen_closed` changes, both steps played
-//! on --times times (each time with 40 lines more, so that the games part): `first` the search's own, `seen` the one in its place. The line has the tick by 10 with
-//! the time's number, 0 for the turns since last seen, and for the numbers of a hidden turn how open the step is over all the other's moves, then zeros.
-
+//! --other D.json: what the other side plays by from the turn on (else as ours does).
 //!
 //! --changed: only the turns that the `unseen_open` of `--follow C.json` changes (from tick --after on), the same two games of each: `first` by --book all along, and by
 //! C from that turn on until the two see each other. A line: game and side, tick, turns since last seen, the book, the move, our hp less theirs won every five of --turns;
-//! then hp we lost to hits while they did not see each other, to hits in sight, to the zone, the same three of theirs, hp healed and power pads taken by us and by them.
+//! then for us and for them hp lost to hits while they did not see each other, to hits in sight, to the zone, hp healed and power pads taken; then how far apart they
+//! really are, the search's hp of the move and its share of the lines, the price of the way on after it and what that is made of (`route::Parts`): setups open where they see us, where they
+//! don't, shots from out of sight, the air, the zone, dashes, and what it brings on the way and at its end; and the weapon the move fires. Only the first such turn of a stretch out of sight.
+//!
+//! --chance N: the same lines for every K-th turn out of sight, whatever the rule says of it: the search's own move and N others by chance that fire as it does, all played
+//! on by --book. --only OUT: just the turns in the lines of an earlier run. What a hp of each part of the price, and of the search's opinion, is worth so many ticks on.
 
 use marshal::policy::{decide, pv_forget, watch, Playbook, LAST_ROOT};
 use marshal::tracker::Tracker;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use victris_engine::geom::chebyshev;
 use victris_engine::events::{visible_events, Event};
 use victris_engine::movemap::{turn_of, GOS};
 use victris_engine::observe::View;
@@ -175,18 +177,46 @@ fn position(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[
     Some(out)
 }
 
-/// The lines of `--changed` for one position.
-fn changed(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[Playbook; 2], other: &Playbook, (rule, then): (&str, &[Playbook; 2]), turns: usize) -> Option<String> {
+/// The lines of `--changed` for one position, or with `any` those of `--chance`: as many other moves by chance in place of the rule's.
+#[allow(clippy::too_many_arguments)]
+fn changed(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[Playbook; 2], other: &Playbook, (rule, then): (&str, &[Playbook; 2]), turns: usize, any: usize) -> Option<String> {
     let mut n = now.clone();
     let views = [0, 1].map(|j| n.told(j));
     LAST_ROOT.with(|l| l.borrow_mut().take());
     let had = plays(&n, i, &views[i], &books[0]);
     let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
     let tried: Vec<(RawTurn, f32, f32)> = root.acts[i].iter().map(|a| (a.0, a.1 as f32, a.2 as f32)).collect();
-    let new = tried[marshal::dark::closed(&n.t[i], &then[0], &root.root, &tried, &had)?].0;
+    let tries: Vec<(&str, RawTurn, Option<&Playbook>)> = if any == 0 {
+        vec![("first", had, None), (rule, tried[marshal::dark::closed(&n.t[i], &then[0], &root.root, &tried, &had, None)?].0, Some(&then[1]))]
+    } else {
+        // (of each other move the most searched turn that fires as the search's own does)
+        let mut most: Vec<(RawTurn, f32)> = Vec::new();
+        for x in tried.iter().filter(|x| x.1 > 0.0 && x.0.attack == had.attack && go_of(&x.0) != go_of(&had)) {
+            match most.iter().position(|m| go_of(&m.0) == go_of(&x.0)) {
+                None => most.push((x.0, x.1)),
+                Some(k) if x.1 > most[k].1 => most[k] = (x.0, x.1),
+                _ => {}
+            }
+        }
+        let mut dice = (now.s.tick as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (r.seed as u64) << 1 ^ i as u64;
+        let mut out = vec![("first", had, None)];
+        while out.len() <= any && !most.is_empty() {
+            dice = (dice ^ dice >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            out.push(("any", most.swap_remove((dice >> 33) as usize % most.len()).0, None));
+        }
+        out
+    };
+    let (apart, all) = (chebyshev(n.s.fighters[0].pos, n.s.fighters[1].pos), tried.iter().map(|x| x.1).sum::<f32>());
+    let ways = marshal::dark::parts(&n.t[i], &then[0], &root.root, &tries.iter().map(|x| x.1).collect::<Vec<_>>())?;
+    let what = |k: usize, turn: &RawTurn| -> Option<String> {
+        let (x, (way, parts)) = (tried.iter().find(|x| x.0 == *turn)?, ways[k]?);
+        let fires = match turn.attack { AttackIn::Named { attack, .. } => attack.to_string(), _ => "-".to_string() };
+        Some(format!("{apart}\t{:.2}\t{:.3}\t{:.2}\t{}\t{fires}", x.2 * 100.0, x.1 / all, way.all, parts.map(|p| format!("{p:.2}")).join("\t")))
+    };
+    let whats = tries.iter().enumerate().map(|(k, x)| what(k, &x.1)).collect::<Option<Vec<String>>>()?;
     let theirs = plays(&n, 1 - i, &views[1 - i], other);
     let mut out = String::new();
-    for (why, ours, mut by) in [("first", had, None), (rule, new, Some(&then[1]))] {
+    for ((why, ours, mut by), what) in tries.into_iter().zip(&whats) {
         let (mut m, mut both, from, mut came) = (n.clone(), [theirs; 2], n.ahead(i), Vec::new());
         both[i] = ours;
         // (for each side: hp lost out of sight, in sight and to the zone, healed, power pads)
@@ -219,44 +249,7 @@ fn changed(r: &Replay, now: &Now, i: usize, name: &str, since: usize, books: &[P
             came.push((m.ahead(i) - from).to_string());
         }
         let sums: Vec<String> = [i, 1 - i].iter().flat_map(|j| sums[*j]).map(|x| x.to_string()).collect();
-        out += &format!("{name}-{i}\t{}\t{since}\t{why}\t{}\t{}\t{}\n", now.s.tick, go_of(&ours), came.join("\t"), sums.join("\t"));
-    }
-    Some(out)
-}
-
-/// The lines of `--sight` for one position. `books`: for the choice, and by time for the rest of the game.
-fn in_sight(r: &Replay, now: &Now, i: usize, name: &str, book: &Playbook, on: &[[Playbook; 2]], turns: usize) -> Option<String> {
-    let mut n = now.clone();
-    let views = [0, 1].map(|j| n.told(j));
-    LAST_ROOT.with(|l| l.borrow_mut().take());
-    let had = plays(&n, i, &views[i], &Playbook { seen_open: String::new(), ..book.clone() });
-    let root = LAST_ROOT.with(|l| l.borrow_mut().take())?;
-    let tried: Vec<(RawTurn, u32, f32)> = root.acts[i].iter().map(|a| (a.0, a.1, a.2 as f32)).collect();
-    let other = tried[marshal::dark::seen_closed(&n.t[i], book, &root.root, &tried, &had)?].0;
-    let open = marshal::dark::seen_opens(&n.t[i], &root.root)?;
-    n.t[i].dark = None;
-    let mut out = String::new();
-    for (time, [pb, it]) in on.iter().enumerate() {
-        let theirs = plays(&n, 1 - i, &views[1 - i], it);
-        for (why, ours) in [("first", had), ("seen", other)] {
-            let (mut m, mut both, from, mut came) = (n.clone(), [theirs; 2], n.ahead(i), Vec::new());
-            both[i] = ours;
-            for k in 1..=turns {
-                m.step(r, &both);
-                if k % 5 == 0 {
-                    came.push((m.ahead(i) - from).to_string());
-                }
-                if m.s.result.is_some() {
-                    break;
-                }
-                let views = [0, 1].map(|j| m.told(j));
-                both = [0, 1].map(|j| plays(&m, j, &views[j], if j == i { pb } else { it }));
-            }
-            while came.len() < turns / 5 {
-                came.push((m.ahead(i) - from).to_string());
-            }
-            out += &format!("{name}-{i}\t{}\t0\t{why}\t{}\t{:.3}\t0\t0\t0\t0\t0\t0\t{}\n", now.s.tick * 10 + time as i32, go_of(&ours), open[go_of(&ours)]?, came.join("\t"));
-        }
+        out += &format!("{name}-{i}\t{}\t{since}\t{why}\t{}\t{}\t{}\t{what}\n", now.s.tick, go_of(&ours), came.join("\t"), sums.join("\t"));
     }
     Some(out)
 }
@@ -273,19 +266,18 @@ fn main() {
         let name = std::path::Path::new(&a[1]).file_stem().unwrap().to_string_lossy().to_string();
         (name, book(&a[1], opt("--iters", 300)))
     }).collect();
-    let sight = args.iter().any(|a| a == "--sight");
-    let after = opt("--after", 0) as i32;
-    let rule = args.iter().any(|a| a == "--changed").then(|| {
-        let path = text("--follow").expect("--changed needs --follow");
+    // (lines of an earlier run: only the turns in them)
+    let only: Option<HashSet<(String, i32)>> = text("--only").map(|p| {
+        let lines = std::fs::read_to_string(p).unwrap();
+        lines.lines().filter_map(|l| l.split('\t').next().zip(l.split('\t').nth(1)?.parse().ok())).map(|(g, k)| (g.to_string(), k)).collect()
+    });
+    let (after, any) = (opt("--after", 0) as i32, opt("--chance", 0));
+    let rule = args.iter().any(|a| a == "--changed" || a == "--chance").then(|| {
+        let path = text("--follow").expect("--changed and --chance need --follow");
         ([book(&path, opt("--first-iters", 800)), book(&path, opt("--iters", 300))], follow[0].0.clone())
     });
     // (what the other side plays by, if not as the first side does once the turn is made)
-    let other = |more: usize| match text("--other") {
-        Some(p) => book(&p, opt("--iters", 300) + more),
-        None => Playbook { seen_open: String::new(), ..book(&path, opt("--iters", 300) + more) },
-    };
-    let on: Vec<[Playbook; 2]> = (0..opt("--times", 3)).map(|k| 40 * k).map(|k| [Playbook { seen_open: String::new(), ..book(&path, opt("--iters", 300) + k) }, other(k)]).collect();
-    let other = other(0);
+    let other = book(&text("--other").unwrap_or(path.clone()), opt("--iters", 300));
     let map = [text("--map").unwrap_or("columns-21".into())];
     [&books[0], &other].into_iter().chain(follow.iter().map(|f| &f.1)).for_each(|b| marshal::policy::ready(b, &map));
     let list: Vec<(String, usize)> = std::fs::read_to_string(&args[0]).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).flat_map(|f| {
@@ -308,19 +300,17 @@ fn main() {
                     t
                 });
                 let mut now = Now { s: r.engine.new_match(r.seed), t, prev: [None; 2], events: Vec::new() };
-                let (mut since, mut nth) = (0, 0);
+                let (mut since, mut nth, mut had) = (0, 0, false);
                 for turn in &r.ticks {
                     if now.s.result.is_some() {
                         break;
                     }
                     since = if View::from_state(&r.engine, &now.s, *i).enemy.is_none() { since + 1 } else { 0 };
-                    if sight && since == 0 {
-                        if let Some(x) = in_sight(&r, &now, *i, id, &books[0], &on, turns) {
-                            print!("{x}");
-                        }
-                    } else if since > 0 && !sight {
-                        if let Some((then, rule)) = rule.as_ref().filter(|_| now.s.tick >= after && nth % every == from % every) {
-                            if let Some(x) = changed(&r, &now, *i, id, since, &books, &other, (rule, then), turns) {
+                    had &= since > 0;
+                    if since > 0 {
+                        if let Some((then, rule)) = rule.as_ref().filter(|_| !had && now.s.tick >= after && nth % every == from % every && only.as_ref().is_none_or(|o| o.contains(&(format!("{id}-{i}"), now.s.tick)))) {
+                            if let Some(x) = changed(&r, &now, *i, id, since, &books, &other, (rule, then), turns, any) {
+                                had = any == 0;
                                 print!("{x}");
                             }
                         } else if rule.is_none() && nth % every == from % every {

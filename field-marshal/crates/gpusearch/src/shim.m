@@ -520,23 +520,24 @@ int gm_poll(void* p, double wait, double cold) {
         id<MTLSharedEvent> event = g->ahead ? g->done[g->mine[0] % 4] : g->events[g->places[0]];
         uint64_t want = g->ahead ? g->mine[0] : g->sent[g->places[0]];
         for (unsigned k = 1;; k++) {
-            if (event.signaledValue >= want) {
-                double t = from == 0 ? 0 : now() - from;
-                if (t > 0.02) fprintf(stderr, "gpu search: a batch took %.0f ms, %.0f of them before it was with the GPU\n", t * 1e3, came * 1e3);
+            // The clock first, then how the batch stands, and its event last: another program may hold this thread up at any point, and a batch
+            // that ended meanwhile is not lost. One that is done counts as such even if its event never says so.
+            bool look = k % 4096 == 0;
+            double t = look ? now() : 0;
+            MTLCommandBufferStatus s = look ? oldest(g).status : MTLCommandBufferStatusNotEnqueued;
+            if (event.signaledValue >= want || s >= MTLCommandBufferStatusCompleted) {
+                double took = from == 0 ? 0 : now() - from;
+                if (took > 0.02) fprintf(stderr, "gpu search: a batch took %.0f ms, %.0f of them before it was with the GPU\n", took * 1e3, came * 1e3);
                 return back(g);
             }
             if (wait <= 0) return 0;
-            if (k % 4096 == 0) {
-                MTLCommandBufferStatus s = oldest(g).status;
-                if (s == MTLCommandBufferStatusError) return back(g);
-                double t = now();
+            if (look) {
                 if (from == 0) from = t;
                 bool there = s >= MTLCommandBufferStatusScheduled;
                 if (!there) came = t - from;
                 if (t - from > (there ? came + wait : fmax(wait, cold))) {
                     fprintf(stderr, "gpu search: no answer in %.0f ms; %s\n", (t - from) * 1e3,
-                            s < MTLCommandBufferStatusScheduled ? "the batch is not with the GPU yet (its memory is being made ready)"
-                            : s == MTLCommandBufferStatusScheduled ? "the batch is with the GPU, which works on it or on others' work" : "the batch is done, but nobody said so");
+                            there ? "the batch is with the GPU, which works on it or on others' work" : "the batch is not with the GPU yet (its memory is being made ready)");
                     return -2;
                 }
             }
@@ -544,6 +545,8 @@ int gm_poll(void* p, double wait, double cold) {
         }
     }
 }
+// For a test: the event of the last hand-over in that place never says that it is done.
+void gm_mute(void* p, int place) { ((__bridge Search*)p)->sent[place]++; }
 // how many hand-overs are still out, after a loss: the ones that ended since then, well or not, are dropped
 int gm_out(void* p) {
     Search* g = (__bridge Search*)p;

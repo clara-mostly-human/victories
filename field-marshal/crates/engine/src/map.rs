@@ -361,9 +361,12 @@ impl MapData {
         let (mut leg, mut back) = (SightBuf::new(), SightBuf::new());
         let span = self.w.max(self.h) as i64;
         let per_tick = SHOT_SPEED as i64 * SUB;
+        let mut fresh = vec![true; ((2 * SHOT_REACH + 1) * (2 * SHOT_REACH + 1)) as usize];
         for dy in -SHOT_REACH..=SHOT_REACH {
             for dx in -SHOT_REACH..=SHOT_REACH {
-                if dx == 0 && dy == 0 {
+                // Aims in one direction fly alike, and the first of equals is kept: the first aim of a direction does for all.
+                let k = gcd(dx, dy);
+                if k == 0 || !std::mem::take(&mut fresh[((dy / k + SHOT_REACH) * (2 * SHOT_REACH + 1) + dx / k + SHOT_REACH) as usize]) {
                     continue;
                 }
                 // out to the first wall, a tick's travel at a time: between ticks the shot is
@@ -423,7 +426,8 @@ impl MapData {
         let span = self.w.max(self.h) as i64;
         for dy in -SHOT_REACH..=SHOT_REACH {
             for dx in -SHOT_REACH..=SHOT_REACH {
-                if dx == 0 && dy == 0 {
+                // Aims in one direction pass alike, and the shorter of equals is kept: the shortest does for all.
+                if gcd(dx, dy) != 1 {
                     continue;
                 }
                 let ray = Ray::new(from, [from[0] + dx, from[1] + dy]);
@@ -481,6 +485,11 @@ impl MapData {
     pub fn in_blast(&self, pos: P, radius: i32, p: P) -> bool {
         chebyshev(pos, p) <= radius && !self.is_wall(p) && self.has_line_of_sight(pos, p)
     }
+}
+
+/// The greatest number that divides both; 0 of two zeros.
+fn gcd(a: i32, b: i32) -> i32 {
+    if b == 0 { a.abs() } else { gcd(b, a % b) }
 }
 
 /// The `reach` tables of a map with these walls (`kind` 0) or its `bounce` tables (1): one set a

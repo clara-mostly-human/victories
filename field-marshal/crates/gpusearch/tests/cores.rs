@@ -1,11 +1,11 @@
 //! Batches that threads on the processor's cores make for a network somewhere else (`cores`): against the same work done one position
 //! after another, in whole searches, and where the network stays silent or fails. Here the network is on the threads' own cores.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
-use victris_engine::{Engine, RawTurn};
+use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::cores::{Cores, Nets};
 use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, Lost, Slow, SLOTS};
 use victris_gpusearch::tree::{adds_up, GAct, NONE};
@@ -111,7 +111,7 @@ fn whole_searches() {
         alone.plant(0, &s, &cfg).unwrap();
         alone.run(30_000, None, 2, None).unwrap();
         f.plant(m, &s, &cfg).unwrap();
-        assert_eq!(f.run(30_000, None, 3, None), Ok(30_000));
+        assert_eq!(f.run(30_000, later(), 3, None), Ok(30_000));
         let (told, n, waiting) = f.told();
         assert!(told.bad == 0 && waiting == 0 && f.visits() == 30_000);
         let at = f.root_at();
@@ -126,8 +126,25 @@ fn whole_searches() {
         let (old, mut s) = (s, s);
         engines[m].step(&mut s, &best);
         assert!(f.advance_to(&engines[m], &old, &s, &cfg));
-        assert_eq!(f.run(5_000, None, 3, None), Ok(5_000));
+        assert_eq!(f.run(5_000, later(), 3, None), Ok(5_000));
     }
+}
+
+/// A time to end by that is far away, for the runs whose answers do come. Without one the search gives up after 60 ms without an answer, and beside the live bots, at the
+/// release's low priority, a thread sometimes waits longer than that for a core. The runs that must be given up have none.
+fn later() -> Option<Instant> {
+    Some(Instant::now() + Duration::from_secs(20))
+}
+
+/// A tree planted at `s`. Its first batch always has the 60 ms alone, so it is asked for again when they ran out.
+fn planted(f: &mut Flow<Cores>, s: &State, cfg: &PvConfig) {
+    for _ in 0..20 {
+        match f.plant(0, s, cfg) {
+            Ok(()) => return,
+            Err(why) => assert!(f.recover(), "{why:?}"),
+        }
+    }
+    panic!("no tree in 20 tries");
 }
 
 /// A network that is silent, or fails, ends the search with a word and nothing else; it goes on as before once it is back.
@@ -142,16 +159,16 @@ fn it_comes_back_after_a_silence_and_after_a_failure() {
     let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(nets), 3, 0).unwrap().silent_while(&SILENT), &how);
     let s = e.new_match(5);
     for flag in [&SILENT, &FAILS, &SILENT, &FAILS] {
-        f.plant(0, &s, &cfg).unwrap();
-        assert_eq!(f.run(3_000, None, 3, None), Ok(3_000));
+        planted(&mut f, &s, &cfg);
+        assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
         flag.store(true, Relaxed);
         assert_eq!(f.run(20_000, None, 3, None), Err(Lost));
         assert!(f.lost() && f.visits() >= 3_000 && f.root()[0].len() > 1);
         flag.store(false, Relaxed);
         assert!(f.recover());
     }
-    f.plant(0, &s, &cfg).unwrap();
-    assert_eq!(f.run(3_000, None, 3, None), Ok(3_000));
+    planted(&mut f, &s, &cfg);
+    assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
 }
 
 /// The threads get no core, or the Neural Engine never answers: a move ends on time with the tree it has, and so does the next one, by what the tree knows of the position
@@ -165,8 +182,8 @@ fn a_move_ends_on_time_when_no_answer_comes() {
     let s = e.new_match(5);
     let ms = Duration::from_millis;
     for long in [false, true] {
-        f.plant(0, &s, &cfg).unwrap();
-        assert_eq!(f.run(8_000, None, 4, None), Ok(8_000));
+        planted(&mut f, &s, &cfg);
+        assert_eq!(f.run(8_000, later(), 4, None), Ok(8_000));
         let begun = Instant::now();
         std::thread::scope(|t| {
             t.spawn(|| {
@@ -195,8 +212,8 @@ fn a_move_ends_on_time_when_no_answer_comes() {
         assert!(f.recover());
     }
     // where the game went on to a position that the tree does not have, the move is not spent on waiting for it
-    f.plant(0, &s, &cfg).unwrap();
-    assert_eq!(f.run(3_000, None, 4, None), Ok(3_000));
+    planted(&mut f, &s, &cfg);
+    assert_eq!(f.run(3_000, later(), 4, None), Ok(3_000));
     SILENT.store(true, Relaxed);
     f.run(u32::MAX, Some(Instant::now() + ms(30)), 4, None).unwrap();
     let begun = Instant::now();
@@ -206,8 +223,51 @@ fn a_move_ends_on_time_when_no_answer_comes() {
     assert!(f.plant_by(0, &s, &cfg, Some(begun + ms(2_000))).is_err() && begun.elapsed() < ms(1_000));
     SILENT.store(false, Relaxed);
     assert!(f.recover());
+    planted(&mut f, &s, &cfg);
+    assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
+}
+
+/// One answer comes 150 ms late, as on a Mac whose cores other programs want: that costs its own lines and nothing else. (On December 23 quarter-master gave up 81 times
+/// in 63 games over such answers, and played one turn in eight without the Neural Engine for it.)
+#[test]
+fn a_late_answer_costs_only_its_own_batch() {
+    static LATE: AtomicU32 = AtomicU32::new(0);
+    // (it keeps no values: the network has to be asked about every position, the first one too)
+    let how = FlowHow { most: 512, known: 0, ..FlowHow::with_room(60_000) };
+    let (net, e, cfg) = (net("columns-21"), Engine::shipped("columns-21"), PvConfig::default());
+    let mut nets = Nets::new([&net], 64);
+    nets.late = Some(&LATE);
+    let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(nets), 3, 0).unwrap(), &how);
+    let (s, ms) = (e.new_match(5), Duration::from_millis);
     f.plant(0, &s, &cfg).unwrap();
-    assert_eq!(f.run(3_000, None, 3, None), Ok(3_000));
+    assert_eq!(f.run(2_000, None, 4, None), Ok(2_000));
+    // the first answer about a new position
+    LATE.store(150, Relaxed);
+    let begun = Instant::now();
+    let r = f.plant_by(0, &s, &cfg, Some(begun + ms(450)));
+    assert!(r.is_ok() && begun.elapsed() >= ms(150), "{r:?} after {:?}", begun.elapsed());
+    assert!(f.run(u32::MAX, Some(begun + ms(450)), 4, None).unwrap() > 0);
+    // one in the middle of a move
+    f.plant(0, &s, &cfg).unwrap();
+    LATE.store(150, Relaxed);
+    let n = f.run(4_000, Some(Instant::now() + ms(5_000)), 4, None);
+    assert_eq!((n, f.lost(), LATE.load(Relaxed)), (Ok(4_000), false, 0));
+    // the last one of a move: it ends on time, and the next goes on in the same tree
+    let begun = Instant::now();
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            std::thread::sleep(ms(90));
+            LATE.store(150, Relaxed);
+        });
+        assert!(f.run(u32::MAX, Some(begun + ms(120)), 4, None).is_ok() && begun.elapsed() < ms(120 + 60), "{:?}", begun.elapsed());
+    });
+    let (best, mut next) = (f.root().map(|l| l.iter().max_by_key(|t| t.1).unwrap().0), s);
+    e.step(&mut next, &best);
+    let begun = Instant::now();
+    f.due(Some(begun + ms(450)));
+    assert!(f.advance_to(&e, &s, &next, &cfg));
+    let had = f.visits();
+    assert!(had > 100 && f.run(u32::MAX, Some(begun + ms(450)), 4, None).unwrap() > 0 && !f.lost());
 }
 
 /// A search on the slow cores that is not done by its time goes before the others from then on; one that is, does not.
@@ -221,7 +281,9 @@ fn a_late_search_goes_first() {
     assert_eq!(rank::late(), was);
     let held = rank::spare_until(2, Some(Instant::now() + ms(20)));
     rank::say("a line that another thread writes".into());
-    std::thread::sleep(ms(100));
+    // (the thread that watches the clock may wait for a core itself)
+    let begun = Instant::now();
+    while rank::late() == was && begun.elapsed() < ms(5_000) { std::thread::sleep(ms(20)); }
     assert_eq!(rank::late(), was + 1);
     drop(held);
     assert!(rank::spare_until(0, Some(Instant::now())).is_none());
@@ -235,8 +297,8 @@ fn a_tree_that_cannot_be_true_is_given_up() {
     let mut f = Flow::new(Cores::new(vec![(&net, tables(&e))], &how, 64, Box::new(Nets::new([&net], 64)), 2, 0).unwrap(), &how);
     let s = e.new_match(5);
     for spoil in 0..4 {
-        f.plant(0, &s, &cfg).unwrap();
-        assert_eq!(f.run(3_000, None, 3, None), Ok(3_000));
+        planted(&mut f, &s, &cfg);
+        assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
         let best = f.root().map(|l| l.iter().max_by_key(|t| t.1).unwrap().0);
         let mut next = s;
         e.step(&mut next, &best);
@@ -252,7 +314,7 @@ fn a_tree_that_cannot_be_true_is_given_up() {
         assert!(f.lost() && !f.sound());
         assert!(f.recover());
     }
-    f.plant(0, &s, &cfg).unwrap();
-    assert_eq!(f.run(3_000, None, 3, None), Ok(3_000));
+    planted(&mut f, &s, &cfg);
+    assert_eq!(f.run(3_000, later(), 3, None), Ok(3_000));
     assert!(f.sound());
 }

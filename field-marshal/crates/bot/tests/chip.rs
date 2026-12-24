@@ -126,19 +126,21 @@ fn the_router_hears_what_each_turn_needs() {
             seen_at = Some(tick);
         }
         let lost = seen_at.map(|t| tick - t);
-        let searches = f["self"]["state"] == "idle" && lost.is_some_and(|l| l <= 10);
+        // (a turn that the rules take from it, after a dash or stunned, is searched too while the other is in sight)
+        let held_up = f["self"]["state"] != "idle";
+        let searches = (seen || !held_up) && lost.is_some_and(|l| l <= 10);
         let names: Vec<&str> = said.iter().map(|v| v["t"].as_str().unwrap()).collect();
         // (a first "rest" can be left from the turn before: the wait went by with nothing to do)
         let names = if names.len() > 1 && names[0] == "rest" { &names[1..] } else { &names[..] };
         if !searches {
-            // stunned, or the opponent long out of sight and the hand-written rule plays
+            // stunned with nobody in sight, or the opponent long out of sight and the hand-written rule plays
             assert_eq!(names, ["rest"], "tick {tick}");
-            kinds[if lost.is_some_and(|l| l > 10) { 3 } else { 2 }] += 1;
+            kinds[3] += lost.is_some_and(|l| l > 10) as u32;
             continue;
         }
         // (a search over guesses keeps no tree, so there is nothing to ponder on)
         assert_eq!(names, ["think", if seen { "ponder" } else { "rest" }], "tick {tick}");
-        kinds[if seen { 0 } else { 1 }] += 1;
+        kinds[if held_up { 2 } else if seen { 0 } else { 1 }] += 1;
         let v = said.iter().find(|v| v["t"] == "think").unwrap();
         assert_eq!((v["tick"].as_i64(), v["seen"].as_bool(), v["lost"].as_i64(), v["most"].as_i64()), (Some(tick), Some(seen), lost, Some(1)));
         assert_eq!(v["hp"][0], f["self"]["hp"]);
@@ -157,10 +159,10 @@ fn the_router_hears_what_each_turn_needs() {
         }
         assert!(v.get("gap").is_none_or(|g| (0.0..=1.0).contains(&g.as_f64().unwrap())));
     }
-    assert!(kinds.iter().all(|k| *k > 0), "turns in sight, out of sight, stunned, by hand: {kinds:?}");
+    assert!(kinds.iter().all(|k| *k > 0), "turns in sight, out of sight, held up in sight, by hand: {kinds:?}");
     let m = bot.match_line();
     assert!(kept > 0, "no turn went on from the one before");
-    assert_eq!(m["chip"]["asked"], kinds[0] + kinds[1]);
+    assert_eq!(m["chip"]["asked"], kinds[0] + kinds[1] + kinds[2]);
     assert!((0.45..0.9).contains(&m["chip"]["gpu"].as_f64().unwrap()), "{}", m["chip"]);
     bot.stop();
     router.join().unwrap(); // the bot's end closed the socket
