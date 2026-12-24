@@ -1,6 +1,7 @@
 //! solver MAP OUT_DIR: `vulnerable` for every tile of a map, a file each for both dashes ready, ours alone, theirs alone, neither.
 //! solver REPLAY TICK SEAT MOVE OUT_FILE: `aims` for a turn of a replay.
-//! solver PACK REPLAY TICKS SEAT OUT_DIR: `count` for turns of a replay (TICKS: 107,108), a file each, and `exposed` once in positions-MAP.json.
+//! solver PACK REPLAY TICKS SEAT OUT_DIR [WEAPON]: `count` for turns of a replay (TICKS: 107,108), a file each, and `exposed` once in positions-MAP.json.
+//! With WEAPON as if SEAT used it in that turn: setups-TICK-without-WEAPON.json.
 use victris_engine::movemap::facts::Facts;
 use victris_engine::replay::parse_replay;
 use victris_engine::setuppack::Pack;
@@ -34,7 +35,8 @@ fn main() {
         std::fs::write(&a[4], serde_json::json!({ "waits": waits, "aims": json }).to_string()).unwrap();
         return;
     }
-    let [pack, replay, ticks, seat, dir] = &a[..] else { panic!("solver PACK REPLAY TICKS SEAT OUT_DIR") };
+    let ([pack, replay, ticks, seat, dir] | [pack, replay, ticks, seat, dir, _]) = &a[..] else { panic!("solver PACK REPLAY TICKS SEAT OUT_DIR [WEAPON]") };
+    let used = a.get(5);
     let clock = std::time::Instant::now();
     let r = parse_replay(&std::fs::read_to_string(replay).unwrap()).unwrap();
     let e = &r.engine;
@@ -53,9 +55,14 @@ fn main() {
     for t0 in ticks.split(',').map(|t| t.parse::<usize>().unwrap()) {
         let mut s = e.new_match(r.seed);
         r.ticks[..t0].iter().for_each(|t| { e.step(&mut s, &t.turns); });
-        let all = count(&c, e, &s, seat.parse().unwrap(), &table);
+        let x: usize = seat.parse().unwrap();
+        if let Some(name) = used {
+            let k = e.rules.attacks.iter().position(|a| a.name == *name).unwrap();
+            s.fighters[x].cd_attack[k] = e.rules.attacks[k].cooldown;
+        }
+        let all = count(&c, e, &s, x, &table);
         let json: Vec<_> = all.iter().map(|k| serde_json::json!({ "go": k.go, "by": k.setups.map(|b| b.to_vec()), "after": k.after })).collect();
-        std::fs::write(format!("{dir}/setups-{t0}.json"), serde_json::json!(json).to_string()).unwrap();
+        std::fs::write(format!("{dir}/setups-{t0}{}.json", used.map_or(String::new(), |w| format!("-without-{w}"))), serde_json::json!(json).to_string()).unwrap();
         println!("tick {t0}: {:.1} s", clock.elapsed().as_secs_f64());
     }
 }
