@@ -1,0 +1,284 @@
+From 1219c8ca3ce2b7849f2401e3b432746afd91facb Mon Sep 17 00:00:00 2001
+From: the owner <the owner@macbook-air>
+Date: Tue, 22 Dec 2026 01:03:58 -0500
+Subject: [PATCH] field-marshal: tree_pv_flight_pairs also limits how many
+ lines are under way through a new position (1 + its lines so far)
+
+A line that comes to a full position waits and starts again from the root when the next batch is back. Without it many lines enter a position nobody has read yet and spread by the network's odds alone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ field-marshal/crates/bot/src/policy.rs       |  7 ++-
+ field-marshal/crates/engine/src/pvsearch.rs  | 60 ++++++++++++++++----
+ field-marshal/crates/engine/tests/batched.rs |  8 +--
+ field-marshal/crates/gpunet/examples/ways.rs |  6 +-
+ 4 files changed, 61 insertions(+), 20 deletions(-)
+
+diff --git a/field-marshal/crates/bot/src/policy.rs b/field-marshal/crates/bot/src/policy.rs
+index 40cda9c..c0666a6 100644
+--- a/field-marshal/crates/bot/src/policy.rs
++++ b/field-marshal/crates/bot/src/policy.rs
+@@ -453,8 +453,9 @@ pub struct Playbook {
+     /// lost game, the default) to 0 (their result so far) (`Batching::loss`).
+     pub tree_pv_flight_loss: f64,
+     /// With `tree_pv_gpu_dir`: a line under way counts as the average result of the pair of turns
+-    /// it took, and one that waited for another's position starts again from the root
+-    /// (`Batching::by_pair` and `Batching::again`). Off (the default): as `tree_pv_flight_loss`
++    /// it took, one that waited for another's position starts again from the root, and only so
++    /// many are under way through a new position at once (`Batching::by_pair`, `again` and `cap`,
++    /// at 1). Off (the default): as `tree_pv_flight_loss`
+     /// says, turn by turn. Meant for a `tree_pv_flight_loss` of 0.
+     pub tree_pv_flight_pairs: bool,
+     /// With `tree_pv_gpu_dir`: the most positions its tree holds (`tree_pv_nodes`): it gets
+@@ -1906,7 +1907,7 @@ fn gpu_cores(pb: &Playbook) -> usize {
+ /// How the playbook's searches on the GPU run.
+ fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching<'static> {
+     let flight = pb.tree_pv_flight as usize;
+-    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, by_pair: pb.tree_pv_flight_pairs, again: pb.tree_pv_flight_pairs, cores: Some(&crate::gpu::CORES), ..Default::default() }
++    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, by_pair: pb.tree_pv_flight_pairs, again: pb.tree_pv_flight_pairs, cap: if pb.tree_pv_flight_pairs { 1.0 } else { 0.0 }, cores: Some(&crate::gpu::CORES), ..Default::default() }
+ }
+ 
+ /// The learned search's tree kept between ticks, per match (seed) and seat.
+diff --git a/field-marshal/crates/engine/src/pvsearch.rs b/field-marshal/crates/engine/src/pvsearch.rs
+index 5fc02e9..814ef3a 100644
+--- a/field-marshal/crates/engine/src/pvsearch.rs
++++ b/field-marshal/crates/engine/src/pvsearch.rs
+@@ -135,6 +135,8 @@ struct Node {
+     n: u32,
+     /// the results of those lines for fighter 0, added up (as `Act::w` over its turns)
+     sum: f32,
++    /// of those lines, the ones under way
++    fly: u32,
+     /// the network's value of this position for fighter 0
+     v: f32,
+     kids: Vec<(u32, u32)>,
+@@ -334,8 +336,8 @@ impl<'r> Batches<'r> {
+             let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
+             // alone, a thread leaves the turn lists until a line is played on from the position
+             let child = match &h.s {
+-                None => Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
+-                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, sum: 0.0, v, kids: Vec::new(), state: None, rest: None, known: None },
++                None => Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
++                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, sum: 0.0, fly: 0, v, kids: Vec::new(), state: None, rest: None, known: None },
+             };
+             seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
+         }
+@@ -420,6 +422,10 @@ pub struct Batching<'a> {
+     /// once that position is there. Otherwise it goes on down from the new position, and the
+     /// lines that waited there spread over its turns by the network's odds alone.
+     pub again: bool,
++    /// the entry limit: no more than 1 + `cap` x its lines so far are under way through a position
++    /// (the root apart). A line that comes to a full one waits, and starts again from the root
++    /// when the next batch is back. 0: no limit.
++    pub cap: f32,
+     /// threads that may work now, the tree's owner among them: looked at all the time, so whoever
+     /// holds it can take threads away and give them back while the search runs. 0 counts as 1,
+     /// and there are never more than the search was started with. None: all of those.
+@@ -428,7 +434,7 @@ pub struct Batching<'a> {
+ 
+ impl Default for Batching<'_> {
+     fn default() -> Self {
+-        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, by_pair: false, again: false, cores: None }
++        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, by_pair: false, again: false, cap: 0.0, cores: None }
+     }
+ }
+ 
+@@ -446,7 +452,7 @@ pub struct Batched {
+     pub cut: bool,
+     /// how long the tree's owner had nothing to do but wait for a batch
+     pub waited: std::time::Duration,
+-    /// how often a line had to wait for a position another line was having read
++    /// how often a line had to wait: for a position another line was having read, or at a full one
+     pub waits: u32,
+     /// by chip: how long it had a batch out, and batches sent to it
+     pub had: [std::time::Duration; CHIPS],
+@@ -563,7 +569,7 @@ fn sight_at(e: &Engine, net: &PvNet, model: Model, s: &State, known: Option<Know
+             rest[2 * h2..].copy_from_slice(&pass.a2[..extra]);
+         }
+     }
+-    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
++    Node { acts: [Vec::new(), Vec::new()], n: 0, sum: 0.0, fly: 0, v: ((g[0] - g[1]) * 0.5).tanh(), kids: Vec::new(), state: None, rest: Some(rest), known: known.map(Box::new) }
+ }
+ 
+ /// Where each fighter aims an attack at the other out of sight (`PvConfig::blind`): the tile the
+@@ -743,9 +749,12 @@ struct Flight {
+     loss: f32,
+     by_pair: bool,
+     again: bool,
+-    /// the turns at the root are given (`Batching::again` keeps them)
++    cap: f32,
++    /// lines that wait because of `cap`
++    held: Vec<u32>,
++    /// the turns at the root are given (`Batching::again` and `cap` keep them)
+     fixed: bool,
+-    /// how often a line had to wait for a position another line was having read
++    /// how often a line had to wait: for a position another line was having read, or at a full one
+     waits: u32,
+     free: Vec<u32>,
+     waiting: HashMap<u64, Vec<u32>, BuildHasherDefault<KeyHasher>>,
+@@ -1436,7 +1445,7 @@ impl<'a> Search<'a> {
+             // with up to 17 others' results still out lost no more a decision than one
+             // thread's line (measured at 25,600 lines with 1, 2, 4 and 8 a thread)
+             let limit = 8 * (threads - 1) + 1;
+-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, by_pair: false, again: false, fixed: false, waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
++            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss: ON_ITS_WAY, by_pair: false, again: false, cap: 0.0, held: Vec::new(), fixed: false, waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+             let mut taken: Vec<Seen> = Vec::new();
+             let (mut started, mut closing) = (0u32, false);
+             loop {
+@@ -1532,7 +1541,7 @@ impl<'a> Search<'a> {
+         use std::sync::Mutex;
+         assert!(!self.cfg.known && self.model.is_none());
+         let mut first = first;
+-        let Batching { flight, least, deep, patience, grace, loss, by_pair, again, cores } = how;
++        let Batching { flight, least, deep, patience, grace, loss, by_pair, again, cap, cores } = how;
+         // whether thread `i` (the owner is 0) may work now
+         let may = |i: usize| i == 0 || (i < threads && cores.is_none_or(|c| i < c.load(std::sync::atomic::Ordering::Relaxed)));
+         self.room(self.cfg.max_nodes / 4 * 3);
+@@ -1573,9 +1582,11 @@ impl<'a> Search<'a> {
+                     }
+                 }).thread().clone()
+             }).collect();
+-            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, by_pair, again, fixed: first.is_some(), waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
++            let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, by_pair, again, cap, held: Vec::new(), fixed: first.is_some(), waits: 0, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+             let mut taken: Vec<Seen> = Vec::new();
+             let (mut started, mut closing) = (0u32, false);
++            // answers since the held lines were last let go
++            let mut landed = 0;
+             let mut idle = 0u32;
+             // the tree is full: no new line until those out are back, then room is made
+             let mut full = false;
+@@ -1592,8 +1603,11 @@ impl<'a> Search<'a> {
+                     if let Some(t) = quiet.take() { waited += t.elapsed(); }
+                     // (the other threads take the answers up too: this is how the owner hears of those)
+                     if threads > 1 { heard = std::time::Instant::now(); strikes = 0; }
++                    landed += taken.len();
+                     for seen in taken.drain(..) { done += self.land(root, seen, &mut fl); }
+                 }
++                // (once a batch, or when the held ones are all there is: each try costs a walk down)
++                if !fl.held.is_empty() && (landed >= least || fl.held.len() == fl.active) { landed = 0; done += self.let_go(root, &mut fl); }
+                 let mut some = 0;
+                 if full && fl.active == 0 {
+                     self.room(self.cfg.max_nodes);
+@@ -1671,6 +1685,7 @@ impl<'a> Search<'a> {
+         for (&(n, i0, i1), m) in path.iter().zip(marks) {
+             let nd = &mut self.nodes[n as usize];
+             nd.n -= 1;
++            nd.fly -= 1;
+             nd.sum = if nd.n == 0 { 0.0 } else { nd.sum - m[0] };
+             for (x, i) in [(0, i0), (1, i1)] {
+                 let a = &mut nd.acts[x][i as usize];
+@@ -1680,6 +1695,23 @@ impl<'a> Search<'a> {
+         }
+     }
+ 
++    /// The lines the entry limit stopped start again from the root. Returns the lines that ended.
++    fn let_go(&mut self, root: &State, fl: &mut Flight) -> u32 {
++        let held = std::mem::take(&mut fl.held);
++        // (all of them out of the counts first: they would stop each other)
++        let firsts: Vec<_> = held.iter().map(|&line| {
++            let o = line as usize;
++            let first = fl.fixed.then(|| { let t = fl.paths[o][0]; (t.1 as usize, t.2 as usize) });
++            self.take_back(&fl.paths[o], &fl.marks[o]);
++            fl.paths[o].clear();
++            fl.marks[o].clear();
++            first
++        }).collect();
++        let mut ended = 0;
++        for (line, first) in held.into_iter().zip(firsts) { ended += self.descend(root, line, 0, first, fl); }
++        ended
++    }
++
+     /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
+     fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> std::sync::Arc<State> {
+         let kept = (1..path.len()).rev().find_map(|k| self.nodes[path[k].0 as usize].state.as_deref().map(|s| (s, k)));
+@@ -1717,6 +1749,7 @@ impl<'a> Search<'a> {
+             path.push((node as u32, i0 as u16, i1 as u16));
+             let nd = &mut self.nodes[node];
+             nd.n += 1;
++            nd.fly += 1;
+             let (v, loss, fpu) = (nd.v, fl.loss, self.cfg.fpu);
+             let mark = |a: &mut Act, unseen: f32| {
+                 let so_far = if a.n > 0 { a.w / a.n as f32 } else { unseen };
+@@ -1744,6 +1777,12 @@ impl<'a> Search<'a> {
+                     if path.len() as u32 >= self.cfg.depth {
+                         break Some(self.nodes[node].v);
+                     }
++                    let nd = &self.nodes[node];
++                    if fl.cap > 0.0 && nd.fly as f32 >= 1.0 + fl.cap * (nd.n - nd.fly) as f32 {
++                        fl.held.push(line);
++                        fl.waits += 1;
++                        break None;
++                    }
+                 }
+                 None => {
+                     if let Some(others) = fl.waiting.get_mut(&key) {
+@@ -1794,6 +1833,7 @@ impl<'a> Search<'a> {
+         for (&(n, i0, i1), m) in path.iter().zip(marks.iter()) {
+             let nd = &mut self.nodes[n as usize];
+             nd.sum += value - m[0];
++            nd.fly -= 1;
+             nd.acts[0][i0 as usize].w += value - m[0];
+             nd.acts[1][i1 as usize].w += -value - m[1];
+         }
+diff --git a/field-marshal/crates/engine/tests/batched.rs b/field-marshal/crates/engine/tests/batched.rs
+index 0699102..5086425 100644
+--- a/field-marshal/crates/engine/tests/batched.rs
++++ b/field-marshal/crates/engine/tests/batched.rs
+@@ -114,13 +114,13 @@ fn batches_count_what_they_search() {
+         for (threads, loss, by_pair, again) in [(1, 1.0, false, false), (3, 1.0, false, true), (1, 0.0, true, true), (2, 0.0, true, false), (3, 0.4, false, false), (4, 0.0, true, true)] {
+             let r = Fake::new(&net, u32::MAX, false);
+             let mut se = Search::new(&e, &net, PvConfig { lead_at: 256, max_nodes: 3000, ..Default::default() });
+-            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, patience: Duration::from_secs(60), ..Default::default() });
++            let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, cap: if again { 1.0 } else { 0.0 }, patience: Duration::from_secs(60), ..Default::default() });
+             assert_eq!((got.lines, got.gave_up, got.cut), (9000, false, false));
+             whole(&se, 9000);
+             assert!(se.nodes() <= 3000);
+             // more lines under our turn, as the bot does between ticks
+             let ours: RawTurn = se.best(0);
+-            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
++            let more = se.ponder_batched(&s, 0, &ours, 500, threads, None, &r, Batching { flight: 96, least: 24, loss, by_pair, again, cap: if again { 1.0 } else { 0.0 }, patience: Duration::from_secs(60), ..Default::default() }).unwrap();
+             assert_eq!(more.lines, 500);
+             whole(&se, 9500);
+         }
+@@ -136,7 +136,7 @@ fn a_dead_reader_is_given_up_on() {
+         let r = Fake::new(&net, good, breaks);
+         let mut se = Search::new(&e, &net, PvConfig::default());
+         let t = Instant::now();
+-        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, by_pair: loss == 0.0, again: good == 12, ..Default::default() });
++        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, by_pair: loss == 0.0, again: good == 12, cap: 0.5 * (threads - 1) as f32, ..Default::default() });
+         assert!(got.gave_up && !got.cut);
+         assert!(t.elapsed() < Duration::from_secs(5));
+         whole(&se, got.lines);
+@@ -289,7 +289,7 @@ fn counted_by_pair_the_choices_go_less_in_step() {
+     let step = |flight: usize, new: bool| {
+         let r = Fake::new(&net, u32::MAX, false);
+         let mut se = Search::new(&e, &net, PvConfig::default());
+-        se.iterate_batched(&s, 6000, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: 0.0, by_pair: new, again: new, patience: Duration::from_secs(60), ..Default::default() });
++        se.iterate_batched(&s, 6000, 1, None, &r, Batching { flight, least: (flight / 4).max(1), loss: 0.0, by_pair: new, again: new, cap: new as u32 as f32, patience: Duration::from_secs(60), ..Default::default() });
+         whole(&se, 6000);
+         se.in_step(100)
+     };
+diff --git a/field-marshal/crates/gpunet/examples/ways.rs b/field-marshal/crates/gpunet/examples/ways.rs
+index e157f96..d851c6b 100644
+--- a/field-marshal/crates/gpunet/examples/ways.rs
++++ b/field-marshal/crates/gpunet/examples/ways.rs
+@@ -1,5 +1,5 @@
+-//! Lines a second of the search on the GPU, lines under way counted turn by turn and by pair (`Batching::by_pair` and
+-//! `Batching::again`), one move after the other on the same position, in turns:
++//! Lines a second of the search on the GPU, lines under way counted turn by turn and by pair (`Batching::by_pair`,
++//! `again` and `cap` 1), one move after the other on the same position, in turns:
+ //!   ways MAP NET.json MOVES MS FLIGHT CORES
+ use std::time::{Duration, Instant};
+ use victris_engine::pvnet::PvNet;
+@@ -23,7 +23,7 @@ fn main() {
+             while !g.rested() { std::thread::sleep(Duration::from_micros(50)); }
+             let mut q = Search::new(&e, &net, PvConfig { max_nodes: 600_000, ..Default::default() });
+             let t = Instant::now();
+-            let r = q.iterate_batched(&s, u32::MAX, cores, Some(t + Duration::from_millis(ms)), &g, Batching { flight, least: flight / 4, loss: 0.0, by_pair: new, again: new, grace: Duration::ZERO, ..Default::default() });
++            let r = q.iterate_batched(&s, u32::MAX, cores, Some(t + Duration::from_millis(ms)), &g, Batching { flight, least: flight / 4, loss: 0.0, by_pair: new, again: new, cap: new as u32 as f32, grace: Duration::ZERO, ..Default::default() });
+             row[new as usize] = r.lines as f64 / t.elapsed().as_secs_f64();
+             waits[new as usize] += r.waits as f64 / r.lines.max(1) as f64 / moves as f64;
+             if r.gave_up { println!("move {k}: gave up"); }
+-- 
+2.50.1 (Apple Git-155)
+

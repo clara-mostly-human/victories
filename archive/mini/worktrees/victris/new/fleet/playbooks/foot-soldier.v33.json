@@ -1,6 +1,6 @@
 {
   "link": {
-    "address": "Lolas-MacBook-Air.local:8795,AIR_ADDRESS:8795",
+    "address": "macbook-air:8795,AIR_ADDRESS:8795",
     "wait_ms": 620
   },
   "default": {

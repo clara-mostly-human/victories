@@ -1,0 +1,2 @@
+S=/private/tmp/claude-501/s/780094771699/scratchpad; N=/Volumes/Projects/victris/data/scout-nets/isolation-c220-p200-ane; cd /Volumes/Projects/victris-ocean/field-marshal/crates/gpusearch; git log -1 --format=%h
+T=$(ls -t ../../target/release/deps/metal-* | grep -v "\.d$" | head -1); python3 -I $S/quiet2.py >/dev/null; date -u +%T; GPUSEARCH_NETS=$N GPUSEARCH_MODELS=$N $T --nocapture 2>&1 | grep "side by side\|Neural Engine\|values off\|panicked\|test result" | cut -c1-240; date -u +%T

@@ -1,0 +1,188 @@
+diff --git a/field-marshal/crates/engine/src/pvsearch.rs b/field-marshal/crates/engine/src/pvsearch.rs
+index 350a704..43a3067 100644
+--- a/field-marshal/crates/engine/src/pvsearch.rs
++++ b/field-marshal/crates/engine/src/pvsearch.rs
+@@ -173,6 +173,27 @@ pub trait Reader: Sync {
+     fn out(&self, slot: usize, view: usize, to: &mut [f32; 1 + crate::pvnet::CLASSES]);
+ }
+ 
++/// A thread's place in the Mac's queue for the cores. A thread started by another gets the
++/// ordinary one, not its starter's: the bot's search would wait for helpers that anything else
++/// on the machine can push off their cores.
++#[derive(Clone, Copy)]
++struct Rank(u32);
++#[cfg(target_os = "macos")]
++extern "C" {
++    fn qos_class_self() -> u32;
++    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
++}
++impl Rank {
++    #[cfg(target_os = "macos")]
++    fn mine() -> Rank { Rank(unsafe { qos_class_self() }) }
++    #[cfg(target_os = "macos")]
++    fn take(self) { if self.0 != 0 { unsafe { pthread_set_qos_class_self_np(self.0, 0); } } }
++    #[cfg(not(target_os = "macos"))]
++    fn mine() -> Rank { Rank(0) }
++    #[cfg(not(target_os = "macos"))]
++    fn take(self) {}
++}
++
+ /// Most chips a `Reader` reads on.
+ pub const CHIPS: usize = 2;
+ 
+@@ -201,7 +222,10 @@ struct Batches<'r> {
+     left: Vec<std::sync::atomic::AtomicUsize>,
+     /// 0 filling or free, 1 sent, 2 answers taken up
+     phase: Vec<std::sync::atomic::AtomicUsize>,
+-    /// batches out, by chip
++    /// when each slot's batch went to the reader, in nanoseconds from `born`
++    went: Vec<std::sync::atomic::AtomicU64>,
++    born: std::time::Instant,
++    /// batches closed and not back, by chip
+     flying: [std::sync::atomic::AtomicUsize; CHIPS],
+     spells: [std::sync::Mutex<Spell>; CHIPS],
+     sent_to: [std::sync::atomic::AtomicUsize; CHIPS],
+@@ -220,16 +244,19 @@ impl<'r> Batches<'r> {
+             r, least: least.min(r.room()), deep, over: false.into(),
+             fill: std::sync::Mutex::new(Fill { cur: None, n: 0, free: (0..k).collect(), back: Vec::new() }),
+             items: (0..k).map(|_| (0..r.room()).map(|_| std::cell::UnsafeCell::new(None)).collect()).collect(),
+-            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), flying: Default::default(), spells: Default::default(), sent_to: Default::default(), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
++            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), went: (0..k).map(|_| Default::default()).collect(), born: std::time::Instant::now(), flying: Default::default(), spells: Default::default(), sent_to: Default::default(), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
+         }
+     }
+     /// Whether any batch is out.
+     fn any_out(&self) -> bool {
+         self.flying.iter().any(|f| f.load(std::sync::atomic::Ordering::Relaxed) > 0)
+     }
+-    /// Since when some chip has had a batch out without a break (None: nothing is out).
++    /// When the oldest batch the reader has now went to it (None: it has none). A batch closed
++    /// but still waiting for a position from a thread that lost its core has not gone.
+     fn out_since(&self) -> Option<std::time::Instant> {
+-        self.spells.iter().filter_map(|s| grab(s).since).min()
++        use std::sync::atomic::Ordering::SeqCst;
++        let oldest = (0..self.phase.len()).filter(|&k| self.phase[k].load(SeqCst) == 1).map(|k| self.went[k].load(SeqCst)).min()?;
++        Some(self.born + std::time::Duration::from_nanos(oldest))
+     }
+     /// Batches out on `chip` before and after one more, or one fewer; keeps its spells.
+     fn count(&self, chip: usize, up: bool) {
+@@ -256,6 +283,7 @@ impl<'r> Batches<'r> {
+             self.left[k].store(n, SeqCst);
+             self.sent.fetch_add(1, SeqCst);
+             self.sent_to[self.r.chip(k)].fetch_add(1, SeqCst);
++            self.went[k].store(self.born.elapsed().as_nanos() as u64, SeqCst);
+             self.r.go(k, 2 * n);
+             self.phase[k].store(1, SeqCst);
+         }
+@@ -1499,8 +1527,10 @@ impl<'a> Search<'a> {
+         let mut waited = std::time::Duration::ZERO;
+         std::thread::scope(|sc| {
+             let (stop, b, jobs, outs, asked, answered, may) = (&stop, &b, &jobs, &outs, &asked, &answered, &may);
++            let rank = Rank::mine();
+             let others: Vec<_> = (1..threads).map(|i| {
+                 sc.spawn(move || {
++                    rank.take();
+                     let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
+                     let mut idle = 0u32;
+                     while !stop.load(Ordering::Relaxed) {
+diff --git a/field-marshal/crates/engine/tests/batched.rs b/field-marshal/crates/engine/tests/batched.rs
+index a619151..d0105b6 100644
+--- a/field-marshal/crates/engine/tests/batched.rs
++++ b/field-marshal/crates/engine/tests/batched.rs
+@@ -247,3 +247,33 @@ fn its_own_pauses_are_not_held_against_the_reader() {
+     assert_eq!((got.lines, got.gave_up), (200, false));
+     whole(&se, 200);
+ }
++
++/// Quick answers, but once the thread that helps is held up for `pause` over a position it is writing.
++struct Held<'a> { r: Fake<'a>, owner: std::thread::ThreadId, puts: AtomicU32, pause: Duration }
++impl Reader for Held<'_> {
++    fn slots(&self) -> usize { self.r.slots() }
++    fn room(&self) -> usize { self.r.room() }
++    fn put(&self, k: usize, v: usize, x: &Inputs) {
++        if std::thread::current().id() != self.owner && self.puts.fetch_add(1, SeqCst) == 40 { std::thread::sleep(self.pause); }
++        self.r.put(k, v, x)
++    }
++    fn go(&self, k: usize, views: usize) { self.r.go(k, views) }
++    fn done(&self, k: usize) -> bool { self.r.done(k) }
++    fn failed(&self) -> bool { false }
++    fn out(&self, k: usize, v: usize, to: &mut [f32; 1 + CLASSES]) { self.r.out(k, v, to) }
++}
++
++/// On a busy machine a helping thread can lose its core for longer than the patience, with a batch
++/// closed that waits for its position. That batch has not gone out: the reader is not silent.
++#[test]
++fn a_helper_held_up_is_not_taken_for_a_silent_reader() {
++    let e = Engine::shipped("arena-21");
++    let net = PvNet::blank("arena-21", 32, 64, 5);
++    let s = middle(&e);
++    let r = Held { r: Fake::new(&net, u32::MAX, false), owner: std::thread::current().id(), puts: AtomicU32::new(0), pause: Duration::from_millis(150) };
++    let mut se = Search::new(&e, &net, PvConfig::default());
++    let got = se.iterate_batched(&s, 4000, 2, None, &r, Batching { flight: 64, least: 16, loss: 0.0, patience: Duration::from_millis(30), ..Default::default() });
++    assert!(r.puts.load(SeqCst) > 40, "the helper was never held up");
++    assert_eq!((got.lines, got.gave_up), (4000, false));
++    whole(&se, 4000);
++}
+diff --git a/field-marshal/crates/gpunet/examples/trips.rs b/field-marshal/crates/gpunet/examples/trips.rs
+new file mode 100644
+index 0000000..ef4a113
+--- /dev/null
++++ b/field-marshal/crates/gpunet/examples/trips.rs
+@@ -0,0 +1,58 @@
++//! How long the GPU keeps small batches waiting on this machine, with no search at all:
++//!   trips NET.json SECONDS
++//! Two batches of 256 positions stay out, as in a search with 1,024 lines under way. A trip counts as long only
++//! by the time this thread was looking: its own pauses (no look for more than 1 ms) are taken off and shown apart.
++use std::time::{Duration, Instant};
++use victris_engine::pvnet::{encode, Inputs, PvNet};
++use victris_engine::pvsearch::Reader;
++use victris_engine::Engine;
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let net = PvNet::load(std::path::Path::new(&a[1])).unwrap();
++    let e = Engine::shipped(&net.map);
++    let g = victris_gpunet::GpuNet::open(&net, 2).unwrap();
++    let mut x = Inputs::default();
++    let s = e.new_match(1);
++    for k in 0..2 {
++        for v in 0..512 {
++            encode(&e, &s, v % 2, &mut x);
++            g.put(k, v, &x);
++        }
++    }
++    let end = Instant::now() + Duration::from_secs(a[2].parse().unwrap());
++    let (mut trips, mut pauses, mut long_pauses) = (Vec::new(), Duration::ZERO, 0);
++    // by batch out: when it went, and how much of this thread's own pauses fell in its time
++    let mut out = [(Instant::now(), Duration::ZERO); 2];
++    for (k, o) in out.iter_mut().enumerate() {
++        g.go(k, 512);
++        o.0 = Instant::now();
++    }
++    let mut last = Instant::now();
++    while last < end {
++        let now = Instant::now();
++        let gap = now - last;
++        last = now;
++        if gap > Duration::from_millis(1) {
++            pauses += gap;
++            long_pauses += (gap > Duration::from_millis(60)) as u32;
++            for o in &mut out {
++                o.1 += gap;
++            }
++        }
++        for (k, o) in out.iter_mut().enumerate() {
++            if g.done(k) {
++                trips.push((now - o.0).saturating_sub(o.1).as_secs_f64() * 1e3);
++                g.go(k, 512);
++                *o = (Instant::now(), Duration::ZERO);
++            }
++        }
++    }
++    trips.sort_by(f64::total_cmp);
++    let at = |q: f64| trips[((trips.len() - 1) as f64 * q) as usize];
++    let over = |ms: f64| trips.iter().filter(|t| **t > ms).count();
++    println!(
++        "{} trips: middle {:.2} ms, 99% {:.2}, longest {:.1}; over 20 ms {}, over 40 {}, over 60 {}; this thread's own pauses {:.2} s in all, {} over 60 ms",
++        trips.len(), at(0.5), at(0.99), at(1.0), over(20.0), over(40.0), over(60.0), pauses.as_secs_f64(), long_pauses
++    );
++}

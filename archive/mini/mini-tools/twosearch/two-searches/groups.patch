@@ -1,0 +1,1123 @@
+diff --git a/field-marshal/crates/gpusearch/examples/core.rs b/field-marshal/crates/gpusearch/examples/core.rs
+new file mode 100644
+index 0000000..1dcaf39
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/examples/core.rs
+@@ -0,0 +1,298 @@
++//! What the search costs the processor's core for each line, the GPU left out. The first search of a position gets its answers
++//! from the GPU, after a set number of looks, and they are kept; the ones after it find the same answers and lists in place, so
++//! all of them do the same work and must end with the same tree. Two versions of the core's part are compared by running one
++//! program of each by turns: the same number behind `tree` says that they search alike.
++//!
++//! The answers go to files in KEPT_FOLDER (about 1 GB for 250,000 lines on three maps), for the next programs to play from
++//! without a GPU. Different SETTINGS or LINES need a folder of their own.
++//!
++//!     core NETS_FOLDER KEPT_FOLDER [LINES] [REPEATS] [SETTINGS: again=1,few=256,most=1024,walkers=6,together=16,looks=20,map=arena,start=ANOTHER_KEPT_FOLDER]
++//! (`looks`: how often the loop, which walks 8 lines or the `together` ones each time, looks for an answer before it is there;
++//! `start`: the same positions as there)
++use victris_engine::pvnet::PvNet;
++use victris_engine::pvsearch::{PvConfig, Rng};
++use victris_engine::{Engine, RawTurn};
++use victris_gpusearch::flow::{buckets, open, Chip, Flow, FlowHow, GAsk, GGot, Kid, Lost, Slow, PATIENT, SLOTS};
++use victris_gpusearch::tree::{GAct, GNode};
++use victris_gpusearch::{GAims, GPos, Tables};
++
++/// instructions and processor cycles of this thread so far
++fn work() -> [u64; 2] {
++    let mut b = [0u64; 2];
++    #[cfg(target_os = "macos")]
++    {
++        extern "C" {
++            fn thread_selfcounts(kind: u32, to: *mut u64, size: usize) -> i32;
++        }
++        unsafe { thread_selfcounts(1, b.as_mut_ptr(), 16) };
++    }
++    b
++}
++
++fn bytes<T: Copy>(v: &[T]) -> &[u8] {
++    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
++}
++fn bytes_of<T: Copy>(v: &mut [T]) -> &mut [u8] {
++    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
++}
++
++/// Memory for a tree and no chip: every answer is on the tape.
++struct Memory {
++    tables: Vec<Tables>,
++    now: usize,
++    aim: GAims,
++    nodes: Vec<GNode>,
++    pos: Vec<GPos>,
++    acts: Vec<GAct>,
++    table: Vec<Kid>,
++    asks: Vec<GAsk>,
++}
++impl Chip for Memory {
++    fn turn_to(&mut self, map: usize) {
++        self.now = map;
++    }
++    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
++        (&mut self.nodes, &mut self.pos, &mut self.acts, &mut self.table)
++    }
++    fn tables(&mut self) -> &mut Tables {
++        &mut self.tables[self.now]
++    }
++    fn aims(&mut self) -> &mut GAims {
++        &mut self.aim
++    }
++    fn batch(&self) -> usize {
++        1024
++    }
++    fn clear(&mut self) {}
++    fn lists_from(&mut self, _: [u32; SLOTS]) {}
++    fn asks(&mut self, slot: usize) -> &mut [GAsk] {
++        &mut self.asks[slot * 1024..][..1024]
++    }
++    fn start(&mut self, _: usize, _: usize) {}
++    fn done(&mut self, _: usize, _: f64) -> Result<bool, Lost> {
++        Ok(true)
++    }
++    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
++        (&self.asks[slot * 1024..][..1024], &[])
++    }
++    fn back(&mut self) -> bool {
++        true
++    }
++}
++
++/// The answers of a chip, kept, and given again.
++struct Tape<'a> {
++    c: Box<dyn Chip + 'a>,
++    playing: bool,
++    got: Vec<GGot>,
++    at: usize,
++    base: [(usize, usize); SLOTS],
++    looks: usize,
++    looked: usize,
++    batches: usize,
++}
++impl Chip for Tape<'_> {
++    fn turn_to(&mut self, map: usize) {
++        self.c.turn_to(map)
++    }
++    fn tree(&mut self) -> (&mut [GNode], &mut [GPos], &mut [GAct], &mut [Kid]) {
++        self.c.tree()
++    }
++    fn tables(&mut self) -> &mut Tables {
++        self.c.tables()
++    }
++    fn aims(&mut self) -> &mut GAims {
++        self.c.aims()
++    }
++    fn batch(&self) -> usize {
++        self.c.batch()
++    }
++    fn clear(&mut self) {
++        if !self.playing {
++            self.c.clear()
++        }
++    }
++    fn lists_from(&mut self, at: [u32; SLOTS]) {
++        self.c.lists_from(at)
++    }
++    fn asks(&mut self, slot: usize) -> &mut [GAsk] {
++        self.c.asks(slot)
++    }
++    fn start(&mut self, slot: usize, n: usize) {
++        self.base[slot] = (self.at, n);
++        self.at += n;
++        self.batches += 1;
++        if !self.playing {
++            self.c.start(slot, n);
++        }
++    }
++    fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
++        self.looked += 1;
++        if wait <= 0.0 && self.looked <= self.looks {
++            return Ok(false);
++        }
++        self.looked = 0;
++        if !self.playing {
++            self.c.done(slot, PATIENT)?;
++            let (at, n) = self.base[slot];
++            self.got.resize(at + n, GGot::default());
++            self.got[at..].copy_from_slice(&self.c.answers(slot).1[..n]);
++        }
++        Ok(true)
++    }
++    fn answers(&self, slot: usize) -> (&[GAsk], &[GGot]) {
++        let (at, n) = self.base[slot];
++        (&self.c.answers(slot).0[..n], &self.got[at..at + n])
++    }
++    fn back(&mut self) -> bool {
++        self.c.back()
++    }
++}
++
++/// where the lists of these answers end in each part of the room for them
++fn ends(got: &[GGot], part: usize) -> [usize; SLOTS] {
++    let mut e = std::array::from_fn(|p| p * part);
++    for g in got.iter().filter(|g| g.result & 255 == 0) {
++        for x in 0..2 {
++            let p = g.acts[x] as usize / part;
++            e[p] = e[p].max((g.acts[x] + g.len[x]) as usize);
++        }
++    }
++    e
++}
++
++fn tape<'a>(c: Box<dyn Chip + 'a>, looks: usize) -> Tape<'a> {
++    Tape { c, playing: false, got: Vec::new(), at: 0, base: [(0, 0); SLOTS], looks, looked: 0, batches: 0 }
++}
++
++fn main() {
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    let (lines, repeats): (u32, usize) = (a.get(2).map_or(250_000, |v| v.parse().unwrap()), a.get(3).map_or(5, |v| v.parse().unwrap()));
++    let set: Vec<(String, String)> = a.get(4).map_or("", |s| s).split(',').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
++    let of = |k: &str, or: usize| set.iter().find(|p| p.0 == k).map_or(or, |p| p.1.parse().unwrap());
++    let one = set.iter().find(|p| p.0 == "map").map(|p| p.1.clone());
++    let maps = ["arena-21", "columns-21", "pillars-21"];
++    let wanted: Vec<usize> = (0..3).filter(|m| one.as_ref().is_none_or(|o| maps[*m].starts_with(o.as_str()))).collect();
++    let engines = maps.map(Engine::shipped);
++    let how = FlowHow { most: of("most", 1024) as u32, walkers: of("walkers", 6) as u32, again: of("again", 0) as u32, together: of("together", 0) as u32, ..FlowHow::with_room(3 * lines / 2 + 20_000) };
++    let part = how.max_acts as usize / SLOTS / 8 * 8;
++    let file = |m: usize| std::path::Path::new(&a[1]).join(maps[m]);
++    let cfg = PvConfig { corner: [2, 2], ..PvConfig::default() };
++    let few = of("few", 1) as u32;
++    let looks = of("looks", 20);
++    // (the tables of shots past a corner take a while, and only the GPU looks at them)
++    let record = wanted.iter().any(|m| !file(*m).exists());
++    let tables: Vec<Tables> = engines.iter().map(|e| Tables::new(e, record).unwrap()).collect();
++    if record {
++        let nets = maps.map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened());
++        let parts: Vec<_> = nets.iter().zip(tables.iter().cloned()).collect();
++        static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        let c: Box<dyn Chip + '_> = open(parts.clone(), &how, 1024, false, &NEVER).unwrap_or_else(|why| {
++            println!("on this processor: {why}");
++            Box::new(Slow::new(parts, &how, 512, 0))
++        });
++        let mut f = Flow::new(tape(c, looks), &how);
++        f.few = few;
++        for m in wanted.iter().copied().filter(|m| !file(*m).exists()) {
++            // (a position 60 turns in, by turns drawn from the lines of short searches)
++            let e = &engines[m];
++            let mut s = e.new_match(3);
++            let mut rng = Rng::new(1);
++            if let Some(d) = set.iter().find(|p| p.0 == "start") {
++                use std::io::Read;
++                let mut h = [0u64; 2];
++                let mut from = std::fs::File::open(std::path::Path::new(&d.1).join(maps[m])).unwrap();
++                from.read_exact(bytes_of(&mut h)).unwrap();
++                from.read_exact(bytes_of(std::slice::from_mut(&mut s))).unwrap();
++            }
++            while s.tick < 60 && s.result.is_none() {
++                f.chip.at = 0;
++                f.plant(m, &s, &cfg).unwrap();
++                f.run(400, None, 1, None).unwrap();
++                let pair = f.root().map(|l| {
++                    let at = rng.below(l.iter().map(|a| a.1 as usize).sum::<usize>().max(1));
++                    let mut past = 0;
++                    l.iter().find(|a| { past += a.1 as usize; past > at }).map_or(RawTurn::IDLE, |a| a.0)
++                });
++                e.step(&mut s, &pair);
++            }
++            (f.chip.at, f.chip.looked) = (0, 0);
++            f.plant(m, &s, &cfg).unwrap();
++            f.run(lines, None, 3, None).unwrap();
++            let n = f.chip.at;
++            let got = f.chip.got[..n].to_vec();
++            let mut out = std::io::BufWriter::new(std::fs::File::create(file(m).with_extension("new")).unwrap());
++            use std::io::Write;
++            out.write_all(bytes(&[n as u64, part as u64])).unwrap();
++            out.write_all(bytes(&[s])).unwrap();
++            out.write_all(bytes(&got)).unwrap();
++            let acts = f.chip.tree().2;
++            for (p, e) in ends(&got, part).iter().enumerate() {
++                out.write_all(bytes(&acts[p * part..*e])).unwrap();
++            }
++            out.flush().unwrap();
++            std::fs::rename(file(m).with_extension("new"), file(m)).unwrap();
++        }
++    }
++    let n = how.max_nodes as usize;
++    let c = Memory { tables, now: 0, aim: GAims::default(), nodes: vec![GNode::default(); n], pos: vec![GPos::default(); n], acts: vec![GAct::default(); how.max_acts as usize], table: vec![Kid::default(); buckets(n)], asks: vec![GAsk::default(); SLOTS * 1024] };
++    let mut f = Flow::new(tape(Box::new(c), looks), &how);
++    f.few = few;
++    f.chip.playing = true;
++    for m in wanted {
++        use std::io::Read;
++        let mut from = std::io::BufReader::with_capacity(1 << 22, std::fs::File::open(file(m)).unwrap());
++        let (mut head, mut s) = ([0u64; 2], [engines[m].new_match(3)]);
++        from.read_exact(bytes_of(&mut head)).unwrap();
++        assert_eq!(head[1] as usize, part, "recorded with other LINES");
++        from.read_exact(bytes_of(&mut s)).unwrap();
++        let mut got = vec![GGot::default(); head[0] as usize];
++        from.read_exact(bytes_of(&mut got)).unwrap();
++        let ends = ends(&got, part);
++        for (p, e) in ends.iter().enumerate() {
++            from.read_exact(bytes_of(&mut f.chip.tree().2[p * part..*e])).unwrap();
++        }
++        f.chip.got = got;
++        let mut trees: Vec<u64> = Vec::new();
++        let mut seen: Vec<[f64; 2]> = Vec::new();
++        for _ in 0..repeats {
++            (f.chip.at, f.chip.looked, f.chip.batches) = (0, 0, 0);
++            for (p, e) in ends.iter().enumerate() {
++                for a in f.chip.tree().2[p * part..*e].iter_mut() {
++                    (a.n, a.w) = (0, 0.0);
++                }
++            }
++            f.plant(m, &s[0], &cfg).unwrap();
++            let c0 = work();
++            f.run(lines, None, 3, None).unwrap();
++            let c1 = work();
++            let l = f.told().0.lines as f64;
++            seen.push([(c1[0] - c0[0]) as f64 / l, (c1[1] - c0[1]) as f64 / l]);
++            let n = f.told().1;
++            let (nodes, _, acts, _) = f.chip.tree();
++            let mut h = 0u64;
++            let mut add = |v: u64| {
++                h = (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
++                h ^= h >> 29;
++            };
++            for d in &nodes[..n] {
++                add((d.parent as u64) << 32 | d.pair as u64);
++                add((d.n as u64) << 32 | d.w.to_bits() as u64);
++                for x in 0..2 {
++                    for a in acts[d.acts[x] as usize..][..(d.len >> (16 * x) & 0xffff) as usize].iter().filter(|a| a.n > 0) {
++                        add((a.n as u64) << 32 | a.w.to_bits() as u64);
++                    }
++                }
++            }
++            trees.push(h);
++        }
++        seen.sort_by(|a, b| a[1].total_cmp(&b[1]));
++        let ((told, n, _), b) = (f.told(), f.chip.batches);
++        let l = told.lines as f64;
++        println!(
++            "{}: {} cycles a line at least, {} in the middle, {} instructions; {:.2} walks a line, {:.2} turns picked, {:.0}% at once, {n} positions, {b} batches of {:.0}; tree {:016x}{}",
++            maps[m], seen[0][1] as u32, seen[seen.len() / 2][1] as u32, seen[0][0] as u32, told.walks as f64 / l, told.levels as f64 / l, 100.0 * told.at_once as f64 / l, f.chip.at as f64 / b as f64, trees[0],
++            if trees.iter().all(|t| *t == trees[0]) { "" } else { ", NOT THE SAME EVERY TIME" }
++        );
++    }
++}
+diff --git a/field-marshal/crates/gpusearch/examples/speed.rs b/field-marshal/crates/gpusearch/examples/speed.rs
+index c677e33..fe84f9b 100644
+--- a/field-marshal/crates/gpusearch/examples/speed.rs
++++ b/field-marshal/crates/gpusearch/examples/speed.rs
+@@ -4,7 +4,9 @@
+ //! WAYS, one after the other on the same ticks, with commas between: how many batches are out at once,
+ //! then letters with a number each: `k` pairs of turns worked out ahead of a new position (1), `w` lines
+ //! waiting (1024), `x` the lines a position must expect for anything to be worked out ahead of it (0),
+-//! `d` lines on their way down at once (6). As in 2,3k3,3x1w2048.
++//! `d` lines on their way down at once (6), `t` lines that go down together instead (0), `a` how often a line
++//! that was stopped goes on from there (0), `f` the least positions of a batch while the core has other lines
++//! to walk (1). As in 2,3k3,2w2048f512t16.
+ //! In the environment, GPUSEARCH_SIDE=1: batches side by side on the GPU; GPUSEARCH_SPENT=1: where the core's time goes.
+ //! Where there is no GPU for it, this processor does its part (a few thousand lines a move).
+ 
+@@ -15,19 +17,32 @@ use victris_engine::{Engine, RawTurn};
+ use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead, Slow, Spent};
+ use victris_gpusearch::Tables;
+ 
++/// instructions and processor cycles of this thread so far (0 where nobody counts them)
++fn work() -> [u64; 2] {
++    let mut b = [0u64; 2];
++    #[cfg(target_os = "macos")]
++    {
++        extern "C" {
++            fn thread_selfcounts(kind: u32, to: *mut u64, size: usize) -> i32;
++        }
++        unsafe { thread_selfcounts(1, b.as_mut_ptr(), 16) };
++    }
++    b
++}
++
+ fn main() {
+     let a: Vec<String> = std::env::args().skip(1).collect();
+     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
+     let (think, wait, room, ticks) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 1_000_000), number(4, 30));
+-    let ways: Vec<(String, usize, [f32; 4])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
++    let ways: Vec<(String, usize, [f32; 7])> = a.get(5).map_or("2", |v| v.as_str()).split(',').map(|w| {
+         let mut parts = w.split_inclusive(|c: char| c.is_alphabetic());
+-        let mut v = [1.0, 1024.0, 0.0, 6.0];
++        let mut v = [1.0, 1024.0, 0.0, 6.0, 1.0, 0.0, 0.0];
+         let mut what = None;
+         let mut out = 0;
+         while let Some(p) = parts.next() {
+             let n: f32 = p.trim_end_matches(char::is_alphabetic).parse().expect("a number in a way");
+             match what { None => out = n as usize, Some(i) => v[i] = n }
+-            what = p.chars().last().and_then(|c| "kwxd".find(c));
++            what = p.chars().last().and_then(|c| "kwxdfta".find(c));
+         }
+         (w.to_string(), out, v)
+     }).collect();
+@@ -53,18 +68,21 @@ fn main() {
+         f.under_way(set[1] as u32);
+         f.going_down(set[3] as u32);
+         f.least = set[2];
++        f.few = set[4] as u32;
++        f.go_down(set[5] as u32, set[6] as u32);
+         f.spent = std::env::var_os("GPUSEARCH_SPENT").map(|_| Spent::default());
+         let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
+         let mut rng = Rng::new(9);
+         let mut s = e.new_match(3);
+         let mut last = None;
+         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
+-        let mut sum = [0f64; 9];
++        // (and turns picked, cycles of the core)
++        let mut sum = [0f64; 12];
+         let (mut late, mut moved) = (0f64, (0, 0f64));
+         for t in 0..ticks {
+             let begun = Instant::now();
+             let kept = last.is_some_and(|old| f.advance_to(e, &old, &s, &cfg));
+-            let (was, idle) = if kept { ((f.batches, f.worked, f.told().0.walks), f.idle) } else { ((0, 0, 0), 0.0) };
++            let (was, idle) = if kept { ((f.batches, f.worked, f.told().0.walks, f.told().0.levels), f.idle) } else { ((0, 0, 0, 0), 0.0) };
+             if kept {
+                 f.aim(&s, &cfg);
+             } else {
+@@ -72,7 +90,9 @@ fn main() {
+                 f.plant(m, &s, &cfg).unwrap();
+             }
+             let had = if kept { f.visits() } else { 0 };
++            let c = work();
+             let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: &s })).unwrap();
++            let c = [0, 1].map(|x| work()[x] - c[x]);
+             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
+             late = late.max(over);
+             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
+@@ -86,7 +106,7 @@ fn main() {
+                 if t % 8 == 7 { drawn } else { best }.map_or(RawTurn::IDLE, |a| a.0)
+             });
+             let more = f.ponder(0, &pair[0], u32::MAX, Some(Instant::now() + wait), ahead).unwrap().unwrap_or(0);
+-            for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, did[0] as f64, did[1] as f64, idle * 1e3, kept as u8 as f64, did[2] as f64]) {
++            for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, did[0] as f64, did[1] as f64, idle * 1e3, kept as u8 as f64, did[2] as f64, (f.told().0.levels - was.3) as f64, c[1] as f64, c[0] as f64]) {
+                 *s += v / ticks as f64;
+             }
+             last = Some(s);
+@@ -97,8 +117,8 @@ fn main() {
+         }
+         moved = (moved.0 + f.moved.0, moved.1 + f.moved.1);
+         println!(
+-            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.2} walks a line, the core waits {:.0}%; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
+-            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[8] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
++            "{}, {name}, {ticks} moves of {} ms: {:.0} new lines a move on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} batches of {:.0} positions, {:.2} walks and {:.2} turns picked a line, {:.0} cycles of the core and {:.0} instructions, and it waits {:.0}% of the time; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
++            maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[8] / sum[0].max(1.0), sum[9] / sum[0].max(1.0), sum[10] / sum[0].max(1.0), sum[11] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
+         );
+         f.moved = (0, 0.0);
+         if let Some(c) = f.spent {
+diff --git a/field-marshal/crates/gpusearch/src/cpu.cpp b/field-marshal/crates/gpusearch/src/cpu.cpp
+index b553462..04e2fc6 100644
+--- a/field-marshal/crates/gpusearch/src/cpu.cpp
++++ b/field-marshal/crates/gpusearch/src/cpu.cpp
+@@ -90,10 +90,10 @@ void gs_flow_plant(Flow* f) {
+     for (uint p = 0; p < PARTS; p++) f->tops[p] = flow_part(*f, p);
+     f->n_nodes = f->waiting = f->tired = f->walking = f->settled = 0;
+     f->walk.clear();
+-    f->room.clear(); f->ghosts.clear(); f->asks.clear(); f->kids.clear();
++    f->room.clear(); f->ghosts.clear(); f->back.clear(); f->backs = 0; f->asks.clear(); f->kids.clear();
+     for (uint i = 0; i < f->lines.size(); i++) f->room.push_back(i);
+     f->told = FlowTold{};
+-    flow_new(*f, NONE, 0);
++    flow_new(*f, NONE, 0, NULL);
+ }
+ // lines until `lines` have gone down or there is nothing to do before the next answers; returns how many went down
+ int gs_flow_walk(Flow* f, int lines) { return flow_walk(*f, lines); }
+@@ -110,6 +110,8 @@ void gs_flow_goal(Flow* f, unsigned lines) { f->goal = lines; }
+ void gs_flow_most(Flow* f, unsigned lines) { f->H.most = lines; }
+ // lines on their way down at once, no more than the flow was made for
+ void gs_flow_walkers(Flow* f, unsigned lines) { f->H.walkers = lines; }
++// lines that go down together, and how often one that was stopped goes on (`FlowHow`)
++void gs_flow_down(Flow* f, unsigned together, unsigned again) { f->H.together = together; f->H.again = again; }
+ // pairs of turns worked out ahead, a position that a line waited for
+ void gs_flow_kids(Flow* f, unsigned kids) { f->H.kids = kids; }
+ // how many lines are still to come for each that went through the root, and how many of them a position must expect for what
+diff --git a/field-marshal/crates/gpusearch/src/flow.h b/field-marshal/crates/gpusearch/src/flow.h
+index 9d645f2..7fbf0cb 100644
+--- a/field-marshal/crates/gpusearch/src/flow.h
++++ b/field-marshal/crates/gpusearch/src/flow.h
+@@ -52,6 +52,8 @@ struct FlowHow {
+     uint depth, most;     // most: lines waiting at once
+     uint kids;            // pairs of turns worked out ahead, a position that a line waited for
+     uint walkers;         // lines on their way down at once
++    uint together;        // lines that start at once and go down level by level, those at one position together; 0: `walkers`, by turns
++    uint again;           // how often a line that was stopped goes on from there when answers have come, before it is given up
+     uint max_nodes, max_acts;
+     float even;           // the part of the shares that all turns of a list get alike (the chip's part uses it)
+ };
+@@ -60,11 +62,11 @@ struct FlowStep {
+     float a, b;           // what the line counts as here now, for fighter 0's turn (and the position) and for fighter 1's
+ };
+ struct FlowLine {
+-    uint len, stopped, node, acts[2], spare[3];
++    uint len, stopped, node, acts[2], again, held, spare;   // held: goes on with its last pair of turns, not with a new one
+     FlowStep step[80];
+ };
+ struct FlowTold {
+-    uint lines, at_once, walks, stopped, asked, ahead, deep, bad;
++    uint lines, at_once, walks, stopped, asked, ahead, deep, bad, again, levels;
+ };
+ struct Flow {
+     FlowHow H;
+@@ -89,6 +91,8 @@ struct Flow {
+     std::vector<GAct> hold;
+     std::vector<FlowLine> lines;
+     std::vector<uint> room, ghosts;             // lines not in use; lines stopped
++    std::vector<uint> back;                     // lines stopped before the last answers came: they go on before any new one
++    size_t backs;                               // how many of `back` have
+     std::vector<uint> walk;                     // the lines on their way down
+     std::vector<GAsk> asks;                     // wanted, not handed over yet
+     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
+@@ -161,13 +165,17 @@ static inline uint flow_look(const Flow& f, const FlowKid* b, uint node, uint pa
+     return BUCKET;
+ #endif
+ }
+-// the child's place in the table, NULL: none
+-static inline FlowKid* flow_next(const Flow& f, uint node, uint pair) {
++// the child's place in the table, NULL: none, and `room` is the place for it
++static inline FlowKid* flow_next(const Flow& f, uint node, uint pair, FlowKid*& room) {
+     FlowKid* b = flow_home(f, node);
+     for (uint h = key_of(node, pair);; h++) {
+         uint k = flow_look(f, b, node, pair);
+         if (k < BUCKET) return b + k;
+-        if (flow_free(f, b[BUCKET - 1])) return NULL;  // (a bucket fills from the front)
++        if (flow_free(f, b[BUCKET - 1])) {  // (a bucket fills from the front)
++            for (k = BUCKET - 1; k > 0 && flow_free(f, b[k - 1]);) k--;
++            room = b + k;
++            return NULL;
++        }
+         b = f.table + (size_t)(h & (f.buckets - 1)) * BUCKET;
+     }
+ }
+@@ -193,14 +201,14 @@ static void flow_forget(Flow& f) {
+         f.round = 1;
+     }
+ }
+-static uint flow_new(Flow& f, uint from, uint pair) {
++// `k`: the place in the table that `flow_next` found for it
++static uint flow_new(Flow& f, uint from, uint pair, FlowKid* k) {
+     uint id = f.n_nodes++;
+     GNode& d = f.nodes[id];
+     memset((void*)&d, 0, sizeof d);
+     d.parent = from;
+     d.pair = pair;
+     if (from != NONE) {
+-        FlowKid* k = flow_kid(f, from, pair, true);
+         *k = {from | f.round << NODE_BITS, id + 1, {(pair >> 16) << 24, (pair & 0xffff) << 24}};
+         d.spare = (uint)(k - f.table);
+         f.asks.push_back({id, from, {f.acts[f.nodes[from].acts[0] + (pair >> 16)].code, f.acts[f.nodes[from].acts[1] + (pair & 0xffff)].code}});
+@@ -230,12 +238,25 @@ static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1)
+ }
+ // a line from the top, when one may start
+ static bool flow_begin(Flow& f) {
+-    if (f.waiting + f.walking >= f.H.most || f.tired >= 256 || f.room.empty() || f.told.lines + f.waiting + f.walking >= f.goal) return false;
++    if (f.waiting + f.walking >= f.H.most || f.told.lines + f.waiting + f.walking >= f.goal) return false;
++    if (f.backs < f.back.size()) {
++        uint slot = f.back[f.backs++];
++        FlowLine& l = f.lines[slot];
++        fetch(f.nodes + l.node);
++        fetch_line(flow_home(f, l.node));
++        l.held = l.node == l.step[l.len - 1].at;
++        l.again++;
++        f.walk.push_back(slot);
++        f.walking++;
++        f.told.again++;
++        return true;
++    }
++    if (f.tired >= 256 || f.room.empty()) return false;
+     uint slot = f.room.back();
+     f.room.pop_back();
+     FlowLine& l = f.lines[slot];
+     l.len = 0;
+-    l.stopped = 0;
++    l.stopped = l.again = l.held = 0;
+     flow_enter(f, l, f.root, f.nodes[f.root].acts[0], f.nodes[f.root].acts[1]);
+     f.walk.push_back(slot);
+     f.walking++;
+@@ -258,6 +279,33 @@ static uint flow_reply(Flow& f) {
+     f.given[at]++;
+     return at;
+ }
++// from the position `node` by the pair of turns that the line has taken there
++static inline int flow_follow(Flow& f, uint slot, uint node, uint pair, float& v) {
++    FlowLine& l = f.lines[slot];
++    FlowKid *room = NULL, *k = flow_next(f, node, pair, room);
++    if (k == NULL) {
++        if (flow_full(f)) return L_FULL;
++        uint to = flow_new(f, node, pair, room);
++        f.told.asked++;
++        f.nodes[to].place = slot + 1;
++        return L_WAITS;
++    }
++    uint to = k->id - 1;
++    if ((k->acts[0] & 0xffffff) == 0 && (k->acts[1] & 0xffffff) == 0) {
++        // no lists: its answer is not there, or the game ends there
++        GNode& t = f.nodes[to];
++        if (t.q == N_AWAY) {
++            if (t.place != 0) return L_FULL;
++            t.place = slot + 1;
++            return L_WAITS;
++        }
++        t.q = N_SEEN;
++        v = t.v;
++        return L_DONE;
++    }
++    flow_enter(f, l, to, (k->acts[0] & 0xffffff) * LIST_STEP, (k->acts[1] & 0xffffff) * LIST_STEP);
++    return L_ON;
++}
+ // one position on; `v`: the result when the line is done
+ static inline int flow_on(Flow& f, uint slot, float& v) {
+     FlowLine& l = f.lines[slot];
+@@ -290,29 +338,8 @@ static inline int flow_on(Flow& f, uint slot, float& v) {
+     b->w += gb;
+     if (d.hi[0] <= i) d.hi[0] = i + 1;
+     if (d.hi[1] <= j) d.hi[1] = j + 1;
+-    FlowKid* k = flow_next(f, node, pair);
+-    if (k == NULL) {
+-        if (flow_full(f)) return L_FULL;
+-        uint to = flow_new(f, node, pair);
+-        f.told.asked++;
+-        f.nodes[to].place = slot + 1;
+-        return L_WAITS;
+-    }
+-    uint to = k->id - 1;
+-    if ((k->acts[0] & 0xffffff) == 0 && (k->acts[1] & 0xffffff) == 0) {
+-        // no lists: its answer is not there, or the game ends there
+-        GNode& t = f.nodes[to];
+-        if (t.q == N_AWAY) {
+-            if (t.place != 0) return L_FULL;
+-            t.place = slot + 1;
+-            return L_WAITS;
+-        }
+-        t.q = N_SEEN;
+-        v = t.v;
+-        return L_DONE;
+-    }
+-    flow_enter(f, l, to, (k->acts[0] & 0xffffff) * LIST_STEP, (k->acts[1] & 0xffffff) * LIST_STEP);
+-    return L_ON;
++    f.told.levels++;
++    return flow_follow(f, slot, node, pair, v);
+ }
+ // the line that `flow_on` has brought to a position with lists: whether it ends there after all
+ static inline int flow_there(Flow& f, uint slot, float& v) {
+@@ -365,9 +392,238 @@ static void flow_end(Flow& f, uint slot, int how, float v) {
+         f.waiting++;
+     }
+ }
++// Lines at one position, that pick their turns there one after another: its lists are read and worked out once.
++struct FlowGroup { uint node, acts[2], from, n; };  // its lines: `n` from place `from` on
++#define TOGETHER 32
++struct FlowLevel {
++    FlowGroup group[TOGETHER];
++    uint slot[TOGETHER], groups, slots;
++    void add(uint node, uint acts0, uint acts1, uint n) {
++        group[groups++] = {node, {acts0, acts1}, slots, n};
++    }
++};
++// a list as its picks need it: the average of each turn (a pick counts with it, so it stays) and its part of the share's bonus
++struct FlowSide {
++    float q[TURNS_MAX + ROOT_ROOM], r[TURNS_MAX + ROOT_ROOM];
++    GAct* a;
++    uint len, hi, have;
++    float unseen;
++    // eight more
++    void more() {
++#ifdef __ARM_NEON
++        for (uint x = 0; x < 2; x++) {
++            float32x4x4_t v = vld4q_f32((const float*)(a + have + 4 * x));
++            float32x4_t n = vcvtq_f32_u32(vreinterpretq_u32_f32(v.val[2]));
++            vst1q_f32(q + have + 4 * x, vbslq_f32(vcgtq_f32(n, vdupq_n_f32(0.0f)), vdivq_f32(v.val[3], n), vdupq_n_f32(unseen)));
++            vst1q_f32(r + have + 4 * x, vdivq_f32(v.val[1], vaddq_f32(vdupq_n_f32(1.0f), n)));
++        }
++#else
++        for (uint k = have; k < have + 8 && k < len; k++) {
++            float n = (float)a[k].n;
++            q[k] = a[k].n > 0 ? a[k].w / n : unseen;
++            r[k] = a[k].prior / (1.0f + n);
++        }
++#endif
++        have += 8;
++        for (uint k = len; k < have; k++) q[k] = -1e30f, r[k] = 0.0f;
++    }
++    void open(GAct* list, uint length, uint tried, float un) {
++        a = list; len = length; hi = tried; unseen = un; have = 0;
++        // (as in `flow_best`: no untried turn but the first can win)
++        do more(); while (have < len && have <= hi);
++    }
++    uint best(float c) const {
++#ifdef __ARM_NEON
++        float32x4_t top = vdupq_n_f32(-2e30f);
++        uint32x4_t at = vdupq_n_u32(0), i = {0, 1, 2, 3}, four = vdupq_n_u32(4);
++        for (uint k = 0; k < have; k += 4) {
++            float32x4_t u = vfmaq_n_f32(vld1q_f32(q + k), vld1q_f32(r + k), c);
++            uint32x4_t up = vcgtq_f32(u, top);
++            top = vbslq_f32(up, u, top);
++            at = vbslq_u32(up, i, at);
++            i = vaddq_u32(i, four);
++        }
++        return vminvq_u32(vorrq_u32(at, vmvnq_u32(vceqq_f32(top, vdupq_n_f32(vmaxvq_f32(top))))));
++#else
++        uint at = 0;
++        for (uint k = 1; k < have; k++)
++            if (q[k] + c * r[k] > q[at] + c * r[at]) at = k;
++        return at;
++#endif
++    }
++    // turn `i` is picked once more
++    void pick(uint i) {
++        GAct& t = a[i];
++        t.n++;
++        t.w += q[i];
++        r[i] = t.prior / (float)(1 + t.n);
++        if (i >= hi) {
++            hi = i + 1;
++            if (have <= hi && have < len) more();
++        }
++    }
++};
++static void flow_out(Flow& f, uint slot, const FlowGroup& g, int how, float v) {
++    FlowLine& l = f.lines[slot];
++    l.node = g.node;
++    l.acts[0] = g.acts[0];
++    l.acts[1] = g.acts[1];
++    f.walking--;
++    flow_end(f, slot, how, v);
++}
++// one position on for the lines of a group (two or more), as `flow_there`, `flow_on` and `flow_follow` do for one
++static void flow_share(Flow& f, const FlowGroup& g, const uint* slot, FlowLevel& next) {
++    GNode& d = f.nodes[g.node];
++    uint k = 0, m = g.n, len = f.lines[slot[0]].len;
++    if (len > 0 && d.q == N_READY) {
++        if (f.H.kids > 0) f.kids.push_back({g.node, 0});
++        d.q = N_SEEN;
++        flow_out(f, slot[k++], g, L_DONE, d.v);
++    }
++    if (len >= f.H.depth)
++        while (k < m) flow_out(f, slot[k++], g, L_DONE, d.v);
++    if (g.node != f.root && d.weave >= 1 + (uint)std::ceil(f.H.cap * (float)(d.n - d.weave)))
++        while (k < m) flow_out(f, slot[k++], g, L_FULL, 0.0f);
++    if (k == m) return;
++    slot += k;
++    m -= k;
++    FlowSide A, B;
++    A.open(f.acts + g.acts[0], d.len & 0xffff, d.hi[0], d.v - f.H.fpu);
++    B.open(f.acts + g.acts[1], d.len >> 16, d.hi[1], -d.v - f.H.fpu);
++    bool given = f.first >= 0 && g.node == f.root;
++    uint n = d.n, pairs[TOGETHER], many[TOGETHER], of[TOGETHER], kinds = 0;
++    float w = d.w;
++    for (k = 0; k < m; k++) {
++        float c = f.H.c * sqrtf((float)(n > 0 ? n : 1));
++        uint i, j;
++        if (given) {
++            i = f.first == 0 ? f.first_turn : flow_reply(f);
++            j = f.first == 0 ? flow_reply(f) : f.first_turn;
++            while (A.have <= i) A.more();
++            while (B.have <= j) B.more();
++        } else {
++            i = A.best(c);
++            j = B.best(c);
++        }
++        uint pair = i << 16 | j;
++        FlowLine& l = f.lines[slot[k]];
++        l.step[l.len++] = {g.node, pair, A.q[i], B.q[j]};
++        n++;
++        w += A.q[i];
++        A.pick(i);
++        B.pick(j);
++        uint x = 0;
++        while (x < kinds && pairs[x] != pair) x++;
++        if (x == kinds) {
++            pairs[kinds] = pair;
++            many[kinds++] = 0;
++        }
++        many[x]++;
++        of[k] = x;
++    }
++    d.n = n;
++    d.w = w;
++    d.hi[0] = A.hi;
++    d.hi[1] = B.hi;
++    f.told.levels += m;
++    for (uint x = 0; x < kinds; x++) {
++        // the lines that took this pair, in the order in which they did
++        uint mine[TOGETHER], c = 0;
++        for (k = 0; c < many[x]; k++)
++            if (of[k] == x) mine[c++] = slot[k];
++        FlowKid *room = NULL, *t = flow_next(f, g.node, pairs[x], room);
++        if (t != NULL && ((t->acts[0] & 0xffffff) != 0 || (t->acts[1] & 0xffffff) != 0)) {
++            uint to = t->id - 1, a0 = (t->acts[0] & 0xffffff) * LIST_STEP, a1 = (t->acts[1] & 0xffffff) * LIST_STEP;
++            fetch(f.nodes + to);
++            fetch_line(f.acts + a0);
++            fetch_line(f.acts + a1);
++            fetch_line(flow_home(f, to));
++            next.add(to, a0, a1, c);
++            for (uint y = 0; y < c; y++) next.slot[next.slots++] = mine[y];
++            continue;
++        }
++        uint y = 0;
++        if (t == NULL) {
++            if (!flow_full(f)) {
++                uint to = flow_new(f, g.node, pairs[x], room);
++                f.told.asked++;
++                f.nodes[to].place = mine[0] + 1;
++                flow_out(f, mine[y++], g, L_WAITS, 0.0f);
++            }
++        } else if (GNode& u = f.nodes[t->id - 1]; u.q != N_AWAY) {
++            u.q = N_SEEN;
++            while (y < c) flow_out(f, mine[y++], g, L_DONE, u.v);
++        } else if (u.place == 0) {
++            u.place = mine[0] + 1;
++            flow_out(f, mine[y++], g, L_WAITS, 0.0f);
++        }
++        while (y < c) flow_out(f, mine[y++], g, L_FULL, 0.0f);
++    }
++}
++// `together` lines from the top to their end, or as many as may start. Returns how many went down
++static int flow_down(Flow& f) {
++    FlowLevel level[2];
++    FlowLevel *now = &level[0], *next = &level[1];
++    now->groups = now->slots = 0;
++    uint most = std::min(f.H.together, (uint)TOGETHER), n = 0, top = 0;
++    // (those that go on from where they were stopped come first, each by itself)
++    while (n < most && flow_begin(f)) n++;
++    for (uint slot : f.walk) {
++        const FlowLine& l = f.lines[slot];
++        if (l.len == 0) {
++            top++;
++            continue;
++        }
++        now->add(l.node, l.acts[0], l.acts[1], 1);
++        now->slot[now->slots++] = slot;
++    }
++    if (top > 0) {
++        now->add(f.root, f.nodes[f.root].acts[0], f.nodes[f.root].acts[1], top);
++        for (uint slot : f.walk)
++            if (f.lines[slot].len == 0) now->slot[now->slots++] = slot;
++    }
++    f.walk.clear();
++    while (now->groups > 0) {
++        next->groups = next->slots = 0;
++        for (uint x = 0; x < now->groups; x++) {
++            const FlowGroup& g = now->group[x];
++            if (g.n > 1) {
++                flow_share(f, g, now->slot + g.from, *next);
++                continue;
++            }
++            uint slot = now->slot[g.from];
++            FlowLine& l = f.lines[slot];
++            float v = 0.0f;
++            int how = L_ON;
++            l.node = g.node;
++            l.acts[0] = g.acts[0];
++            l.acts[1] = g.acts[1];
++            if (l.held) {
++                l.held = 0;
++                how = flow_follow(f, slot, l.node, l.step[l.len - 1].pair, v);
++            } else {
++                if (l.len > 0) how = flow_there(f, slot, v);
++                if (how == L_ON) how = flow_on(f, slot, v);
++            }
++            if (how == L_ON) {
++                next->add(l.node, l.acts[0], l.acts[1], 1);
++                next->slot[next->slots++] = slot;
++                continue;
++            }
++            f.walking--;
++            flow_end(f, slot, how, v);
++        }
++        std::swap(now, next);
++    }
++    return (int)n;
++}
+ // lines until `lines` have gone down or nothing can be done before the next answers. Returns how many went down
+ static int flow_walk(Flow& f, int lines) {
+     int ended = 0;
++    if (f.H.together > 1 && f.walk.empty()) {
++        for (int n; ended < lines && (n = flow_down(f)) > 0;) ended += n;
++        return ended;
++    }
+     while (ended < lines) {
+         while (f.walk.size() < f.H.walkers && flow_begin(f)) {}
+         if (f.walk.empty()) break;
+@@ -375,7 +631,15 @@ static int flow_walk(Flow& f, int lines) {
+             uint slot = f.walk[k];
+             FlowLine& l = f.lines[slot];
+             float v = 0.0f;
+-            int how = l.len > 0 ? flow_there(f, slot, v) : L_ON;
++            int how = L_ON;
++            if (l.held) {
++                l.held = 0;
++                how = flow_follow(f, slot, l.node, l.step[l.len - 1].pair, v);
++                if (how == L_ON) {
++                    k++;
++                    continue;
++                }
++            } else if (l.len > 0) how = flow_there(f, slot, v);
+             if (how == L_ON) how = flow_on(f, slot, v);
+             if (how == L_ON) {
+                 k++;
+@@ -394,19 +658,35 @@ static int flow_walk(Flow& f, int lines) {
+     return ended;
+ }
+ 
+-// the lines that were stopped take their visits back
++// a line that was stopped takes its visits back
++static inline void flow_undo(Flow& f, uint slot) {
++    FlowLine& l = f.lines[slot];
++    for (uint k = 0; k < l.len; k++) {
++        FlowStep& s = l.step[k];
++        GNode& d = f.nodes[s.at];
++        flow_as(f, s, 0.0f, 0.0f);
++        d.n--;
++        f.acts[d.acts[0] + (s.pair >> 16)].n--;
++        f.acts[d.acts[1] + (s.pair & 0xffff)].n--;
++    }
++    f.room.push_back(slot);
++}
++// all of them do
+ static void flow_unstop(Flow& f) {
++    for (uint slot : f.ghosts) flow_undo(f, slot);
++    for (size_t i = f.backs; i < f.back.size(); i++) flow_undo(f, f.back[i]);
++    f.ghosts.clear();
++    f.back.clear();
++    f.backs = 0;
++    f.tired = 0;
++}
++// answers have come: they go on from where they were stopped, but for those that have done so often enough
++static void flow_onward(Flow& f) {
++    f.back.erase(f.back.begin(), f.back.begin() + (long)f.backs);
++    f.backs = 0;
+     for (uint slot : f.ghosts) {
+-        FlowLine& l = f.lines[slot];
+-        for (uint k = 0; k < l.len; k++) {
+-            FlowStep& s = l.step[k];
+-            GNode& d = f.nodes[s.at];
+-            flow_as(f, s, 0.0f, 0.0f);
+-            d.n--;
+-            f.acts[d.acts[0] + (s.pair >> 16)].n--;
+-            f.acts[d.acts[1] + (s.pair & 0xffff)].n--;
+-        }
+-        f.room.push_back(slot);
++        if (f.lines[slot].again < f.H.again) f.back.push_back(slot);
++        else flow_undo(f, slot);
+     }
+     f.ghosts.clear();
+     f.tired = 0;
+@@ -561,7 +841,7 @@ static bool flow_keep(Flow& f, int x, uint turn, uint most) {
+ 
+ // the answers of a batch: `asks` as they were handed over
+ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n) {
+-    flow_unstop(f);
++    flow_onward(f);
+     if (n > 0) {
+         while (!f.cuts.empty() && f.cuts.back() >= asks[0].id) f.cuts.pop_back();
+         f.cuts.push_back(asks[0].id);
+@@ -656,8 +936,9 @@ static uint flow_batch(Flow& f, GAsk* out, uint most) {
+         if (!flow_wanted(f, d)) continue;
+         for (uint r = 0; r < f.H.kids && r < 6 && f.asks.size() < most && !flow_full(f); r++) {
+             uint pair = order[r];
+-            if ((pair >> 16) >= (d.len & 0xffff) || (pair & 0xffff) >= (d.len >> 16) || flow_kid(f, k.first, pair, false) != NULL) continue;
+-            flow_new(f, k.first, pair);
++            FlowKid* room = NULL;
++            if ((pair >> 16) >= (d.len & 0xffff) || (pair & 0xffff) >= (d.len >> 16) || flow_next(f, k.first, pair, room) != NULL) continue;
++            flow_new(f, k.first, pair, room);
+             f.told.ahead++;
+         }
+     }
+diff --git a/field-marshal/crates/gpusearch/src/flow.rs b/field-marshal/crates/gpusearch/src/flow.rs
+index ce662ef..9f2a1a5 100644
+--- a/field-marshal/crates/gpusearch/src/flow.rs
++++ b/field-marshal/crates/gpusearch/src/flow.rs
+@@ -29,6 +29,11 @@ pub struct FlowHow {
+     pub kids: u32,
+     /// lines on their way down at once, so that one goes on while another waits for memory
+     pub walkers: u32,
++    /// lines that start at once and go down level by level: those at one position read its lists once and
++    /// pick there one after another. At most 32; 0: `walkers` lines by turns, each by itself
++    pub together: u32,
++    /// how often a line that was stopped goes on from there when answers have come, before it is given up
++    pub again: u32,
+     /// positions and turns the store has room for
+     pub max_nodes: u32,
+     pub max_acts: u32,
+@@ -41,7 +46,7 @@ impl FlowHow {
+     /// position has about 45 turns for both fighters together.)
+     pub fn with_room(nodes: u32) -> FlowHow {
+         let d = PvConfig::default();
+-        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
++        FlowHow { c: d.c, fpu: d.fpu, cap: 1.0, depth: 80, most: 1024, kids: 1, walkers: 6, together: 0, again: 0, max_nodes: nodes, max_acts: (nodes as u64 * 48 + 700_000 * SLOTS as u64).min(8 << 24) as u32 / 8 * 8, even: d.even }
+     }
+ }
+ 
+@@ -59,6 +64,9 @@ pub struct Told {
+     pub ahead: u32,
+     pub deep: u32,
+     pub bad: u32,
++    /// times a stopped line went on, and turns picked by all the lines together
++    pub again: u32,
++    pub levels: u32,
+ }
+ 
+ /// A position to work out: its number, the position before it and the turns between them.
+@@ -100,6 +108,7 @@ extern "C" {
+     fn gs_flow_goal(f: *mut c_void, lines: u32);
+     fn gs_flow_most(f: *mut c_void, lines: u32);
+     fn gs_flow_walkers(f: *mut c_void, lines: u32);
++    fn gs_flow_down(f: *mut c_void, together: u32, again: u32);
+     fn gs_flow_kids(f: *mut c_void, kids: u32);
+     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
+     fn gs_flow_unstop(f: *mut c_void);
+@@ -285,6 +294,9 @@ pub struct Flow<C: Chip> {
+     /// What comes after a new position is worked out ahead only where it can expect so many more
+     /// lines before the search ends; 0: always.
+     pub least: f32,
++    /// A batch is handed over with at least so many positions while the core has other lines to walk:
++    /// a hand-over costs it as much time as 20 lines do, however few it holds. 1: at once.
++    pub few: u32,
+ }
+ 
+ /// Seconds of the core: lines going down, answers taken in, batches picked, batches handed to the chip.
+@@ -320,13 +332,18 @@ impl<C: Chip> Flow<C> {
+         let t = chip.tree();
+         assert!(t.0.len() >= how.max_nodes as usize && t.1.len() >= how.max_nodes as usize && t.2.len() >= how.max_acts as usize && t.3.len().is_power_of_two() && t.3.len() >= buckets(how.max_nodes as usize));
+         let f = unsafe { gs_flow(how, t.0.as_mut_ptr(), t.1.as_mut_ptr(), t.2.as_mut_ptr(), t.3.as_mut_ptr(), 8 * t.3.len() as u32) };
+-        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, spent: None, moved: (0, 0.0), least: 0.0 }
++        Flow { chip: std::mem::ManuallyDrop::new(chip), f, how: *how, out: Default::default(), next: 0, lost: false, led: 0, tidied: 0, pace: 0.0, lines: 0.0, think: 0.0, tidy: 0.03, open: false, last: Instant::now(), batches: 0, worked: 0, idle: 0.0, spent: None, moved: (0, 0.0), least: 0.0, few: 1 }
+     }
+ 
+     /// How many pairs of turns are worked out ahead from now on (`FlowHow::kids`).
+     pub fn ahead_of(&mut self, kids: u32) {
+         unsafe { gs_flow_kids(self.f, kids) };
+     }
++    /// How many lines go down together, and how often one that was stopped goes on (`FlowHow`), from now on.
++    pub fn go_down(&mut self, together: u32, again: u32) {
++        (self.how.together, self.how.again) = (together, again);
++        unsafe { gs_flow_down(self.f, together, again) };
++    }
+     /// How many lines may wait at once from now on, up to `FlowHow::most`.
+     pub fn under_way(&mut self, most: u32) {
+         unsafe { gs_flow_most(self.f, most.clamp(1, self.how.most)) };
+@@ -577,7 +594,7 @@ impl<C: Chip> Flow<C> {
+                 }
+                 continue;
+             }
+-            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } > 0 {
++            if self.out.len() < ahead && unsafe { gs_flow_wants(self.f) } >= self.few.max(1) {
+                 if self.least > 0.0 {
+                     let left = until.map_or((to - self.told().0.lines) as f64, |u| self.lines * (u.saturating_duration_since(Instant::now()).as_secs_f64() + more));
+                     unsafe { gs_flow_left(self.f, left as f32 / self.visits().max(1) as f32, self.least) };
+diff --git a/field-marshal/crates/gpusearch/tests/flow.rs b/field-marshal/crates/gpusearch/tests/flow.rs
+index 0aa2cee..9e3d6ab 100644
+--- a/field-marshal/crates/gpusearch/tests/flow.rs
++++ b/field-marshal/crates/gpusearch/tests/flow.rs
+@@ -44,6 +44,8 @@ fn game(map: &str, seed: u64, lines: u32, cfg: PvConfig, ways: &[FlowHow]) -> Ve
+     let (e, net) = (Engine::shipped(map), net(map));
+     let mut rng = Rng::new(seed);
+     let mut by: Vec<Flow<Slow>> = ways.iter().map(|how| Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], how, 256, 3), how)).collect();
++    // (batches that wait until they are fuller go with the lines that go down together)
++    by.iter_mut().zip(ways).for_each(|(f, how)| f.few = if how.together > 0 { 50 } else { 1 });
+     let mut told = vec![(0, 0.0, 0, 0); ways.len()];
+     let mut s = e.new_match(rng.below(100_000) as i64);
+     let from = rng.below(120) as i32;
+@@ -103,7 +105,8 @@ fn as_the_live_search(map: &str, seeds: [u64; 2]) {
+     let one = FlowHow { most: 1, kids: 0, walkers: 1, ..FlowHow::with_room(30_000) };
+     let many = FlowHow { most: 256, ..FlowHow::with_room(30_000) };
+     // (room for four times a tick's lines, and a quarter of them are worked out ahead for nothing)
+-    let ways = [one, FlowHow { kids: 1, ..one }, many, FlowHow { most: 256, ..FlowHow::with_room(1600) }];
++    let ways = [one, FlowHow { kids: 1, ..one }, many, FlowHow { most: 256, ..FlowHow::with_room(1600) }, FlowHow { again: 1, ..many }, FlowHow { most: 256, again: 3, ..FlowHow::with_room(1600) },
++        FlowHow { together: 16, ..many }, FlowHow { most: 256, together: 7, again: 1, ..FlowHow::with_room(1600) }];
+     let mut all = vec![(0, 0.0, 0, 0); ways.len()];
+     for (g, seed) in seeds.into_iter().enumerate() {
+         // the settings the live bots use, and some they do not
+@@ -171,12 +174,21 @@ fn one_store_serves_several_maps_and_comes_back_after_a_silence() {
+ 
+ #[test]
+ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
+-    let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
+-    let (how, cfg, ms) = (FlowHow::with_room(20_000), PvConfig::default(), Duration::from_millis);
+     static SILENT: AtomicBool = AtomicBool::new(false);
++    late_answers(&SILENT, FlowHow::with_room(60_000), 1);
++}
++#[test]
++fn it_does_so_too_with_lines_that_go_down_together_and_go_on_after_a_stop() {
++    static SILENT: AtomicBool = AtomicBool::new(false);
++    late_answers(&SILENT, FlowHow { together: 16, again: 2, ..FlowHow::with_room(60_000) }, 40);
++}
++fn late_answers(silent: &'static AtomicBool, how: FlowHow, few: u32) {
++    let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
++    let (cfg, ms) = (PvConfig::default(), Duration::from_millis);
+     let mut chip = Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2);
+-    chip.silent = Some(&SILENT);
++    chip.silent = Some(silent);
+     let mut f = Flow::new(chip, &how);
++    f.few = few;
+     let mut s = e.new_match(5);
+     f.plant(0, &s, &cfg).unwrap();
+     for turn in 0..6 {
+@@ -185,7 +197,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
+         std::thread::scope(|t| {
+             t.spawn(|| {
+                 std::thread::sleep(ms(60));
+-                SILENT.store(true, Relaxed);
++                silent.store(true, Relaxed);
+             });
+             f.run(u32::MAX, Some(until), 3, None).expect("a late answer is no lost one");
+         });
+@@ -193,7 +205,7 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
+         assert!(late >= ms(14) && late < ms(35), "it ended {late:?} after its time");
+         assert!(!f.lost() && f.told().2 > 0, "nothing was under way at the end");
+         let best = f.root().map(|l| l.iter().max_by_key(|a| a.1).map_or(RawTurn::IDLE, |a| a.0));
+-        SILENT.store(false, Relaxed);
++        silent.store(false, Relaxed);
+         // the tree is whole, whichever way it goes on
+         let old = s;
+         e.step(&mut s, &best);
+@@ -217,26 +229,27 @@ fn it_ends_on_time_when_the_last_answers_are_late_and_goes_on_from_there() {
+ fn it_ends_on_time_where_every_turn_ends_the_game() {
+     // the last tick of a match: no line gets further than one turn, and each has its result at once
+     let (e, net) = (Engine::shipped("columns-21"), net("columns-21"));
+-    let how = FlowHow::with_room(10_000);
+-    let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
+-    let cfg = PvConfig::default();
+-    let mut s = e.new_match(5);
+-    s.tick = e.rules.max_ticks - 1;
+-    let mut over = s;
+-    e.step(&mut over, &[RawTurn::IDLE; 2]);
+-    assert!(over.result.is_some());
+-    let (asked, time) = (Instant::now(), Duration::from_millis(20));
+-    f.plant(0, &s, &cfg).unwrap();
+-    assert!(f.run(u32::MAX, Some(asked + time), 2, None).unwrap() > 1000);
+-    let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
+-    assert!(f.ponder(0, &ours, u32::MAX, Some(Instant::now() + time), 2).unwrap().unwrap() > 1000);
+-    assert!(asked.elapsed() < 20 * time, "{:?} for two searches of {time:?}", asked.elapsed());
+-    let (nodes, at) = (f.told().1, f.root_at());
+-    let tree = f.chip.tree();
+-    adds_up(&tree.0[..nodes], tree.2, at).unwrap();
+-    // and where the game is over there is nothing to search
+-    f.plant(0, &over, &cfg).unwrap();
+-    assert_eq!(f.run(100, None, 2, None), Ok(0));
++    for how in [FlowHow::with_room(10_000), FlowHow { together: 16, again: 1, ..FlowHow::with_room(10_000) }] {
++        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 64, 2), &how);
++        let cfg = PvConfig::default();
++        let mut s = e.new_match(5);
++        s.tick = e.rules.max_ticks - 1;
++        let mut over = s;
++        e.step(&mut over, &[RawTurn::IDLE; 2]);
++        assert!(over.result.is_some());
++        let (asked, time) = (Instant::now(), Duration::from_millis(20));
++        f.plant(0, &s, &cfg).unwrap();
++        assert!(f.run(u32::MAX, Some(asked + time), 2, None).unwrap() > 1000);
++        let ours = f.root()[0].iter().max_by_key(|a| a.1).unwrap().0;
++        assert!(f.ponder(0, &ours, u32::MAX, Some(Instant::now() + time), 2).unwrap().unwrap() > 1000);
++        assert!(asked.elapsed() < 20 * time, "{:?} for two searches of {time:?}", asked.elapsed());
++        let (nodes, at) = (f.told().1, f.root_at());
++        let tree = f.chip.tree();
++        adds_up(&tree.0[..nodes], tree.2, at).unwrap();
++        // and where the game is over there is nothing to search
++        f.plant(0, &over, &cfg).unwrap();
++        assert_eq!(f.run(100, None, 2, None), Ok(0));
++    }
+ }
+ 
+ #[test]

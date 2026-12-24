@@ -1,0 +1,1 @@
+cd /Volumes/Projects/victris && cp fleet/playbooks/spy-master.v10.json fleet/playbooks/spy-master.json && data/bin/fleet deploy spy-master r68-2cbd9c1 --version v10 --force "back from v11 to fixed v10: $1"

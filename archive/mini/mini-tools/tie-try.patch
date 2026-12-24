@@ -1,0 +1,17 @@
+diff --git a/field-marshal/crates/gpusearch/tests/ocean.rs b/field-marshal/crates/gpusearch/tests/ocean.rs
+index 394fe79ad..b2011c749 100644
+--- a/field-marshal/crates/gpusearch/tests/ocean.rs
++++ b/field-marshal/crates/gpusearch/tests/ocean.rs
+@@ -132,8 +132,10 @@ fn it_is_the_processors_tree() {
+                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.run(steps[k], None, 1, None).unwrap())).ok()?;
+                 let (a, b) = (&gpu[k], p.by_path());
+                 let off = a.iter().filter_map(|(key, v)| b.get(key).map(|o| (o.2 - v.2).abs())).fold(0f32, f32::max);
+-                assert!(off < 1e-5, "{map}, start {seed}: values off by up to {off:.1e}");
+-                Some(a.iter().filter(|(key, v)| b.get(key).is_none_or(|o| o.0 != v.0)).count() + b.len().abs_diff(a.len()))
++                let other = a.iter().filter(|(key, v)| b.get(key).is_none_or(|o| o.0 != v.0)).count() + b.len().abs_diff(a.len());
++                println!("{map}, start {seed}, step {k}: {other} positions other, values off by up to {off:.1e}");
++                assert!(other > 0 || off < 1e-5, "{map}, start {seed}: the same lines, values off by up to {off:.1e}");
++                Some(other)
+             };
+             let mut p = here();
+             let Some(k) = (0..steps.len()).find(|k| step(&mut p, *k) != Some(0)) else {

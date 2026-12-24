@@ -1,0 +1,88 @@
+--- a/field-marshal/crates/gpusearch/src/shim.m	2026-12-22 04:11:02
++++ b/field-marshal/crates/gpusearch/src/shim.m	2026-12-22 04:14:51
+@@ -174,6 +174,7 @@
+         return 1;
+     }
+ }
++static NSMutableArray* log_cb; static double log_t[400000][2]; static double log_sent[64]; static int log_n;
+ // hands the steps over, one after another; nothing else is out in that place
+ void gm_go(void* p, const Cmd* c, int n, int place) {
+     Search* g = (__bridge Search*)p;
+@@ -182,6 +183,7 @@
+         encode(g, cb, c, n, place);
+         [cb encodeSignalEvent:g->events[place] value:++g->sent[place]];
+         [cb commit];
++        log_sent[place] = now();
+         g->places[g->out.count] = place;
+         [g->out addObject:cb];
+     }
+@@ -209,6 +211,8 @@
+ static int back(Search* g) {
+     id<MTLCommandBuffer> cb = g->out[0];
+     int place = g->places[0];
++    if (!log_cb) log_cb = [NSMutableArray new];
++    if (log_n < 400000) { log_t[log_n][0] = log_sent[g->places[0]]; log_t[log_n++][1] = now(); [log_cb addObject:cb]; }
+     [g->out removeObjectAtIndex:0];
+     for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
+     if (atomic_exchange(&g->failed[place], 0)) return -1;
+@@ -281,3 +285,13 @@
+ }
+ 
+ #include "ane.m"
++
++void gm_log(const char* to) {
++    FILE* f = fopen(to, "w");
++    for (int i = 0; i < log_n; i++) {
++        id<MTLCommandBuffer> cb = log_cb[i];
++        [cb waitUntilCompleted];
++        fprintf(f, "%.7f %.7f %.7f %.7f %.7f\n", log_t[i][0], cb.kernelEndTime, cb.GPUStartTime, cb.GPUEndTime, log_t[i][1]);
++    }
++    fclose(f);
++}
+--- a/field-marshal/crates/gpusearch/examples/speed.rs	2026-12-22 04:11:12
++++ b/field-marshal/crates/gpusearch/examples/speed.rs	2026-12-22 04:18:07
+@@ -30,6 +30,10 @@
+     b
+ }
+ 
++extern "C" { fn gm_log(to: *const std::ffi::c_char); fn clock_gettime_nsec_np(clock: u32) -> u64; }
++/// seconds this thread has been running on a core so far (CLOCK_THREAD_CPUTIME_ID)
++fn ran() -> f64 { unsafe { clock_gettime_nsec_np(16) as f64 * 1e-9 } }
++
+ fn main() {
+     let a: Vec<String> = std::env::args().skip(1).collect();
+     let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
+@@ -77,6 +81,7 @@
+         let mut last = None;
+         // sums over the ticks: lines, lines kept, lines while waiting, tick over time, batches, positions, waiting for the GPU, tree kept, walks
+         // (and turns picked, cycles of the core)
++        let mut core = [0.0f64; 3];
+         let mut sum = [0f64; 12];
+         let (mut late, mut moved) = (0f64, (0, 0f64));
+         for t in 0..ticks {
+@@ -90,9 +95,12 @@
+                 f.plant(m, &s, &cfg).unwrap();
+             }
+             let had = if kept { f.visits() } else { 0 };
+-            let c = work();
++            let (c, on, at) = (work(), ran(), Instant::now());
+             let lines = f.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e, cfg: &cfg, root: &s })).unwrap();
+             let c = [0, 1].map(|x| work()[x] - c[x]);
++            let on = [ran() - on, at.elapsed().as_secs_f64()];
++            for x in 0..2 { core[x] += on[x]; }
++            core[2] += c[1] as f64;
+             let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
+             late = late.max(over);
+             let did = [f.batches - was.0, f.worked - was.1, (f.told().0.walks - was.2) as u64];
+@@ -121,6 +129,11 @@
+             maps[m], think.as_millis(), sum[0], sum[1], sum[7] * 100.0, sum[2], wait.as_millis(), sum[4], sum[5] / sum[4].max(1.0), sum[8] / sum[0].max(1.0), sum[9] / sum[0].max(1.0), sum[10] / sum[0].max(1.0), sum[11] / sum[0].max(1.0), sum[6] / think.as_secs_f64() / 10.0, sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64
+         );
+         f.moved = (0, 0.0);
++        println!("  {}: the core ran for {:.0}% of the search, at {:.2} GHz while it ran", maps[m], 100.0 * core[0] / core[1], core[2] / core[0] / 1e9);
++        if let Ok(to) = std::env::var("GPUSEARCH_LOG") {
++            let to = std::ffi::CString::new(to).unwrap();
++            unsafe { gm_log(to.as_ptr()) };
++        }
+         if let Some(c) = f.spent {
+             // (the waiting between moves counts too)
+             let each = |s: f64| s * 1e9 / ((sum[0] + sum[2]) * ticks as f64);

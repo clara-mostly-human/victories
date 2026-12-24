@@ -1,0 +1,191 @@
+From 26ee01f993b703af9311e5b9d1d8fa3f537f4abc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 17:09:04 +0000
+Subject: [PATCH] gpusearch: large sums of results are rounded by chance and
+ not all the same way (fault 31)
+
+(ec289186a, fitted onto e4d019dbc.)
+A turn's results are summed up in 32 bits, line by line. From some 100,000 lines on a sum has steps of .008, at a million of .06, and as every
+line brings about the same, all were rounded the same way. So the average of the turn with the most lines drifted, and more the more
+lines there were. Columns, new trees, four positions, against the same sums in 64 bits, the largest at 250,000, 1 million and 2 million
+lines: .0006, .005 and .013, where good turns are often .001 apart. In a tree kept from the move before the sums go on, and so did this.
+
+`flow_add` adds a random part of a step before it rounds, from 1,024 on: right on average, and .00001 off at a million lines, .00002 at two.
+A sum and its turns' sums fit to .000003 a line after 900,000 lines in a kept tree, .0005 before (new test). `Flow::rounded_to_nearest`
+brings the old way back, to measure what it did.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ field-marshal/crates/gpusearch/src/cpu.cpp   |  4 ++
+ field-marshal/crates/gpusearch/src/flow.h    | 31 ++++++++++++---
+ field-marshal/crates/gpusearch/src/flow.rs   |  9 +++++
+ field-marshal/crates/gpusearch/tests/flow.rs | 42 +++++++++++++++++++-
+ 4 files changed, 79 insertions(+), 7 deletions(-)
+
+diff --git a/field-marshal/crates/gpusearch/src/cpu.cpp b/field-marshal/crates/gpusearch/src/cpu.cpp
+index 86a38ba0f..b4f8585b9 100644
+--- a/field-marshal/crates/gpusearch/src/cpu.cpp
++++ b/field-marshal/crates/gpusearch/src/cpu.cpp
+@@ -77,9 +77,13 @@ Flow* gs_flow(const FlowHow* how, GNode* nodes, GPos* pos, GAct* acts, FlowKid*
+     f->goal = ~0u;
+     f->part = PART_LEN(how->max_acts);
+     f->left = f->least = 0.0f;
++    f->coarse = 1024.0f;
++    f->chance = 1;
+     return f;
+ }
+ void gs_flow_close(Flow* f) { delete f; }
++// sums of results from `from` on are rounded by chance (`flow_add`), as it begins from 1024
++void gs_flow_coarse(Flow* f, float from) { f->coarse = from; }
+ // a new tree: the first position is in `pos[0]`, its answer is the first thing asked for
+ void gs_flow_plant(Flow* f) {
+     f->H.join = f->joins;
+diff --git a/field-marshal/crates/gpusearch/src/flow.h b/field-marshal/crates/gpusearch/src/flow.h
+index fa1048569..550c84b1a 100644
+--- a/field-marshal/crates/gpusearch/src/flow.h
++++ b/field-marshal/crates/gpusearch/src/flow.h
+@@ -118,6 +118,8 @@ struct Flow {
+     std::vector<GAsk> asks;                     // wanted, not handed over yet
+     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
+     FlowTold told;
++    float coarse;                               // sums of results from here on are rounded up or down by chance (`flow_add`)
++    uint chance;
+ };
+ 
+ // where the lists of part `p` begin
+@@ -274,13 +276,30 @@ PART static uint flow_new(Flow& f, uint from, uint pair) {
+     }
+     return id;
+ }
++// `v` more for a sum of results. The larger the sum, the coarser are 32 bits: by .06 at 500,000 and more. Every line changes the sums by about as much
++// as the line before it, so rounded to the nearest they would all be rounded the same way, and with a million lines a turn's average came out up to .013
++// too high or too low, where good turns are .001 apart. So a large sum goes up or down by chance, as often as is right on average: what is left of
++// a million of them is some .00003.
++static inline void flow_add(Flow& f, float& w, float v) {
++    if (fabsf(w) < f.coarse) {
++        w += v;
++        return;
++    }
++    uint b;
++    float step;
++    memcpy(&b, &w, 4);
++    b &= 0x7f800000;
++    memcpy(&step, &b, 4);
++    f.chance = f.chance * 1664525 + 1013904223;
++    w = (float)((double)w + v + ((double)f.chance * 0x1p-32 - 0.5) * (step * 0x1p-23f));
++}
+ // the line counts as (a, b) at step `s` from now on
+ static inline void flow_as(Flow& f, FlowStep& s, float a, float b) {
+     GNode& d = f.nodes[s.at];
+     GAct &x = f.acts[d.acts[0] + (s.pair >> 16)], &y = f.acts[d.acts[1] + (s.pair & 0xffff)];
+-    d.w += a - s.a;
+-    x.w += a - s.a;
+-    y.w += b - s.b;
++    flow_add(f, d.w, a - s.a);
++    flow_add(f, x.w, a - s.a);
++    flow_add(f, y.w, b - s.b);
+     s.a = a;
+     s.b = b;
+ }
+@@ -357,11 +376,11 @@ PART static inline int flow_on(Flow& f, uint slot, float& v) {
+     float ga = alone ? 0.0f : (a->n > 0 ? a->w / (float)a->n : un0), gb = alone ? 0.0f : (b->n > 0 ? b->w / (float)b->n : un1);
+     l.step[l.len++] = {node, pair, ga, gb};
+     d.n++;
+-    d.w += ga;
++    flow_add(f, d.w, ga);
+     a->n++;
+-    a->w += ga;
++    flow_add(f, a->w, ga);
+     b->n++;
+-    b->w += gb;
++    flow_add(f, b->w, gb);
+     if (d.hi[0] <= i) d.hi[0] = i + 1;
+     if (d.hi[1] <= j) d.hi[1] = j + 1;
+     FlowKid* k = flow_next(f, node, pair);
+diff --git a/field-marshal/crates/gpusearch/src/flow.rs b/field-marshal/crates/gpusearch/src/flow.rs
+index f4472ef2f..5971c98a2 100644
+--- a/field-marshal/crates/gpusearch/src/flow.rs
++++ b/field-marshal/crates/gpusearch/src/flow.rs
+@@ -111,6 +111,7 @@ extern "C" {
+     fn gs_flow_join(f: *mut c_void, join: u32);
+     fn gs_flow_pull(f: *mut c_void, c: f32);
+     fn gs_flow_kids(f: *mut c_void, kids: u32);
++    fn gs_flow_coarse(f: *mut c_void, from: f32);
+     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
+     fn gs_flow_unstop(f: *mut c_void);
+     fn gs_flow_at(f: *const c_void) -> u32;
+@@ -372,6 +373,14 @@ impl<C: Chip> Flow<C> {
+     pub fn joining(&mut self, join: u32) {
+         unsafe { gs_flow_join(self.f, if self.chip.names() { join } else { 0 }) };
+     }
++    /// Large sums of results are rounded to the nearest, all the same way, as they were until Dec 23 2026 (`flow_add`): to measure what that did.
++    pub fn rounded_to_nearest(&mut self) {
++        self.rounded_by_chance_from(f32::INFINITY);
++    }
++    /// They are rounded by chance from this size on (1,024).
++    pub fn rounded_by_chance_from(&mut self, size: f32) {
++        unsafe { gs_flow_coarse(self.f, size) };
++    }
+     /// How hard the shares of the network pull the search from now on (`FlowHow::c`).
+     pub fn pulling(&mut self, c: f32) {
+         unsafe { gs_flow_pull(self.f, c) };
+diff --git a/field-marshal/crates/gpusearch/tests/flow.rs b/field-marshal/crates/gpusearch/tests/flow.rs
+index a7c387e60..23d178a76 100644
+--- a/field-marshal/crates/gpusearch/tests/flow.rs
++++ b/field-marshal/crates/gpusearch/tests/flow.rs
+@@ -11,7 +11,7 @@ use victris_engine::state::{Since, State};
+ use victris_engine::{Engine, RawTurn};
+ use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, GGot, Kid, Lead, Lost, Not, Slow, SLOTS};
+ use victris_gpusearch::game::game as recorded;
+-use victris_gpusearch::tree::{adds_up, adds_up_joined, once, GAct, GNode};
++use victris_gpusearch::tree::{adds_up, adds_up_joined, list, once, GAct, GNode, NONE};
+ use victris_gpusearch::{GAims, GPos, Tables};
+ 
+ fn net(map: &str) -> PvNet {
+@@ -532,3 +532,43 @@ fn a_clearing_that_is_given_up_changes_nothing() {
+     }
+     assert!(went_on >= if alone() { 10 } else { 3 }, "{went_on} of 10 searches went on");
+ }
++
++/// The results of a position's lines are its turns' results, of either fighter, however many they are and also in a tree kept from the moves before: large sums are
++/// rounded, but not all the same way (`flow_add`). Rounded to the nearest they are off by a multiple of what is allowed here.
++#[test]
++fn large_sums_of_results_stay_true() {
++    let (map, how) = ("columns-21", FlowHow { most: 2048, ..FlowHow::with_room(900_000) });
++    let (net, e, cfg) = (net(map), Engine::shipped(map), PvConfig { lead_at: 256, ..PvConfig::default() });
++    let game = recorded(&e, &net, cfg, 40);
++    let off = [false, true].map(|nearest| {
++        let mut f = Flow::new(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 512, 2), &how);
++        if nearest { f.rounded_to_nearest(); }
++        f.plant(0, &game[30].0, &cfg).unwrap();
++        let (mut most, mut large) = (0f64, 0);
++        for t in 30..33 {
++            assert_eq!(f.run(300_000, None, 2, None), Ok(300_000));
++            let (_, n, waiting) = f.told();
++            assert_eq!(waiting, 0);
++            let root = f.root_at();
++            let (nodes, _, acts, _) = f.chip.tree();
++            // (what does not lie under the root is given up)
++            let lives = |mut i: usize| loop { if i == root { return true; } if nodes[i].parent == NONE { return false; } i = nodes[i].parent as usize; };
++            for d in (0..n).filter(|&i| nodes[i].n > 50_000 && lives(i)).map(|i| &nodes[i]) {
++                for x in 0..2 {
++                    let sum: f64 = list(d, acts, x).iter().map(|a| a.w as f64).sum();
++                    most = most.max((d.w as f64 - [sum, -sum][x]).abs() / d.n as f64);
++                }
++                large += 1;
++            }
++            let ([a, b], pair) = ([game[t].0, game[t + 1].0], game[t].1);
++            let mut s = a;
++            e.step(&mut s, &pair);
++            assert!(s == b && f.advance_to(&e, &a, &b, &cfg), "tick {t}: the tree is not kept");
++            f.aim(&b, &cfg);
++        }
++        println!("{}: {large} positions with 50,000 lines and more, off by {most:.6} a line at most", if nearest { "to the nearest" } else { "by chance" });
++        assert!(large > 3);
++        most
++    });
++    assert!(off[0] < 3e-5 && off[1] > 10.0 * off[0], "{off:?}");
++}
+-- 
+2.43.0
+

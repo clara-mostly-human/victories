@@ -1,0 +1,7 @@
+#!/bin/zsh
+setopt NO_BG_NICE
+{ uptime; date -u +%H:%M:%SZ
+for r in 1 2; do echo "== round $r"; /Volumes/Projects/victris-scouts/field-marshal/target/release/examples/coretime columns-21 /private/tmp/claude-501/s/780094771699/scratchpad/twocores/zip/cores-speed/w512x256.json 450 8 1 512:1 1024:1 512:2 1024:2 512:3 1024:3; done
+echo "== several at once"; /Volumes/Projects/victris-scouts/field-marshal/target/release/examples/coretime columns-21 /private/tmp/claude-501/s/780094771699/scratchpad/twocores/zip/cores-speed/w512x256.json 450 8 5 1024:1; /Volumes/Projects/victris-scouts/field-marshal/target/release/examples/coretime columns-21 /private/tmp/claude-501/s/780094771699/scratchpad/twocores/zip/cores-speed/w512x256.json 450 8 5 1024:2; /Volumes/Projects/victris-scouts/field-marshal/target/release/examples/coretime columns-21 /private/tmp/claude-501/s/780094771699/scratchpad/twocores/zip/cores-speed/w512x256.json 450 8 3 1024:2; /Volumes/Projects/victris-scouts/field-marshal/target/release/examples/coretime columns-21 /private/tmp/claude-501/s/780094771699/scratchpad/twocores/zip/cores-speed/w512x256.json 450 8 2 1024:3
+echo "== in flight, gpu-speed-1024 tool"; cd /private/tmp/claude-501/s/780094771699/scratchpad/gpu1024/gpu-speed-1024 && ./speed columns-21 w512x256.json 450 6 128:0 256:0 512:0 1024:0
+uptime; date -u +%H:%M:%SZ; } > /private/tmp/claude-501/s/780094771699/scratchpad/coretime-result.txt 2>&1

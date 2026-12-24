@@ -10,6 +10,8 @@ pushed from the Mac mini that ran the live bots. It is an archive: nothing here 
   `solver` and `solver3` are differences to the branch `claude/spy-solver-4`.
 - `commits/`: commits that were never pushed, as patches.
 - `scripts/`: scripts from the data folder: training loops, gates between networks, log analysis.
+- `mini-tools/`: the tools used on the mini to watch, count and test the bots: match reports, build and
+  swap scripts, speed tests, and `air-link/`, the helper that connected a bot to a second Mac.
 - `networks/`: the last networks the live bots used, 512x256, for the three maps
   (open map generation 90, columns 220, pillars 200). They go with the settings in
   `worktrees/victris/new/fleet/playbooks/`, such as `shock-trooper.v24.json`.

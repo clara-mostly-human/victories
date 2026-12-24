@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.victris.air-link</string>
+<key>CFBundleName</key><string>victris-air-link</string>
+<key>NSLocalNetworkUsageDescription</key><string>foot-soldier's thinking runs on the MacBook Air, over your Wi-Fi.</string>
+</dict></plist>

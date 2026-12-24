@@ -15,7 +15,6 @@ A sum and its turns' sums fit to .000003 a line after 900,000 lines in a kept tr
 brings the old way back, to measure what it did.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01A1WU4oup2pTdZEqKCAwNuW
 ---
  field-marshal/crates/gpusearch/src/cpu.cpp   |  4 ++
  field-marshal/crates/gpusearch/src/flow.h    | 31 ++++++++++++---

@@ -1,0 +1,1 @@
+cd /Volumes/Projects/victris && cmp -s fleet/playbooks/spy-master.json fleet/playbooks/spy-master.v10.json && data/bin/fleet deploy spy-master r68-2cbd9c1 --version v10 --force "fixed v10: the same engine, playbook and nets as r67-e6e927a, plus the GPU-search leak fix (2cbd9c1): $1"

@@ -1,0 +1,960 @@
+diff --git a/field-marshal/crates/bot/src/gpu.rs b/field-marshal/crates/bot/src/gpu.rs
+index f9bca60..855c5f0 100644
+--- a/field-marshal/crates/bot/src/gpu.rs
++++ b/field-marshal/crates/bot/src/gpu.rs
+@@ -3,22 +3,30 @@
+ //! A network opens on a thread of its own the first time its folder is asked for, so no move
+ //! waits for it: until it is ready, and on a map the folder has no network for, the bot plays
+ //! as it does without the setting. A search that gives up on the GPU (`Seat::stalled`) puts it
+-//! aside for a while; after `GIVE_UP` such times it stays off until the process starts again.
++//! aside for 2 seconds; after `GIVE_UP` such times close together, for 10 minutes.
+ 
+ use std::collections::HashMap;
+-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+ use std::sync::{Mutex, MutexGuard, OnceLock};
+ use std::time::{Duration, Instant};
+ use victris_engine::pvnet::PvNet;
+ use victris_gpunet::GpuNet;
+ 
++/// Cores this process's searches on the GPU may use now, never more than
++/// `Playbook::tree_pv_gpu_threads`. Whoever shares the machine's cores out among our bots sets
++/// it, from any thread, before a move or during one: a search goes down to it within a few
++/// microseconds and up to it within 2 ms. Unless it is set, it holds nothing back.
++pub static CORES: AtomicUsize = AtomicUsize::new(usize::MAX);
++
+ /// Batches a reader has room for: enough for 1,024 lines under way in batches of an eighth.
+ const SLOTS: usize = 10;
+-/// How long the GPU is left alone after a search gave up on it.
+-const REST: Duration = Duration::from_secs(10);
++/// How long the GPU is left alone after a search gave up on it: about 4 moves, on the CPU.
++const REST: Duration = Duration::from_secs(2);
++/// How long after `GIVE_UP` such times, each within this long of the one before.
++const LONG_REST: Duration = Duration::from_secs(600);
+ /// How long a search waits for the batches the one before it left out (0.3 to 0.5 ms each).
+ const LANDING: Duration = Duration::from_millis(10);
+-/// Give-ups after which it stays off.
++/// Give-ups after which it gets the long rest.
+ const GIVE_UP: u32 = 20;
+ 
+ struct Big {
+@@ -27,6 +35,7 @@ struct Big {
+     busy: Mutex<()>,
+     rest_until: Mutex<Option<Instant>>,
+     stalls: AtomicU32,
++    last_stall: Mutex<Option<Instant>>,
+ }
+ 
+ type Folder = OnceLock<HashMap<String, Big>>;
+@@ -57,9 +66,15 @@ impl Seat {
+     }
+     /// The search gave up on the GPU: it is left alone for a while.
+     pub fn stalled(&self) {
++        let now = Instant::now();
++        // a bot runs for days: a silence now and then does not add up to a broken GPU
++        if lock(&self.big.last_stall).replace(now).is_none_or(|t| now > t + LONG_REST) {
++            self.big.stalls.store(0, Relaxed);
++        }
+         let n = self.big.stalls.fetch_add(1, Relaxed) + 1;
+-        *lock(&self.big.rest_until) = Some(Instant::now() + REST);
+-        eprintln!("gpu: no answer in time on {} ({n} so far){}", self.big.net.map, if n >= GIVE_UP { "; off from now on" } else { "" });
++        let long = n % GIVE_UP == 0;
++        *lock(&self.big.rest_until) = Some(now + if long { LONG_REST } else { REST });
++        eprintln!("gpu: no answer in time on {} ({n} so far){}", self.big.net.map, if long { "; off for 10 minutes" } else { "" });
+     }
+ }
+ 
+@@ -103,7 +118,7 @@ fn open(dir: &str) -> HashMap<String, Big> {
+         match GpuNet::open(&net, SLOTS) {
+             Ok(gpu) => {
+                 eprintln!("gpu: {map} ready, {}x{}, {} ms", net.h1, net.h2, t.elapsed().as_millis());
+-                all.insert(map, Big { net, gpu, busy: Mutex::new(()), rest_until: Mutex::new(None), stalls: AtomicU32::new(0) });
++                all.insert(map, Big { net, gpu, busy: Mutex::new(()), rest_until: Mutex::new(None), stalls: AtomicU32::new(0), last_stall: Mutex::new(None) });
+             }
+             Err(why) => eprintln!("gpu: {map} not used: {why}"),
+         }
+@@ -125,9 +140,6 @@ pub fn seat(dir: &str, map: &str) -> Option<Seat> {
+         return None;
+     }
+     let big = folder(dir).get()?.get(map)?;
+-    if big.stalls.load(Relaxed) >= GIVE_UP {
+-        return None;
+-    }
+     let busy = match big.busy.try_lock() {
+         Ok(g) => g,
+         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+diff --git a/field-marshal/crates/bot/src/policy.rs b/field-marshal/crates/bot/src/policy.rs
+index 5c5d53c..cbeb3f1 100644
+--- a/field-marshal/crates/bot/src/policy.rs
++++ b/field-marshal/crates/bot/src/policy.rs
+@@ -442,8 +442,9 @@ pub struct Playbook {
+     /// A folder of bigger networks (`<map>.json`) for the learned search with the opponent in
+     /// sight, read on the GPU in batches (`Search::iterate_batched`, `crate::gpu`). On a map it
+     /// has none for, until it is open, and whenever the GPU does not answer in time, the search
+-    /// is today's with the network of `tree_pv_dir`, inside the same think time. One thread, as
+-    /// before. Not with `tree_pv_known` or `tree_pv_model_dir`. Empty (the default): off.
++    /// is today's with the network of `tree_pv_dir`, inside the same think time. On
++    /// `tree_pv_gpu_threads` cores. Not with `tree_pv_known` or `tree_pv_model_dir`. Empty (the
++    /// default): off.
+     pub tree_pv_gpu_dir: String,
+     /// With `tree_pv_gpu_dir`: lines under way at once (each is chosen without the results of
+     /// the others); a batch goes to the GPU at a quarter of them.
+@@ -454,6 +455,11 @@ pub struct Playbook {
+     /// With `tree_pv_gpu_dir`: the most positions its tree holds (`tree_pv_nodes`): it gets
+     /// about as many new ones a tick as it runs lines, 100,000 and more.
+     pub tree_pv_gpu_nodes: u32,
++    /// With `tree_pv_gpu_dir`: processor cores a search on the GPU uses, in sight, out of sight and
++    /// pondering (1, the default, to 4): one chooses the lines, the others play their last turns
++    /// and prepare the batches. The most: `crate::gpu::CORES` can hold a search to fewer, also
++    /// part-way through a move. `tree_pv_threads` stays for the searches that are not on the GPU.
++    pub tree_pv_gpu_threads: u32,
+     /// With `tree_pv_gpu_dir`: the searches over guesses at a hidden opponent (`tree_pv_fog_ticks`)
+     /// read the big network on the GPU too (on, the default), or stay with the network of
+     /// `tree_pv_dir`.
+@@ -689,6 +695,7 @@ impl Default for Playbook {
+             tree_pv_flight: 512,
+             tree_pv_flight_loss: 1.0,
+             tree_pv_gpu_nodes: 300_000,
++            tree_pv_gpu_threads: 1,
+             tree_pv_gpu_guess: true,
+             tree_iters: 0,
+             engine_023: false,
+@@ -1012,6 +1019,9 @@ impl Playbook {
+         if let Some(x) = v.get("tree_pv_gpu_nodes").and_then(Value::as_u64) {
+             p.tree_pv_gpu_nodes = (x as u32).clamp(10_000, 4_000_000);
+         }
++        if let Some(x) = v.get("tree_pv_gpu_threads").and_then(Value::as_u64) {
++            p.tree_pv_gpu_threads = (x as u32).clamp(1, 4);
++        }
+         if let Some(x) = v.get("tree_pv_gpu_guess").and_then(Value::as_bool) {
+             p.tree_pv_gpu_guess = x;
+         }
+@@ -1879,10 +1889,15 @@ thread_local! {
+     static KEPT: std::cell::RefCell<std::collections::HashMap<(i64, usize), Kept>> = std::cell::RefCell::new(std::collections::HashMap::new());
+ }
+ 
++/// The most cores a search on the GPU takes; `crate::gpu::CORES` may hold it to fewer at any time.
++fn gpu_cores(pb: &Playbook) -> usize {
++    pb.tree_pv_gpu_threads.max(1) as usize
++}
++
+ /// How the playbook's searches on the GPU run.
+-fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching {
++fn gpu_batching(pb: &Playbook) -> victris_engine::pvsearch::Batching<'static> {
+     let flight = pb.tree_pv_flight as usize;
+-    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, ..Default::default() }
++    victris_engine::pvsearch::Batching { flight, least: flight / 4, loss: pb.tree_pv_flight_loss as f32, cores: Some(&crate::gpu::CORES), ..Default::default() }
+ }
+ 
+ /// The learned search's tree kept between ticks, per match (seed) and seat.
+@@ -2252,7 +2267,7 @@ fn decide_inner(t: &Tracker, view: &View, pb: &Playbook, started: Instant) -> De
+                 // tens of thousands, and waiting for them took 5 ms on a quiet machine, 20 on a busy one
+                 let until = started + std::time::Duration::from_millis(plain_until);
+                 let how = victris_engine::pvsearch::Batching { grace: std::time::Duration::ZERO, ..gpu_batching(pb) };
+-                let r = search.iterate_batched(&s, count, threads, Some(until), b.gpu(), how);
++                let r = search.iterate_batched(&s, count, gpu_cores(pb), Some(until), b.gpu(), how);
+                 done = r.lines;
+                 finished = !r.gave_up;
+                 if r.gave_up {
+@@ -3551,7 +3566,7 @@ fn pv_guess_decide(t: &Tracker, pb: &Playbook, net: &'static victris_engine::pvn
+             let flight = if share > 0 { share as usize / 100 } else { most * left as usize / deadline.max(1) as usize }.clamp(64.min(most), most);
+             let how = victris_engine::pvsearch::Batching { flight, least: flight / 4, grace: std::time::Duration::ZERO, ..whole };
+             let end = if share > 0 { None } else { Some(Instant::now() + std::time::Duration::from_millis(left)) };
+-            let r = search.iterate_batched(&root, if share > 0 { share } else { u32::MAX }, 1, end, b.gpu(), how);
++            let r = search.iterate_batched(&root, if share > 0 { share } else { u32::MAX }, gpu_cores(pb), end, b.gpu(), how);
+             lines = r.lines;
+             if r.gave_up {
+                 b.stalled();
+@@ -3676,7 +3691,7 @@ pub fn pv_ponder(t: &Tracker, pb: &Playbook, lines: u32, until: Option<Instant>)
+         // between; a batch takes longer than such a slice, so here it is 5 ms of batches instead
+         let live = lines <= 512 && until.is_none();
+         let (count, until) = if live { (u32::MAX, Some(Instant::now() + std::time::Duration::from_millis(5))) } else { (lines, until) };
+-        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, pb.tree_pv_threads.max(1) as usize, until, b.gpu(), gpu_batching(pb)) {
++        if let Some(r) = search.ponder_batched(&k.root, t.me, &k.ours, count, gpu_cores(pb), until, b.gpu(), gpu_batching(pb)) {
+             done = r.lines;
+             if r.gave_up {
+                 b.stalled();
+diff --git a/field-marshal/crates/engine/src/pvsearch.rs b/field-marshal/crates/engine/src/pvsearch.rs
+index a0585dc..350a704 100644
+--- a/field-marshal/crates/engine/src/pvsearch.rs
++++ b/field-marshal/crates/engine/src/pvsearch.rs
+@@ -161,12 +161,28 @@ pub trait Reader: Sync {
+     fn done(&self, slot: usize) -> bool;
+     /// a batch came back broken: its answers never will be
+     fn failed(&self) -> bool;
++    /// chips it reads on, at most `CHIPS`: each has `Batching::deep` batches out at once
++    fn chips(&self) -> usize { 1 }
++    /// the chip a slot belongs to
++    fn chip(&self, _slot: usize) -> usize { 0 }
++    /// positions this slot holds, at most `room`
++    fn fits(&self, _slot: usize) -> usize { self.room() }
++    /// how long a batch takes on a chip, against the others: the next batch goes where it would be back first
++    fn cost(&self, _chip: usize) -> f32 { 1.0 }
+     /// the view's score and its number for each kind of turn
+     fn out(&self, slot: usize, view: usize, to: &mut [f32; 1 + crate::pvnet::CLASSES]);
+ }
+ 
++/// Most chips a `Reader` reads on.
++pub const CHIPS: usize = 2;
++
++/// When a chip had a batch out: since when it has, and for how long it had before.
++#[derive(Default)]
++struct Spell { since: Option<std::time::Instant>, had: std::time::Duration }
++
+ /// A position waiting in a batch.
+-struct Held { line: u32, key: u64, s: State, between: Option<std::sync::Arc<State>> }
++/// (`s`, the position, only when its turn lists are made as soon as its answers are back)
++struct Held { line: u32, key: u64, s: Option<Box<State>>, between: Option<std::sync::Arc<State>> }
+ 
+ /// The batch being filled, the slots free, and the answers back but not yet taken.
+ struct Fill { cur: Option<usize>, n: usize, free: Vec<usize>, back: Vec<(usize, usize, usize)> }
+@@ -176,8 +192,8 @@ struct Batches<'r> {
+     /// send a batch once it has this many positions and the reader has fewer than `deep` under way
+     least: usize,
+     deep: usize,
+-    /// one thread does everything: turn lists are left until a line is played on from the position
+-    lazy: bool,
++    /// the search is over: whoever still waits for a free slot gives its position up
++    over: std::sync::atomic::AtomicBool,
+     fill: std::sync::Mutex<Fill>,
+     items: Vec<Vec<std::cell::UnsafeCell<Option<Held>>>>,
+     written: Vec<std::sync::atomic::AtomicUsize>,
+@@ -185,7 +201,10 @@ struct Batches<'r> {
+     left: Vec<std::sync::atomic::AtomicUsize>,
+     /// 0 filling or free, 1 sent, 2 answers taken up
+     phase: Vec<std::sync::atomic::AtomicUsize>,
+-    flying: std::sync::atomic::AtomicUsize,
++    /// batches out, by chip
++    flying: [std::sync::atomic::AtomicUsize; CHIPS],
++    spells: [std::sync::Mutex<Spell>; CHIPS],
++    sent_to: [std::sync::atomic::AtomicUsize; CHIPS],
+     sent: std::sync::atomic::AtomicUsize,
+     /// groups of answers back, so that a thread with nothing to do need not take the lock to see there are none
+     ready: std::sync::atomic::AtomicUsize,
+@@ -193,17 +212,42 @@ struct Batches<'r> {
+ unsafe impl Sync for Batches<'_> {}
+ 
+ impl<'r> Batches<'r> {
+-    fn new(r: &'r dyn Reader, least: usize, deep: usize, lazy: bool) -> Batches<'r> {
++    fn new(r: &'r dyn Reader, least: usize, deep: usize) -> Batches<'r> {
+         use std::sync::atomic::AtomicUsize;
+         let k = r.slots();
+         let zeros = || (0..k).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+         Batches {
+-            r, least: least.min(r.room()), deep, lazy,
++            r, least: least.min(r.room()), deep, over: false.into(),
+             fill: std::sync::Mutex::new(Fill { cur: None, n: 0, free: (0..k).collect(), back: Vec::new() }),
+             items: (0..k).map(|_| (0..r.room()).map(|_| std::cell::UnsafeCell::new(None)).collect()).collect(),
+-            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), flying: AtomicUsize::new(0), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
++            written: zeros(), closed: zeros(), left: zeros(), phase: zeros(), flying: Default::default(), spells: Default::default(), sent_to: Default::default(), sent: AtomicUsize::new(0), ready: AtomicUsize::new(0),
+         }
+     }
++    /// Whether any batch is out.
++    fn any_out(&self) -> bool {
++        self.flying.iter().any(|f| f.load(std::sync::atomic::Ordering::Relaxed) > 0)
++    }
++    /// Since when some chip has had a batch out without a break (None: nothing is out).
++    fn out_since(&self) -> Option<std::time::Instant> {
++        self.spells.iter().filter_map(|s| grab(s).since).min()
++    }
++    /// Batches out on `chip` before and after one more, or one fewer; keeps its spells.
++    fn count(&self, chip: usize, up: bool) {
++        use std::sync::atomic::Ordering::SeqCst;
++        let mut s = grab(&self.spells[chip]);
++        if up {
++            if self.flying[chip].fetch_add(1, SeqCst) == 0 { s.since = Some(std::time::Instant::now()); }
++        } else if self.flying[chip].fetch_sub(1, SeqCst) == 1 {
++            if let Some(t) = s.since.take() { s.had += t.elapsed(); }
++        }
++    }
++    /// A free slot for the next batch: on the chip where it would be back first.
++    fn pick(&self, f: &mut Fill) -> Option<usize> {
++        if self.r.chips() == 1 { return f.free.pop(); }
++        let when = |c: usize| (self.flying[c].load(std::sync::atomic::Ordering::Relaxed) + 1) as f32 * self.r.cost(c);
++        let i = (0..f.free.len()).min_by(|a, b| when(self.r.chip(f.free[*a])).total_cmp(&when(self.r.chip(f.free[*b]))))?;
++        Some(f.free.swap_remove(i))
++    }
+     /// Sends slot `k` when it is closed and all its positions are written (once).
+     fn send(&self, k: usize) {
+         use std::sync::atomic::Ordering::SeqCst;
+@@ -211,6 +255,7 @@ impl<'r> Batches<'r> {
+         if n > 0 && self.written[k].load(SeqCst) == n && self.closed[k].compare_exchange(n, 0, SeqCst, SeqCst).is_ok() {
+             self.left[k].store(n, SeqCst);
+             self.sent.fetch_add(1, SeqCst);
++            self.sent_to[self.r.chip(k)].fetch_add(1, SeqCst);
+             self.r.go(k, 2 * n);
+             self.phase[k].store(1, SeqCst);
+         }
+@@ -218,12 +263,12 @@ impl<'r> Batches<'r> {
+     /// Closes the batch being filled if it is worth sending now.
+     fn close(&self, least: usize) -> bool {
+         use std::sync::atomic::Ordering::SeqCst;
+-        if self.flying.load(SeqCst) >= self.deep { return false; }
++        if (0..self.r.chips()).all(|c| self.flying[c].load(SeqCst) >= self.deep) { return false; }
+         // (a look without the lock would do as well; this one is rare)
+         let mut f = grab(&self.fill);
+         let Some(k) = f.cur else { return false };
+-        if f.n < least { return false; }
+-        self.flying.fetch_add(1, SeqCst);
++        if f.n < least.min(self.r.fits(k)) || self.flying[self.r.chip(k)].load(SeqCst) >= self.deep { return false; }
++        self.count(self.r.chip(k), true);
+         self.closed[k].store(f.n, SeqCst);
+         f.cur = None;
+         f.n = 0;
+@@ -237,7 +282,7 @@ impl<'r> Batches<'r> {
+         use crate::pvnet::CLASSES;
+         for k in 0..self.phase.len() {
+             if self.phase[k].load(SeqCst) == 1 && self.r.done(k) && self.phase[k].compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
+-                self.flying.fetch_sub(1, SeqCst);
++                self.count(self.r.chip(k), false);
+                 let n = self.left[k].load(SeqCst);
+                 let mut f = grab(&self.fill);
+                 for a in (0..n).step_by(8) { f.back.push((k, a, (a + 8).min(n))); }
+@@ -257,10 +302,10 @@ impl<'r> Batches<'r> {
+                 rest[f * CLASSES..(f + 1) * CLASSES].copy_from_slice(&o[f][1..]);
+             }
+             let v = ((o[0][0] - o[1][0]) * 0.5).tanh();
+-            let child = if self.lazy {
+-                Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None }
+-            } else {
+-                Node { acts: lists_at(e, net, None, &h.s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None }
++            // alone, a thread leaves the turn lists until a line is played on from the position
++            let child = match &h.s {
++                None => Node { acts: [Vec::new(), Vec::new()], n: 0, v, kids: Vec::new(), state: None, rest: Some(Box::new(rest)), known: None },
++                Some(s) => Node { acts: lists_at(e, net, None, s, even, aim, &rest, pass, buf), n: 0, v, kids: Vec::new(), state: None, rest: None, known: None },
+             };
+             seen.push(Seen { line: h.line, key: h.key, value: v, child: Some(child), between: h.between });
+         }
+@@ -274,8 +319,9 @@ impl<'r> Batches<'r> {
+         }
+         true
+     }
+-    /// Plays a job out and puts the position it leads to in the batch being filled.
+-    fn play(&self, e: &Engine, net: &PvNet, root: &State, even: f32, aim: Aims, job: Job, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) {
++    /// Plays a job out and puts the position it leads to in the batch being filled; with `lists`
++    /// its turn lists are made as soon as its answers are back.
++    fn play(&self, lists: bool, e: &Engine, net: &PvNet, root: &State, even: f32, aim: Aims, job: Job, outs: &std::sync::Mutex<Vec<Seen>>, answered: &std::sync::atomic::AtomicUsize, x: &mut Inputs, pass: &mut Pass, buf: &mut Vec<RawTurn>) {
+         use std::sync::atomic::Ordering::SeqCst;
+         let mut s = match &job.base { Some(state) => **state, None => *root };
+         let mut between = None;
+@@ -291,12 +337,12 @@ impl<'r> Batches<'r> {
+         }
+         let (k, i) = loop {
+             let mut f = grab(&self.fill);
+-            if f.cur.is_none() { f.cur = f.free.pop(); f.n = 0; }
++            if f.cur.is_none() { f.cur = self.pick(&mut f); f.n = 0; }
+             if let Some(k) = f.cur {
+                 let i = f.n;
+                 f.n += 1;
+-                if f.n == self.r.room() {
+-                    self.flying.fetch_add(1, SeqCst);
++                if f.n == self.r.fits(k) {
++                    self.count(self.r.chip(k), true);
+                     self.closed[k].store(f.n, SeqCst);
+                     f.cur = None;
+                     f.n = 0;
+@@ -304,13 +350,14 @@ impl<'r> Batches<'r> {
+                 break (k, i);
+             }
+             drop(f);
++            if self.over.load(SeqCst) { return; }
+             if !self.take(e, net, even, aim, outs, answered, pass, buf) { std::hint::spin_loop(); }
+         };
+         for f in 0..2 {
+             encode(e, &s, f, x);
+             self.r.put(k, 2 * i + f, x);
+         }
+-        unsafe { *self.items[k][i].get() = Some(Held { line: job.line, key: job.key, s, between }) };
++        unsafe { *self.items[k][i].get() = Some(Held { line: job.line, key: job.key, s: lists.then(|| Box::new(s)), between }) };
+         self.written[k].fetch_add(1, SeqCst);
+         self.send(k);
+     }
+@@ -318,7 +365,7 @@ impl<'r> Batches<'r> {
+ 
+ /// How a search in batches runs (`Search::iterate_batched`).
+ #[derive(Clone, Copy, Debug)]
+-pub struct Batching {
++pub struct Batching<'a> {
+     /// lines under way at once
+     pub flight: usize,
+     /// a batch goes once it has this many positions and fewer than `deep` are out
+@@ -333,11 +380,15 @@ pub struct Batching {
+     /// 1, a lost game; 0, the turn's result so far, so that only its count goes up. Lost games
+     /// spread the lines wider, and with many under way over turns that are worse.
+     pub loss: f32,
++    /// threads that may work now, the tree's owner among them: looked at all the time, so whoever
++    /// holds it can take threads away and give them back while the search runs. 0 counts as 1,
++    /// and there are never more than the search was started with. None: all of those.
++    pub cores: Option<&'a std::sync::atomic::AtomicUsize>,
+ }
+ 
+-impl Default for Batching {
+-    fn default() -> Batching {
+-        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY }
++impl Default for Batching<'_> {
++    fn default() -> Self {
++        Batching { flight: 512, least: 128, deep: 2, patience: std::time::Duration::from_millis(60), grace: std::time::Duration::from_millis(10), loss: ON_ITS_WAY, cores: None }
+     }
+ }
+ 
+@@ -353,6 +404,11 @@ pub struct Batched {
+     /// the time was up and the last lines were not back yet (`Batching::grace`): they were taken
+     /// back in the same way, and the same holds for the slots. Nothing is wrong with the reader.
+     pub cut: bool,
++    /// how long the tree's owner had nothing to do but wait for a batch
++    pub waited: std::time::Duration,
++    /// by chip: how long it had a batch out, and batches sent to it
++    pub had: [std::time::Duration; CHIPS],
++    pub sent_to: [usize; CHIPS],
+ }
+ 
+ pub struct Search<'a> {
+@@ -551,10 +607,60 @@ fn select_in(nd: &Node, x: usize, cfg: &PvConfig) -> usize {
+     }
+     let root_n = (nd.n.max(1) as f32).sqrt();
+     let unseen = if x == 0 { nd.v } else { -nd.v } - cfg.fpu;
++    #[cfg(target_arch = "aarch64")]
++    if list.len() >= 8 {
++        return select_wide(list, cfg.c, root_n, unseen);
++    }
++    select_plain(list, cfg.c, root_n, unseen)
++}
++
++/// `select_in`'s turn, four turns at a time: the same sums in the same order, so the same turn.
++#[cfg(target_arch = "aarch64")]
++fn select_wide(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
++    use std::arch::aarch64::*;
++    const { assert!(std::mem::size_of::<Act>() == 16 && std::mem::offset_of!(Act, prior) == 4 && std::mem::offset_of!(Act, n) == 8 && std::mem::offset_of!(Act, w) == 12) };
++    let whole = list.len() / 4;
++    // (NEON is part of every aarch64 processor)
++    let (top, at) = unsafe {
++        let (one, zero, vc, vr, vu) = (vdupq_n_f32(1.0), vdupq_n_f32(0.0), vdupq_n_f32(c), vdupq_n_f32(root_n), vdupq_n_f32(unseen));
++        let (mut top, mut at) = (vdupq_n_f32(f32::MIN), vdupq_n_u32(0));
++        let mut i = vcombine_u32(vcreate_u32(1 << 32), vcreate_u32(2 | 3 << 32));
++        let four = vdupq_n_u32(4);
++        for k in 0..whole {
++            let v = vld4q_f32(list.as_ptr().add(4 * k) as *const f32);
++            let n = vcvtq_f32_u32(vreinterpretq_u32_f32(v.2));
++            let q = vbslq_f32(vcgtq_f32(n, zero), vdivq_f32(v.3, n), vu);
++            let u = vaddq_f32(q, vdivq_f32(vmulq_f32(vmulq_f32(vc, v.1), vr), vaddq_f32(one, n)));
++            let up = vcgtq_f32(u, top);
++            (top, at) = (vbslq_f32(up, u, top), vbslq_u32(up, i, at));
++            i = vaddq_u32(i, four);
++        }
++        let (mut a, mut b) = ([0.0f32; 4], [0u32; 4]);
++        vst1q_f32(a.as_mut_ptr(), top);
++        vst1q_u32(b.as_mut_ptr(), at);
++        (a, b)
++    };
++    let mut best = (f32::MIN, 0usize);
++    for l in 0..4 {
++        if top[l] > best.0 || (top[l] == best.0 && (at[l] as usize) < best.1) {
++            best = (top[l], at[l] as usize);
++        }
++    }
++    for (i, a) in list.iter().enumerate().skip(4 * whole) {
++        let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
++        let u = q + c * a.prior * root_n / (1.0 + a.n as f32);
++        if u > best.0 {
++            best = (u, i);
++        }
++    }
++    best.1
++}
++
++fn select_plain(list: &[Act], c: f32, root_n: f32, unseen: f32) -> usize {
+     let mut best = (f32::MIN, 0);
+     for (i, a) in list.iter().enumerate() {
+         let q = if a.n > 0 { a.w / a.n as f32 } else { unseen };
+-        let u = q + cfg.c * a.prior * root_n / (1.0 + a.n as f32);
++        let u = q + c * a.prior * root_n / (1.0 + a.n as f32);
+         if u > best.0 {
+             best = (u, i);
+         }
+@@ -1378,38 +1484,44 @@ impl<'a> Search<'a> {
+         use std::sync::Mutex;
+         assert!(!self.cfg.known && self.model.is_none());
+         let mut first = first;
+-        let Batching { flight, least, deep, patience, grace, loss } = how;
++        let Batching { flight, least, deep, patience, grace, loss, cores } = how;
++        // whether thread `i` (the owner is 0) may work now
++        let may = |i: usize| i == 0 || (i < threads && cores.is_none_or(|c| i < c.load(std::sync::atomic::Ordering::Relaxed)));
+         self.room(self.cfg.max_nodes / 4 * 3);
+         let late = |n: u32| n % 32 == 0 && until.map(|u| std::time::Instant::now() >= u).unwrap_or(false);
+         let (e, net, even, aim) = (self.e, self.net, self.cfg.even, self.aim);
+         let jobs: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+         let outs: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+         let (asked, answered, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+-        let b = Batches::new(reader, least, deep, threads <= 1);
++        let b = Batches::new(reader, least, deep);
+         let mut done = 0u32;
+         let (mut gave_up, mut cut) = (false, false);
++        let mut waited = std::time::Duration::ZERO;
+         std::thread::scope(|sc| {
+-            for _ in 1..threads {
+-                sc.spawn(|| {
++            let (stop, b, jobs, outs, asked, answered, may) = (&stop, &b, &jobs, &outs, &asked, &answered, &may);
++            let others: Vec<_> = (1..threads).map(|i| {
++                sc.spawn(move || {
+                     let (mut x, mut pass, mut buf) = (Inputs::default(), Pass::default(), Vec::new());
+                     let mut idle = 0u32;
+                     while !stop.load(Ordering::Relaxed) {
+-                        if b.take(e, net, even, aim, &outs, &answered, &mut pass, &mut buf) { idle = 0; continue; }
++                        // (nothing of the search is in this thread's hands between two rounds)
++                        if !may(i) { std::thread::park_timeout(std::time::Duration::from_millis(2)); continue; }
++                        if b.take(e, net, even, aim, outs, answered, &mut pass, &mut buf) { idle = 0; continue; }
+                         let job = if asked.load(Ordering::Relaxed) > 0 { grab(&jobs).pop_front() } else { None };
+                         if let Some(job) = job {
+                             asked.fetch_sub(1, Ordering::Relaxed);
+-                            b.play(e, net, root, even, aim, job, &outs, &answered, &mut x, &mut pass, &mut buf);
++                            b.play(true, e, net, root, even, aim, job, outs, answered, &mut x, &mut pass, &mut buf);
+                             b.close(b.least);
+                             idle = 0;
+                             continue;
+                         }
+                         // nothing to play: what there is goes off, if the reader has nothing else
+                         idle += 1;
+-                        if idle > 64 && b.flying.load(Ordering::Relaxed) == 0 { b.close(1); }
++                        if idle > 64 && !b.any_out() { b.close(1); }
+                         if idle % 4096 == 0 { std::thread::yield_now(); } else { std::hint::spin_loop(); }
+                     }
+-                });
+-            }
++                }).thread().clone()
++            }).collect();
+             let mut fl = Flight { paths: Vec::new(), marks: Vec::new(), loss, free: Vec::new(), waiting: HashMap::default(), active: 0, out: Vec::new() };
+             let mut taken: Vec<Seen> = Vec::new();
+             let (mut started, mut closing) = (0u32, false);
+@@ -1418,11 +1530,17 @@ impl<'a> Search<'a> {
+             let mut full = false;
+             // when something last came back, or the first batch went out
+             let mut heard = std::time::Instant::now();
+-            let mut strikes = 0u32;
++            let (mut strikes, mut struck) = (0u32, heard);
++            // since when there has been nothing to do
++            let mut quiet: Option<std::time::Instant> = None;
+             loop {
++                let helped = threads > 1 && may(1);
+                 if answered.load(Ordering::Relaxed) > 0 {
+                     std::mem::swap(&mut *grab(&outs), &mut taken);
+                     answered.fetch_sub(taken.len(), Ordering::Relaxed);
++                    if let Some(t) = quiet.take() { waited += t.elapsed(); }
++                    // (the other threads take the answers up too: this is how the owner hears of those)
++                    if threads > 1 { heard = std::time::Instant::now(); strikes = 0; }
+                     for seen in taken.drain(..) { done += self.land(root, seen, &mut fl); }
+                 }
+                 let mut some = 0;
+@@ -1449,38 +1567,44 @@ impl<'a> Search<'a> {
+                 }
+                 if closing && fl.active == 0 { cut = false; break; }
+                 if cut { break; }
+-                if threads > 1 && (some > 0 || answered.load(Ordering::Relaxed) > 0) { continue; }
++                if helped && (some > 0 || answered.load(Ordering::Relaxed) > 0) { continue; }
+                 // nothing to choose and nothing back (or no other thread): this one does the others' work too
+-                if b.take(e, net, even, aim, &outs, &answered, &mut self.pass, &mut self.buf) { idle = 0; strikes = 0; heard = std::time::Instant::now(); continue; }
++                if b.take(e, net, even, aim, outs, answered, &mut self.pass, &mut self.buf) { if let Some(t) = quiet.take() { waited += t.elapsed(); } idle = 0; strikes = 0; heard = std::time::Instant::now(); continue; }
+                 let mut played = 0;
+-                while played < if threads > 1 { 1 } else { 16 } {
++                while played < if helped { 1 } else { 16 } {
+                     let job = if asked.load(Ordering::Relaxed) > 0 { grab(&jobs).pop_front() } else { None };
+                     let Some(job) = job else { break };
+                     asked.fetch_sub(1, Ordering::Relaxed);
+-                    b.play(e, net, root, even, aim, job, &outs, &answered, &mut self.x, &mut self.pass, &mut self.buf);
++                    b.play(helped, e, net, root, even, aim, job, outs, answered, &mut self.x, &mut self.pass, &mut self.buf);
+                     b.close(b.least);
+                     played += 1;
+                 }
+-                if played > 0 || some > 0 { idle = 0; continue; }
++                if played > 0 || some > 0 { if let Some(t) = quiet.take() { waited += t.elapsed(); } idle = 0; continue; }
+                 idle += 1;
+-                if idle > 4 && b.flying.load(Ordering::Relaxed) == 0 && b.close(1) { heard = std::time::Instant::now(); }
++                if quiet.is_none() { quiet = Some(std::time::Instant::now()); }
++                if idle > 4 && !b.any_out() && b.close(1) { heard = std::time::Instant::now(); }
+                 if idle % 64 == 0 {
+                     let now = std::time::Instant::now();
+-                    let out = b.flying.load(Ordering::Relaxed) > 0;
++                    // (quiet only counts from when a batch went out: making room in a full tree can
++                    // take longer than the patience, with nothing out meanwhile)
++                    let out = b.out_since().is_some_and(|t| now > t.max(heard) + patience);
+                     // (with all lines out nobody looks at the time above, so not only when closing)
+                     let last = until.map(|u| now > u + grace).unwrap_or(false);
+-                    let over = (out && now > heard + patience) || last;
++                    let over = out || last;
+                     // (seen twice: this thread itself may just have been kept waiting for its core)
+-                    strikes = if over { strikes + 1 } else { 0 };
++                    if !over { strikes = 0; } else if last || strikes == 0 || now > struck + std::time::Duration::from_millis(2) { (strikes, struck) = (strikes + 1, now); }
+                     if reader.failed() || strikes >= 2 {
+-                        cut = last && !reader.failed() && now <= heard + patience;
++                        cut = last && !reader.failed() && !out;
+                         gave_up = !cut;
+                         break;
+                     }
+                 }
+                 std::hint::spin_loop();
+             }
++            b.over.store(true, Ordering::SeqCst);
+             stop.store(true, Ordering::Relaxed);
++            // (one that was not to work may be asleep)
++            for t in &others { t.unpark(); }
+             if gave_up || cut {
+                 // the lines still out never started
+                 for (path, marks) in fl.paths.iter().zip(fl.marks.iter()) {
+@@ -1496,24 +1620,22 @@ impl<'a> Search<'a> {
+                 }
+             }
+         });
+-        Batched { lines: done, batches: b.sent.load(Ordering::Relaxed), gave_up, cut }
++        let had = [0, 1].map(|c| { let s = grab(&b.spells[c]); s.had + s.since.map(|t| t.elapsed()).unwrap_or_default() });
++        Batched { lines: done, batches: b.sent.load(Ordering::Relaxed), gave_up, cut, waited, had, sent_to: [0, 1].map(|c| b.sent_to[c].load(Ordering::Relaxed)) }
+     }
+ 
+     /// The position the turns of `path` lead to from `root`, from the kept position nearest its end.
+-    fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> State {
+-        let (mut s, mut from) = (*root, 0);
+-        for k in (1..path.len()).rev() {
+-            if let Some(state) = &self.nodes[path[k].0 as usize].state {
+-                s = **state;
+-                from = k;
+-                break;
+-            }
+-        }
+-        for &(n, i0, i1) in &path[from..] {
++    fn state_at(&self, root: &State, path: &[(u32, u16, u16)]) -> std::sync::Arc<State> {
++        let kept = (1..path.len()).rev().find_map(|k| self.nodes[path[k].0 as usize].state.as_deref().map(|s| (s, k)));
++        let (from, k) = kept.unwrap_or((root, 0));
++        // (played out where it will be kept: every copy of a position is 1.4 KB)
++        let mut at = std::sync::Arc::new(*from);
++        let s = std::sync::Arc::get_mut(&mut at).unwrap();
++        for &(n, i0, i1) in &path[k..] {
+             let nd = &self.nodes[n as usize];
+-            self.e.step(&mut s, &[nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()]);
++            self.e.step(s, &[nd.acts[0][i0 as usize].turn(), nd.acts[1][i1 as usize].turn()]);
+         }
+-        s
++        at
+     }
+ 
+     /// A line under way (`iterate_threads`) goes down the tree from `node`, by the counts
+@@ -1529,7 +1651,7 @@ impl<'a> Search<'a> {
+                 let s = self.state_at(root, &path);
+                 self.lists(node, &s, self.cfg.even);
+                 if node > 0 {
+-                    self.nodes[node].state = Some(std::sync::Arc::new(s));
++                    self.nodes[node].state = Some(s);
+                 }
+             }
+             let (i0, i1) = match first {
+@@ -1573,8 +1695,7 @@ impl<'a> Search<'a> {
+                             let (above, j0, j1) = path[path.len() - 2];
+                             let up = &self.nodes[above as usize];
+                             if above > 0 && up.state.is_none() {
+-                                let s = self.state_at(root, &path[..path.len() - 1]);
+-                                let state = std::sync::Arc::new(s);
++                                let state = self.state_at(root, &path[..path.len() - 1]);
+                                 self.nodes[node].state = Some(state.clone());
+                                 Job { line, key, base: Some(state), pairs: [last, last], steps: 1, known }
+                             } else {
+@@ -2293,3 +2414,27 @@ pub fn pick(visits: &[(RawTurn, u32)], wander: f64, rng: &mut Rng) -> RawTurn {
+     }
+     visits.iter().max_by_key(|v| v.1).map(|v| v.0).unwrap_or(RawTurn::IDLE)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    /// `select_wide` picks the turn `select_plain` picks, with ties and turns never tried among them.
++    #[test]
++    #[cfg(target_arch = "aarch64")]
++    fn four_at_a_time_is_one_at_a_time() {
++        let mut rng = Rng::new(5);
++        for round in 0..200_000 {
++            let len = 8 + rng.below(60);
++            let list: Vec<Act> = (0..len)
++                .map(|_| {
++                    let most = 1 << rng.below(16);
++                    let n = if rng.below(3) == 0 { 0 } else { rng.below(most) as u32 };
++                    Act { code: 0, prior: rng.below(12) as f32 / 40.0, n, w: if n == 0 { 0.0 } else { ((rng.below(9) as f32 - 4.0) / 4.0) * n as f32 } }
++                })
++                .collect();
++            let (root_n, unseen) = ((1.0 + rng.below(4000) as f32).sqrt(), rng.unit() as f32 - 0.5);
++            assert_eq!(select_wide(&list, 1.5, root_n, unseen), select_plain(&list, 1.5, root_n, unseen), "round {round}");
++        }
++        println!("Node {} State {} Job {} Seen {} Held {} Inputs {}", std::mem::size_of::<Node>(), std::mem::size_of::<State>(), std::mem::size_of::<Job>(), std::mem::size_of::<Seen>(), std::mem::size_of::<Held>(), std::mem::size_of::<Inputs>());
++    }
++}
+diff --git a/field-marshal/crates/engine/tests/batched.rs b/field-marshal/crates/engine/tests/batched.rs
+index 43b7dab..a619151 100644
+--- a/field-marshal/crates/engine/tests/batched.rs
++++ b/field-marshal/crates/engine/tests/batched.rs
+@@ -51,6 +51,31 @@ impl Reader for Fake<'_> {
+     fn out(&self, k: usize, v: usize, to: &mut [f32; 1 + CLASSES]) { *to = unsafe { (&*self.o[k].get())[v] } }
+ }
+ 
++/// Answers 3 ms after a batch went, and the search takes `pause` over the first position of every batch.
++struct Slow<'a> { r: Fake<'a>, went: UnsafeCell<Vec<Instant>>, pause: Duration }
++unsafe impl Sync for Slow<'_> {}
++impl<'a> Slow<'a> {
++    fn new(net: &'a PvNet, pause: Duration) -> Slow<'a> {
++        let r = Fake::new(net, u32::MAX, false);
++        Slow { went: UnsafeCell::new(vec![Instant::now(); r.slots()]), r, pause }
++    }
++}
++impl Reader for Slow<'_> {
++    fn slots(&self) -> usize { self.r.slots() }
++    fn room(&self) -> usize { self.r.room() }
++    fn put(&self, k: usize, v: usize, x: &Inputs) {
++        if v == 0 { std::thread::sleep(self.pause); }
++        self.r.put(k, v, x)
++    }
++    fn go(&self, k: usize, views: usize) {
++        unsafe { (&mut *self.went.get())[k] = Instant::now() };
++        self.r.go(k, views);
++    }
++    fn done(&self, k: usize) -> bool { self.r.done(k) && unsafe { (&*self.went.get())[k] }.elapsed() > Duration::from_millis(3) }
++    fn failed(&self) -> bool { false }
++    fn out(&self, k: usize, v: usize, to: &mut [f32; 1 + CLASSES]) { self.r.out(k, v, to) }
++}
++
+ /// A position some way into a game with the fighters in sight of each other.
+ fn middle(e: &Engine) -> State {
+     let mut s = e.new_match(3);
+@@ -85,7 +110,7 @@ fn batches_count_what_they_search() {
+         let e = Engine::shipped(map);
+         let net = PvNet::blank(map, 32, 64, 5);
+         let s = middle(&e);
+-        for (threads, loss) in [(1, 1.0), (3, 1.0), (1, 0.0), (3, 0.4)] {
++        for (threads, loss) in [(1, 1.0), (3, 1.0), (1, 0.0), (2, 0.0), (3, 0.4), (4, 0.0)] {
+             let r = Fake::new(&net, u32::MAX, false);
+             let mut se = Search::new(&e, &net, PvConfig { lead_at: 256, max_nodes: 3000, ..Default::default() });
+             let got = se.iterate_batched(&s, 9000, threads, None, &r, Batching { flight: 96, least: 24, loss, patience: Duration::from_secs(60), ..Default::default() });
+@@ -106,11 +131,11 @@ fn a_dead_reader_is_given_up_on() {
+     let e = Engine::shipped("arena-21");
+     let net = PvNet::blank("arena-21", 32, 64, 5);
+     let s = middle(&e);
+-    for (good, breaks, loss) in [(0, false, 1.0), (12, false, 1.0), (12, true, 1.0), (12, false, 0.0)] {
++    for (good, breaks, loss, threads) in [(0, false, 1.0, 1), (12, false, 1.0, 1), (12, true, 1.0, 1), (12, false, 0.0, 1), (0, false, 0.0, 2), (12, false, 0.0, 3), (12, true, 0.0, 2)] {
+         let r = Fake::new(&net, good, breaks);
+         let mut se = Search::new(&e, &net, PvConfig::default());
+         let t = Instant::now();
+-        let got = se.iterate_batched(&s, u32::MAX, 1, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, ..Default::default() });
++        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_secs(20)), &r, Batching { flight: 96, least: 24, patience: Duration::from_millis(30), loss, ..Default::default() });
+         assert!(got.gave_up && !got.cut);
+         assert!(t.elapsed() < Duration::from_secs(5));
+         whole(&se, got.lines);
+@@ -125,13 +150,15 @@ fn late_answers_are_not_waited_for() {
+     let e = Engine::shipped("arena-21");
+     let net = PvNet::blank("arena-21", 32, 64, 5);
+     let s = middle(&e);
+-    let r = Fake::new(&net, 12, false);
+-    let mut se = Search::new(&e, &net, PvConfig::default());
+-    let t = Instant::now();
+-    let got = se.iterate_batched(&s, u32::MAX, 1, Some(t + Duration::from_millis(300)), &r, Batching { flight: 96, least: 24, patience: Duration::from_secs(60), grace: Duration::from_millis(10), ..Default::default() });
+-    assert!(got.cut && !got.gave_up);
+-    assert!(t.elapsed() < Duration::from_secs(3));
+-    whole(&se, got.lines);
++    for threads in [1, 2, 3] {
++        let r = Fake::new(&net, 12, false);
++        let mut se = Search::new(&e, &net, PvConfig::default());
++        let t = Instant::now();
++        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_millis(300)), &r, Batching { flight: 96, least: 24, patience: Duration::from_secs(60), grace: Duration::from_millis(10), ..Default::default() });
++        assert!(got.cut && !got.gave_up);
++        assert!(t.elapsed() < Duration::from_secs(3));
++        whole(&se, got.lines);
++    }
+ }
+ 
+ #[test]
+@@ -139,15 +166,84 @@ fn the_time_is_kept_when_nothing_is_waited_for() {
+     let e = Engine::shipped("arena-21");
+     let net = PvNet::blank("arena-21", 32, 64, 5);
+     let s = middle(&e);
++    for threads in [1, 2, 4] {
++        let r = Fake::new(&net, u32::MAX, false);
++        let mut se = Search::new(&e, &net, PvConfig::default());
++        let how = Batching { flight: 96, least: 24, grace: Duration::ZERO, ..Default::default() };
++        let t = Instant::now();
++        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_millis(200)), &r, how);
++        assert!(got.lines > 0 && !got.gave_up);
++        assert!(t.elapsed() >= Duration::from_millis(200));
++        whole(&se, got.lines);
++        // a count is always run to its end
++        let got = se.iterate_batched(&s, 500, threads, Some(Instant::now() + Duration::from_secs(60)), &r, how);
++        assert_eq!((got.lines, got.cut), (500, false));
++    }
++}
++
++/// Answers taken up by the other threads count as a sign of life: a search far longer than its
++/// patience is not given up on while they keep coming.
++#[test]
++fn answers_the_others_take_are_heard() {
++    let e = Engine::shipped("arena-21");
++    let net = PvNet::blank("arena-21", 32, 64, 5);
++    let s = middle(&e);
++    for threads in [2, 3] {
++        let r = Slow::new(&net, Duration::ZERO);
++        let mut se = Search::new(&e, &net, PvConfig::default());
++        let t = Instant::now();
++        // few lines under way, so that the owner often has nothing to do
++        let got = se.iterate_batched(&s, u32::MAX, threads, Some(t + Duration::from_millis(600)), &r, Batching { flight: 16, least: 8, patience: Duration::from_millis(60), grace: Duration::ZERO, ..Default::default() });
++        assert!(!got.gave_up, "given up after {:?}", t.elapsed());
++        whole(&se, got.lines);
++    }
++}
++
++/// Cores taken away and given back while the search runs: every line is still counted once, the
++/// time is kept, and with one core only the owner's thread is left.
++#[test]
++fn cores_may_change_under_way() {
++    use std::sync::atomic::AtomicUsize;
++    let e = Engine::shipped("arena-21");
++    let net = PvNet::blank("arena-21", 32, 64, 5);
++    let s = middle(&e);
++    let cores = AtomicUsize::new(3);
++    let how = Batching { flight: 96, least: 24, loss: 0.0, grace: Duration::ZERO, patience: Duration::from_secs(60), cores: Some(&cores), ..Default::default() };
+     let r = Fake::new(&net, u32::MAX, false);
++    let over = AtomicBool::new(false);
++    std::thread::scope(|sc| {
++        sc.spawn(|| {
++            let mut k = 0;
++            while !over.load(SeqCst) {
++                k += 1;
++                cores.store([1, 3, 0, 2, usize::MAX][k % 5], SeqCst);
++                std::thread::sleep(Duration::from_micros(700));
++            }
++        });
++        let mut se = Search::new(&e, &net, PvConfig { max_nodes: 3000, ..Default::default() });
++        let got = se.iterate_batched(&s, 20_000, 3, None, &r, how);
++        let mut timed = Search::new(&e, &net, PvConfig::default());
++        let t = Instant::now();
++        let cut = timed.iterate_batched(&s, u32::MAX, 3, Some(t + Duration::from_millis(300)), &r, how);
++        let took = t.elapsed();
++        over.store(true, SeqCst);
++        assert_eq!((got.lines, got.gave_up, got.cut), (20_000, false, false));
++        whole(&se, 20_000);
++        assert!(!cut.gave_up && took >= Duration::from_millis(300) && took < Duration::from_secs(3));
++        whole(&timed, cut.lines);
++    });
++}
++
++/// A pause of the search's own with nothing out, longer than the patience (a full tree being cut
++/// down), is not the reader's silence: here every batch after the first starts such a pause.
++#[test]
++fn its_own_pauses_are_not_held_against_the_reader() {
++    let e = Engine::shipped("arena-21");
++    let net = PvNet::blank("arena-21", 32, 64, 5);
++    let s = middle(&e);
++    let r = Slow::new(&net, Duration::from_millis(40));
+     let mut se = Search::new(&e, &net, PvConfig::default());
+-    let how = Batching { flight: 96, least: 24, grace: Duration::ZERO, ..Default::default() };
+-    let t = Instant::now();
+-    let got = se.iterate_batched(&s, u32::MAX, 1, Some(t + Duration::from_millis(200)), &r, how);
+-    assert!(got.lines > 0 && !got.gave_up);
+-    assert!(t.elapsed() >= Duration::from_millis(200));
+-    whole(&se, got.lines);
+-    // a count is always run to its end
+-    let got = se.iterate_batched(&s, 500, 1, Some(Instant::now() + Duration::from_secs(60)), &r, how);
+-    assert_eq!((got.lines, got.cut), (500, false));
++    let got = se.iterate_batched(&s, 200, 1, None, &r, Batching { flight: 8, least: 8, loss: 0.0, patience: Duration::from_millis(30), ..Default::default() });
++    assert_eq!((got.lines, got.gave_up), (200, false));
++    whole(&se, 200);
+ }
+diff --git a/field-marshal/crates/gpunet/examples/cores.rs b/field-marshal/crates/gpunet/examples/cores.rs
+new file mode 100644
+index 0000000..c3adcb3
+--- /dev/null
++++ b/field-marshal/crates/gpunet/examples/cores.rs
+@@ -0,0 +1,94 @@
++//! What a decision loses with more cores feeding the GPU, at the same number of lines:
++//!   cores MAP NET.json POSITIONS SEARCHES_AT_ONCE DEEP LINES SETTING...
++//! SETTING: FLIGHT:CORES. The loss is against a search of DEEP lines of the same position, 64 under way.
++use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++use std::time::Duration;
++use victris_engine::pvnet::PvNet;
++use victris_engine::pvsearch::{pick, Batching, PvConfig, Rng, Search};
++use victris_engine::{Engine, State};
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let net = PvNet::load(std::path::Path::new(&a[2])).unwrap();
++    let e = Engine::shipped(&a[1]);
++    let n = |i: usize| a[i].parse::<usize>().unwrap();
++    let (count, at_once, deep, lines) = (n(3), n(4), n(5) as u32, n(6) as u32);
++    let sets: Vec<(usize, usize)> = a[7..].iter().map(|s| s.split_once(':').map(|(f, c)| (f.parse().unwrap(), c.parse().unwrap())).unwrap()).collect();
++    let next = AtomicUsize::new(0);
++    // by setting: (loss, whether the deep search's own move, share of visits placed elsewhere than by the deep search)
++    let all = std::sync::Mutex::new(vec![Vec::<[f64; 3]>::new(); sets.len()]);
++    std::thread::scope(|sc| {
++        for _ in 0..at_once {
++            sc.spawn(|| {
++                let g = victris_gpunet::GpuNet::open(&net, 10).unwrap();
++                let search = |s: &State, lines: u32, flight: usize, cores: usize| {
++                    while !g.rested() {
++                        std::thread::sleep(Duration::from_micros(50));
++                    }
++                    let mut q = Search::new(&e, &net, PvConfig { max_nodes: 1_200_000, ..Default::default() });
++                    let r = q.iterate_batched(s, lines, cores, None, &g, Batching { flight, least: flight / 4, loss: 0.0, patience: Duration::from_secs(20), ..Default::default() });
++                    assert!(!r.gave_up && r.lines >= lines);
++                    q.root()
++                };
++                loop {
++                    let k = next.fetch_add(1, SeqCst);
++                    if k >= count {
++                        break;
++                    }
++                    // a game played with 150 lines a move and some chance, to a tick of its own
++                    let mut rng = Rng::new(1000 + k as u64);
++                    let mut s: State = e.new_match(k as i64 + 1);
++                    let stop = 6 + rng.below(110) as u32;
++                    while (s.tick as u32) < stop {
++                        let mut se = Search::new(&e, &net, PvConfig::default());
++                        se.iterate(&s, 150);
++                        let pair = [0, 1].map(|x| pick(&se.root()[x].iter().map(|a| (a.0, a.1)).collect::<Vec<_>>(), 1.0, &mut rng));
++                        let mut m = s;
++                        e.step(&mut m, &pair);
++                        if m.result.is_some() {
++                            break;
++                        }
++                        s = m;
++                    }
++                    let truth = search(&s, deep, 64, 2);
++                    let mut row = Vec::new();
++                    for i in 0..sets.len() {
++                        // (taken in turn, so that no setting always runs beside the same neighbours)
++                        let (flight, cores) = sets[(i + k) % sets.len()];
++                        let q = search(&s, lines, flight, cores);
++                        let mut got = [0.0; 3];
++                        for x in 0..2 {
++                            let sum = |v: &[(victris_engine::RawTurn, u32, f32)]| v.iter().map(|a| a.1 as f64).sum::<f64>();
++                            let (tn, qn) = (sum(&truth[x]), sum(&q[x]));
++                            let good = truth[x].iter().filter(|t| t.1 as f64 * 200.0 >= tn).map(|t| t.2 as f64).fold(f64::MIN, f64::max);
++                            let top = |v: &[(victris_engine::RawTurn, u32, f32)]| v.iter().max_by_key(|a| a.1).unwrap().0;
++                            let t = top(&q[x]);
++                            let had = truth[x].iter().find(|r| r.0 == t);
++                            got[0] += (good - had.filter(|h| h.1 > 0).map_or(-1.0, |h| h.2 as f64)).max(0.0) / 2.0;
++                            got[1] += (t == top(&truth[x])) as u32 as f64 / 2.0;
++                            got[2] += truth[x].iter().map(|a| (a.1 as f64 / tn - q[x].iter().find(|b| b.0 == a.0).map_or(0.0, |b| b.1 as f64) / qn).abs()).sum::<f64>() / 4.0;
++                        }
++                        row.push(((i + k) % sets.len(), got));
++                    }
++                    let mut al = all.lock().unwrap();
++                    for (i, got) in row {
++                        al[i].push(got);
++                    }
++                }
++            });
++        }
++    });
++    let al = all.lock().unwrap();
++    println!("{} {} positions, {lines} lines, against {deep}", a[1], al[0].len());
++    let m = |v: Vec<f64>| {
++        let n = v.len() as f64;
++        let m = v.iter().sum::<f64>() / n;
++        (m, 1.96 * (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n / n).sqrt())
++    };
++    for (i, set) in a[7..].iter().enumerate() {
++        let col = |c: usize| m(al[i].iter().map(|g| g[c]).collect());
++        // the same positions in both, so the difference is surer than either
++        let d = |c: usize| m(al[i].iter().zip(&al[0]).map(|(p, q)| p[c] - q[c]).collect());
++        println!("  {set:>7}: loses {:.5} +- {:.5} a decision ({:+.5} +- {:.5} against {}); the deep search's move {:.1}% ({:+.1} +- {:.1}); visits placed elsewhere {:.2}% ({:+.2} +- {:.2})", col(0).0, col(0).1, d(0).0, d(0).1, a[7], 100.0 * col(1).0, 100.0 * d(1).0, 100.0 * d(1).1, 100.0 * col(2).0, 100.0 * d(2).0, 100.0 * d(2).1);
++    }
++}

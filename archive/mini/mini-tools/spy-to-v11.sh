@@ -1,0 +1,1 @@
+cd /Volumes/Projects/victris && cp fleet/playbooks/spy-master.v11.json fleet/playbooks/spy-master.json && data/bin/fleet deploy spy-master r67-e6e927a --version v11 --force "v11: pillars-repaired-plain and columns-steps-plain nets: $1"

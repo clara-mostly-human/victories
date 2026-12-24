@@ -17,7 +17,6 @@ chance the rule loses to the plain bot (39-61 at 3,200 lines), so it is
 an opponent for lessons, not a way to play.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01A1WU4pLg1jYbNcpWAfrUCq
 ---
  field-marshal/crates/bot/src/arena.rs     | 43 ++++++++++++++++++++++-
  field-marshal/crates/bot/src/bin/arena.rs |  6 ++++
@@ -116,7 +115,6 @@ training-only rule switched on for fighter B (ARENA_STEPIN), with only the
 learner's turns teaching.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01A1WU4pLg1jYbNcpWAfrUCq
 ---
  field-marshal/tools/fogloop.sh | 18 +++++++++++++-----
  1 file changed, 13 insertions(+), 5 deletions(-)

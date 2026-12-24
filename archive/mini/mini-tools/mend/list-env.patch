@@ -1,0 +1,26 @@
+diff --git a/field-marshal/crates/gpusearch/examples/speed.rs b/field-marshal/crates/gpusearch/examples/speed.rs
+index 7e275f0f1..9c17924cf 100644
+--- a/field-marshal/crates/gpusearch/examples/speed.rs
++++ b/field-marshal/crates/gpusearch/examples/speed.rs
+@@ -57,7 +57,7 @@ fn main() {
+     };
+     let mut f = Flow::new(chip, &how);
+     println!("open after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+-    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
++    let cfg = PvConfig { lead_at: 256, corner: [2, 2], reach: std::env::var("SPEED_LIST").is_ok(), whole: std::env::var("SPEED_LIST").is_ok(), ..PvConfig::default() };
+     let t0 = Instant::now();
+     let games: Vec<_> = std::thread::scope(|t| {
+         let all: Vec<_> = (0..3).map(|m| { let (e, net) = (&engines[m], &nets[m]); t.spawn(move || game(e, net, cfg, ticks as usize)) }).collect();
+diff --git a/field-marshal/crates/gpusearch/tests/metal.rs b/field-marshal/crates/gpusearch/tests/metal.rs
+index b6c2377c3..80bb1fb2b 100644
+--- a/field-marshal/crates/gpusearch/tests/metal.rs
++++ b/field-marshal/crates/gpusearch/tests/metal.rs
+@@ -52,7 +52,7 @@ fn check(side: bool) {
+             } else {
+                 s.since = Since::NOBODY;
+             }
+-            let cfg = PvConfig { corner: [3, 1], blind: [true, false], ..PvConfig::default() };
++            let cfg = PvConfig { corner: [3, 1], blind: [true, false], reach: std::env::var("SPEED_LIST").is_ok(), whole: std::env::var("SPEED_LIST").is_ok(), ..PvConfig::default() };
+             f.joining(0);
+             f.plant(m, &s, &cfg).unwrap();
+             f.least = [0.0, 1.0][turn / 2 % 2];
