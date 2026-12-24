@@ -158,7 +158,7 @@ inline float worth_of(float x) {
 inline float worth_of(float x) { return tanh(x); }
 #endif
 // A line's result, in whole 4096ths: sums of some thousands of them are exact, so they don't hang on the order the threads add in.
-inline float whole(float v) { return floor(v * 4096.0f + 0.5f) * (1.0f / 4096.0f); }
+inline float whole(float v) { return rint(v * 4096.0f) * (1.0f / 4096.0f); }  // (halves to the even number: rounded up they would favor fighter 0)
 inline float mean_of(uint n, float w, float v) { return whole((v + w) / (float)(1 + n)); }
 
 // Where turn `i` of fighter `x`'s list at a position is.

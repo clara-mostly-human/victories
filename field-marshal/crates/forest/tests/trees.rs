@@ -283,3 +283,64 @@ fn networks_side_by_side() {
     f.close();
     assert_eq!(f.used()[0], 0, "some of the store was never given back");
 }
+
+/// The same position with the two fighters in each other's place.
+fn swapped(s: &State) -> State {
+    let mut o = *s;
+    o.fighters.swap(0, 1);
+    let n = s.n_projectiles as usize;
+    o.projectiles[..n].iter_mut().for_each(|p| p.owner = 1 - p.owner);
+    let n = s.n_areas as usize;
+    o.areas[..n].iter_mut().for_each(|a| a.owner = 1 - a.owner);
+    if o.since.who < 2 { o.since.who = 1 - o.since.who; }
+    o
+}
+/// Neither fighter is better off for being the first of the two, with lines under way (eight in a tree) or one at a time: with the fighters in each other's place all
+/// values are the exact opposite, and every turn gets the same lines. (Not where shots ahead of a moving target are looked for: each fighter draws the other's ways by
+/// chance, and not the same ones. Then it must hold on average.)
+fn no_side_is_favored(map: &str) {
+    let (e, net) = (Engine::shipped(map), Arc::new(net_of(map)));
+    let (lines, chip) = (number("LINES", 1500) as u32, std::env::var("FOREST_NETS").is_ok());
+    for (most, lead_at) in [(1, 0), (8, 0), (8, 256)] {
+        let cfg = PvConfig { lead_at, ..config(map) };
+        let how = How { store: 1 << 28, trees: 64, streams: 2, lines: 256, most, waves: 2, out: 2, ring: 1 << 16, ..How::default() };
+        let f = if chip { open(how, &e, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(&e, true).unwrap(), cfg.c, cfg.fpu, cfg.even) };
+        let mind = f.mind(&net).unwrap();
+        let (mut rng, mut buf, mut all, mut same, mut off) = (Rng::new(5), Vec::new(), 0, 0, 0f64);
+        for g in 0..8 {
+            let mut s: State = e.new_match(g);
+            if g % 3 > 0 { s.since = Since::new(g as usize % 2); }
+            for t in 0..40 {
+                if s.result.is_some() { break; }
+                if t % 8 == 3 {
+                    let look = |s: &State| {
+                        on_ground(Some(mind.ground(g as usize)));
+                        let mut a = Search::new(&e, &net, cfg);
+                        a.ahead = lines;
+                        a.iterate(s, lines);
+                        on_ground(None);
+                        (a.root(), a.value())
+                    };
+                    let (a, b) = (look(&s), look(&swapped(&s)));
+                    all += 1;
+                    same += (a.1 == -b.1 && (0..2).all(|x| a.0[x] == b.0[1 - x])) as u32;
+                    off += (a.1 + b.1) as f64 / 2.0;
+                }
+                let pair = [0, 1].map(|x| { turns_full(&e, &s, x, &[None; 3], 0, &mut buf); buf[rng.below(buf.len())] });
+                e.step(&mut s, &pair);
+            }
+        }
+        f.close();
+        let off = off / all as f64;
+        println!("{map}, {most} lines of a tree at a time, lead shots at {lead_at}: {same} of {all} searches the exact opposite with the fighters swapped, fighter 0 better off by {off:+.6}");
+        // (two shots of the same tick stand in the order of the fighters, which now and then decides which one of too many is left out)
+        assert!(chip || lead_at != 0 || same + 2 >= all, "{same} of {all}");
+        assert!(off.abs() < 5e-4, "{off}");
+    }
+}
+#[test]
+fn no_side_is_favored_on_columns() { no_side_is_favored("columns-21"); }
+#[test]
+fn no_side_is_favored_on_pillars() { no_side_is_favored("pillars-21"); }
+#[test]
+fn no_side_is_favored_on_arena() { no_side_is_favored("arena-21"); }
