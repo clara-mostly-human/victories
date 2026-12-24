@@ -201,6 +201,9 @@ static inline void add(Tree& t, float& sum, float v) {
     t.dice = t.dice * 1664525 + 1013904223;
     sum = (float)((double)sum + v + ((double)t.dice * 0x1p-32 - 0.5) * (step * 0x1p-23f));
 }
+// What a line under way is worth to fighter 0 at the position itself, where its two turns average `a` and `b`, each for its own fighter. Fighter 0's average alone would
+// not do: either one's best turns look better than the position is, and the more lines are under way, the better it would look for him.
+static inline float both_say(float a, float b) { return 0.5f * (a - b); }
 // the line counts as (a, b) at step `s` of its way, which is in block `d`, from now on, and so do as many as go with it
 static inline void count_as(Tree& t, Block* d, Step& s, float a, float b, float many) {
     float *x, *y;
@@ -212,7 +215,7 @@ static inline void count_as(Tree& t, Block* d, Step& s, float a, float b, float 
         x = l.sum + s.turn[0];
         y = l.sum + l.room + s.turn[1];
     }
-    add(t, d->w, (a - s.a) * many);
+    add(t, d->w, both_say(a - s.a, b - s.b) * many);
     add(t, *x, (a - s.a) * many);
     add(t, *y, (b - s.b) * many);
     s.a = a;
@@ -539,7 +542,7 @@ template <bool LARGE> static inline End take(Tree& t, uint slot, Block* d, uint 
         d->lines[0][i] += (ushort)many;
         d->lines[1][j] += (ushort)many;
     }
-    add(t, d->w, qa * (float)many);
+    add(t, d->w, both_say(qa, qb) * (float)many);
     add(t, *w0, qa * (float)many);
     add(t, *w1, qb * (float)many);
     d->tried[0] = (unsigned char)std::max((uint)d->tried[0], i + 1);

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::PvConfig;
+use victris_engine::state::Since;
 use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::flow::{Chip, Flow, FlowHow, GAsk, GGot, Kid, Lead, Lost, Slow, SLOTS};
 use victris_gpusearch::lines::{At, Lines, Rules};
@@ -104,6 +105,44 @@ fn it_picks_the_same_lines_one_by_one() { on_every_map(3_000, 1, 3..5) }
 fn it_picks_the_same_lines_when_many_wait() { on_every_map(30_000, 2048, 6..7) }
 
 type Root = [Vec<(RawTurn, u32, f32)>; 2];
+/// The same position with the two fighters in each other's place.
+fn swapped(s: &State) -> State {
+    let mut o = State { since: Since::NOBODY, ..*s };
+    o.fighters.swap(0, 1);
+    o.projectiles[..s.n_projectiles as usize].iter_mut().for_each(|p| p.owner = 1 - p.owner);
+    o.areas[..s.n_areas as usize].iter_mut().for_each(|a| a.owner = 1 - a.owner);
+    o
+}
+/// Neither fighter is looked at differently for being the first or the second: in each other's place they get each other's lines, and the position is worth the opposite. (What a line under way
+/// counts as was once taken from fighter 0's average alone. On the open map a sixth of the lines went elsewhere then, and the position was worth .003 more for whoever came first.)
+#[test]
+fn neither_fighter_looks_better_for_being_the_first() {
+    let (e, net) = (Engine::shipped("arena-21"), net("arena-21"));
+    let cfg = PvConfig::default();
+    let how = FlowHow { most: 2048, kids: 0, together: 8, heavy: 128, ..FlowHow::with_room(60_000) };
+    let chip = || Halves(Slow::new(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, 3));
+    let game = victris_gpusearch::game::game(&e, &net, PvConfig::default(), 8);
+    let mut off = [(0.0, 0.0); 2];
+    let places: Vec<State> = game.iter().skip(3).step_by(game.len() / 5).map(|(s, _)| State { since: Since::NOBODY, ..*s }).collect();
+    for s in &places {
+        let [here, there] = [*s, swapped(s)].map(|s| {
+            let (mut old, mut new) = (Flow::new(chip(), &how), Lines::new(chip(), &Rules::new(&cfg, how.most, how.max_nodes, how.max_acts)));
+            old.plant(0, &s, &cfg).unwrap();
+            new.plant(0, &s, &cfg).unwrap();
+            assert_eq!((old.run(20_000, None, 2, None), new.run(20_000, None, 2, None)), (Ok(20_000), Ok(20_000)));
+            [(old.value(), old.root()), (new.value(), new.root())]
+        });
+        for (off, (here, there)) in off.iter_mut().zip(here.into_iter().zip(there)) {
+            let [ours, theirs] = there.1;
+            let (worth, lines) = ((here.0 + there.0).abs(), apart(&here.1, &[theirs, ours]));
+            println!("tick {}: worth {:.4}, from the other side {:.4}, {:.1}% of the lines went elsewhere", s.tick, here.0, -there.0, 100.0 * lines);
+            *off = (off.0 + worth / places.len() as f32, off.1 + lines / places.len() as f64);
+        }
+    }
+    println!("on average {off:.4?}");
+    assert!(off.iter().all(|o| o.0 < 0.001 && o.1 < 0.03), "{off:?}");
+}
+
 /// The part of the lines that went elsewhere at the root. (Which shots ahead of a target are on offer hangs on the lines so far, so a turn may stand in one of the two only.)
 fn apart(a: &Root, b: &Root) -> f64 {
     let (mut off, mut all) = (0, 0);

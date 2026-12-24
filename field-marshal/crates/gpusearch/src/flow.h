@@ -399,12 +399,15 @@ PART static bool flow_over(Flow& f, uint node, uint pair) {
         return flow_put(f, node, pair, f.there.pos[e.grown - 1], e.v, e.n, e.w, e.len, f.there.acts + (size_t)e.at[0] * ACT_STEP, f.there.acts + (size_t)e.at[1] * ACT_STEP, id) != NONE;
     return e.state < W_AWAY && flow_known(f, node, pair, e.v, e.state);
 }
-// `a` more for a position and fighter 0's turn there, and `b` for fighter 1's, where it is shared
+// What a line under way is worth to fighter 0 at the position itself, where its two turns average `a` and `b`, each for its own fighter. Fighter 0's average alone would
+// not do: either one's best turns look better than the position is, and the more lines are under way, the better it would look for him.
+template <class T> static inline T flow_both(T a, T b) { return (T)0.5 * (a - b); }
+// `a` more for fighter 0's turn at a position, `b` for fighter 1's, and what both say for the position itself, where it is shared
 static inline void flow_exact(Flow& f, const FlowStep& s, double a, double b) {
     const GNode& d = f.nodes[s.at];
     if (!f.apart || (d.same & 3) != D_SHARED) return;
     double* e = f.exact.data() + (size_t)(d.same >> 2) * EXACT;
-    e[0] += a;
+    e[0] += flow_both(a, b);
     e[1 + s.x - d.acts[0]] += a;
     e[1 + ROOT_ROOM + s.y - d.acts[1]] += b;
 }
@@ -429,7 +432,7 @@ static inline void flow_add(Flow& f, float& w, float v) {
 static inline void flow_as(Flow& f, FlowStep& s, float a, float b, float many = 1.0f) {
     GNode& d = f.nodes[s.at];
     GAct &x = f.acts[s.x], &y = f.acts[s.y];
-    flow_add(f, d.w, (a - s.a) * many);
+    flow_add(f, d.w, flow_both(a - s.a, b - s.b) * many);
     flow_add(f, x.w, (a - s.a) * many);
     flow_add(f, y.w, (b - s.b) * many);
     flow_exact(f, s, ((double)a - s.a) * many, ((double)b - s.b) * many);
@@ -495,8 +498,9 @@ PART static void flow_weigh(Flow& f, uint node) {
         for (uint j = 0; j < len[1]; j++)
             if (l[1][j].n > 0 && (float)l[1][j].n < 0.01f * n) pair(often[0][p], j, false, true);
     // (a line under way counts as its turns' averages until it ends, which are not the same for both fighters: what that comes to stays, the line takes it back)
-    double open = d.w;
-    for (uint i = 0; i < len[1]; i++) open += l[1][i].w;
+    double open = 0.0;
+    for (uint x = 0; x < 2; x++)
+        for (uint i = 0; i < len[x]; i++) open += l[x][i].w;
     // (both fighters' turns come to the same worth of the position, but for what is not known: the middle of the two)
     double w[2] = {0.0, 0.0};
     for (uint x = 0; x < 2; x++)
@@ -504,9 +508,9 @@ PART static void flow_weigh(Flow& f, uint node) {
             if (l[x][i].n > 0 && all[x][i] > 0.0f) l[x][i].w = std::max(-1.0f, std::min(1.0f, sum[x][i] / all[x][i])) * (float)l[x][i].n;
             w[x] += l[x][i].w;
         }
-    double off = 0.5 * (w[0] + w[1]) / n;
+    double off = 0.5 * (w[0] + w[1] - open) / n;
     for (uint x = 0; x < 2; x++)
-        for (uint i = 0; i < len[x]; i++) l[x][i].w -= (float)((x == 0 ? off : off - open / n) * l[x][i].n);
+        for (uint i = 0; i < len[x]; i++) l[x][i].w -= (float)(off * l[x][i].n);
     d.w = (float)(0.5 * (w[0] - w[1]));
 }
 static void flow_enter(Flow& f, FlowLine& l, uint node, uint acts0, uint acts1) {
@@ -702,7 +706,7 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
     l.step[len] = {node, (uint)(a - f.acts), (uint)(b - f.acts), ga, gb};
     l.len = len + 1;
     d.n = n + many;
-    flow_add(f, d.w, ga * (float)many);
+    flow_add(f, d.w, flow_both(ga, gb) * (float)many);
     a->n += many;
     flow_add(f, a->w, ga * (float)many);
     b->n += many;
@@ -774,7 +778,7 @@ PART static void flow_end(Flow& f, uint slot, int how, float v) {
         for (uint k = 0; k < l.len && more > 0; k++) {
             const FlowStep& s = l.step[k];
             f.nodes[s.at].n += more;
-            flow_add(f, f.nodes[s.at].w, s.a * (float)more);
+            flow_add(f, f.nodes[s.at].w, flow_both(s.a, s.b) * (float)more);
             f.acts[s.x].n += more;
             flow_add(f, f.acts[s.x].w, s.a * (float)more);
             f.acts[s.y].n += more;
