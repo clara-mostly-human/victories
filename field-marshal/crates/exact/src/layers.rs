@@ -17,7 +17,6 @@ use victris_engine::mapped;
 use victris_engine::movemap::{facts::Facts, turn_of, Wait, GOS};
 use victris_engine::guess::{Guess, RARE};
 use victris_engine::patterns::{look, Patterns, LIKELY, WIDE};
-use victris_engine::pvnet::PvNet;
 use victris_engine::pvsearch::{Judge, PvConfig, Search};
 use victris_engine::searcher::go_name;
 use victris_engine::setuppack::Pack;
@@ -66,8 +65,6 @@ pub struct Layers {
     /// what judges the positions of the search turn after turn (`further`), and how many lines it has; 0: no search
     judge: Option<Patterns>,
     lines: u32,
-    /// MAP.net.json: today's network, that then searches turn after turn in place of the judge (on trial: do the layers bring it anything?)
-    net: Option<PvNet>,
     /// the ticks its lines go on for, over plans in place of single turns (`Courses`); 0: turn after turn
     onward: i32,
 }
@@ -167,7 +164,6 @@ impl Layers {
         if let Ok(b) = read(".judge") {
             l.judge = Some(Patterns::read(&b)?);
         }
-        l.net = path(".net.json").exists().then(|| PvNet::load(&path(".net.json")).ok_or("cannot read the network")).transpose()?;
         if let Ok(b) = read(".quick") {
             l.quick = Some(Guess::read(&b)?);
         }
@@ -213,7 +209,7 @@ impl Layers {
         o.deep = deep;
         o.struck = Some(Struck::of(e, &o));
         o.ring = Some(Ring::of(e, c));
-        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, quick: None, net: None, turns: 0, met: 0.0, judge: None, lines: 0, onward: 0 };
+        let mut l = Layers { e, o, exact: Exact::new(e), now: weights("all, now")?, shares: Shares::default(), unlisted: true, solver: EXACT + 1, ends: false, patterns: None, guess: None, quick: None, turns: 0, met: 0.0, judge: None, lines: 0, onward: 0 };
         for (k, x) in habits["live"].as_object().into_iter().flatten() {
             l.set(k, x.as_str().ok_or("live: numbers with commas between them")?);
         }
@@ -356,10 +352,7 @@ impl Layers {
             let t = Courses { e: self.e, c: self.o.c, mind: &by, ticks: self.onward, ends: true }.search(s, self.lines);
             (t.value(), t.root()[x].iter().map(|a| (a.turn, a.n, a.mean())).collect())
         } else {
-            let mut search = match &self.net {
-                Some(net) => Search::new(self.e, net, PvConfig { lead_at: 256, ..Default::default() }),
-                None => Search::judged(self.e, &by, PvConfig::default()),
-            };
+            let mut search = Search::judged(self.e, &by, PvConfig::default());
             search.iterate(s, self.lines);
             (search.value(), search.root()[x].clone())
         };
