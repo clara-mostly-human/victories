@@ -6,6 +6,7 @@
 //!           [--prefer-address ip,ip] [--requeue-delay-ms N]
 //!   --stdio --provisional: before each decision, also write a quick fallback turn marked
 //!           "provisional": true (the gateway holds it in case the real one is late)
+//!   --think-ms N: how long a bot thinks whose file names its networks and nothing else (`mind::file`; 450)
 //!   --local: play from this process although the playbook has a `link` to another Mac
 //!   marshal --bot <name> --stdio      read server frames on stdin, write replies on stdout (tests)
 //!
@@ -48,6 +49,8 @@ struct Args {
     provisional: bool,
     /// the local brain of a linked bot: the playbook's `link` is passed over
     local: bool,
+    /// how long a bot with a mind thinks (`mind::file`): for tests
+    think_ms: u64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -69,6 +72,7 @@ fn parse_args() -> Result<Args, String> {
         requeue_delay_ms: 0,
         provisional: false,
         local: false,
+        think_ms: 450,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -88,6 +92,7 @@ fn parse_args() -> Result<Args, String> {
             "--experiments" => a.experiments = true,
             "--provisional" => a.provisional = true,
             "--local" => a.local = true,
+            "--think-ms" => a.think_ms = val()?.parse().map_err(|_| "--think-ms needs a number")?,
             "--prefer-address" => a.prefer = fleet::net::parse_addresses(&val()?),
             "--requeue-delay-ms" => a.requeue_delay_ms = val()?.parse().map_err(|_| "--requeue-delay-ms needs a number")?,
             "--ours" => a.ours = val()?.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -405,10 +410,20 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let playbooks = match &args.playbooks {
+    let mut mind = None;
+    let mut playbooks = match &args.playbooks {
         None => Playbooks::default(),
         Some(p) => match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
             Ok(v) => {
+                if marshal::mind::file::is_one(&v) {
+                    match marshal::mind::file::read(&v) {
+                        Ok(m) => mind = Some((m, args.think_ms)),
+                        Err(why) => {
+                            eprintln!("marshal: {}: {why}", p.display());
+                            std::process::exit(2);
+                        }
+                    }
+                }
                 // Two brains: this process only passes the frames on (see `marshal::link`).
                 if let Some(link) = marshal::link::Link::from_json(&v).filter(|_| args.stdio && !args.local) {
                     let mut near = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "marshal".into()));
@@ -423,6 +438,7 @@ fn main() {
             }
         },
     };
+    if mind.is_some() { playbooks.default.name = "one search".into(); }
     if playbooks.default.chip_router {
         match marshal::chip::sock_path(args.fleet_db.as_deref()) {
             Some(path) => marshal::chip::start(path, &args.bot),
@@ -430,7 +446,7 @@ fn main() {
         }
     }
     // (a few seconds' work, which the first match need not wait for)
-    for pb in [&playbooks.default].into_iter().chain(playbooks.by_opponent.values()) {
+    for pb in [&playbooks.default].into_iter().filter(|_| mind.is_none()).chain(playbooks.by_opponent.values()) {
         marshal::policy::warm(pb);
         marshal::policy::read_ahead(pb);
     }
@@ -448,6 +464,7 @@ fn main() {
         }),
     };
     let mut session = Session::new(cfg);
+    session.mind = mind;
     if args.stdio {
         run_stdio(session, args.provisional);
         return;
