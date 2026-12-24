@@ -53,7 +53,7 @@ inline void new_act(device GAct& a, uint code, float prior) {
     a.w = 0.0f;
 }
 
-// The tree of the search in waves (`wave.h`). The core's search reads it too, when it goes on from there (`flow_over`).
+// The other half's tree, of the search in two halves that went out (`flow_over`). It goes with `flow.h`.
 #define NODE_BITS_ 23
 #define KIDS 4           /* places in a bucket of the table of children: 64 bytes */
 #define ACT_STEP 8       /* turns a list's room is a multiple of; its place is counted in these */
@@ -71,7 +71,7 @@ struct WNode {
 };
 #define W_READY 0
 #define W_AWAY 4         /* its value is not there yet: its line is still out, or `spare` boards of it are with the Neural Engine */
-#define W_LENT 5         /* the other half of the search does what comes after it (`joint.rs`): it counts like the end of a game with the value `v`, for `spare` lines so far */
+#define W_LENT 5         /* the other half of the search does what comes after it : it counts like the end of a game with the value `v`, for `spare` lines so far */
 
 struct WKid {
     uint from, id;      // the position | the round << NODE_BITS_; the child + 1

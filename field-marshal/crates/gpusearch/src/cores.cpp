@@ -3,7 +3,6 @@
 // is quick at it: the whole row of a board's inputs at once, and a list by the kinds of turn, which share one number of the network each.
 // (tests/kernels.rs holds both against each other.)
 #include "cpu.h"
-typedef _Float16 half;
 typedef uint uint4_ __attribute__((vector_size(16)));
 typedef float float4_ __attribute__((vector_size(16)));
 typedef ushort ushort8_ __attribute__((vector_size(16)));
@@ -441,6 +440,7 @@ void gs_cores_lists(const CoresJob* j, unsigned from, unsigned to) {
         });
         j->got[v / 2].acts[v & 1] = at;
         j->got[v / 2].len[v & 1] = k;
+        if (at + TURNS_MAX <= j->acts_end) first_of(j->acts + at, k, j->got[v / 2].first[v & 1]);
         if (j->kept && j->row[v] >= 0) {
             CoresKept e;
             e.a = j->name[v].a, e.b = j->name[v].b, e.there = 1;

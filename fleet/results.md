@@ -5,3 +5,4 @@ One line for a change to how the bot searches or chooses a turn: `fleet duel` ag
 
 | Date | Commit | What changed | Mac | Score against the live one | New lines a move, before and after |
 |---|---|---|---|---|---|
+| 2026-12-23 | 3b25137ab | quarter-master v15: open map network 90 on the Neural Engine, frost reach, whole list and dodge on columns and pillars, against v13 (9a7ccb570) | Mac mini M4, four live bots beside it | 8-3-1 in 12 | 215k (v13) to 214k (v15), -0.4% in the duel |

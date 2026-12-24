@@ -1,4 +1,4 @@
-//! What several trees of one position tell each other (`twin.rs`, `many.rs`): the lines and results of the turns at the positions that most lines go through, from the root on.
+//! What several trees of one position tell each other (`many.rs`): the lines and results of the turns at the positions that most lines go through, from the root on.
 //!
 //! There is one sum for each such turn, on a board. A tree that comes by adds what it has more than when it last came, and takes over what the sum is then. So all choose
 //! by the lines of all, no line counts twice, and none that a turn once had is ever taken from it. Neither waits for the other, but where lines are counted (`in_step`).

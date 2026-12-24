@@ -1,8 +1,6 @@
 //! The learned search with everything but its tree on the GPU (`Playbook::tree_pv_flow`, crate
 //! `victris-gpusearch`): one processor core goes down the tree, the GPU plays the turns, reads the
-//! network of `Playbook::tree_pv_gpu_dir` and lists the turns that follow. With `Playbook::tree_pv_waves`
-//! the GPU goes down the tree as well (`victris_gpusearch::wave`), and the core has little to do but
-//! what it takes over from the network.
+//! network of `Playbook::tree_pv_gpu_dir` and lists the turns that follow.
 //!
 //! The tree lies in a store as large as the playbook asks for, which every map and every match of the
 //! process shares: the tree in it is known by its stamp, and whoever kept that stamp may go on from it.
@@ -22,10 +20,8 @@ use victris_engine::{Engine, RawTurn, State};
 use victris_gpusearch::cores::{self, Cores, Nets};
 use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lead, Lost, Not, Slow, SLOTS};
 use victris_gpusearch::turns::{Sharing, Turns};
-use victris_gpusearch::joint::{Joint, JointHow};
 use victris_gpusearch::many::{self, Guess, Many};
 use victris_gpusearch::tops::TopsHow;
-use victris_gpusearch::wave::{self, Sea, WaveHow, Waves};
 use victris_gpusearch::{rank, Tables};
 
 /// Stores to open for a folder, one for each search whose tree is to be kept from tick to tick. The
@@ -74,7 +70,7 @@ const A_WHILE: Duration = Duration::from_millis(20);
 const BUSY: Duration = Duration::from_millis(10);
 
 /// How a playbook wants it (`tree_pv_flow_nodes` and the settings after it). The first search with a
-/// folder says how its stores are opened: `nodes`, `side`, `known`, `armed`, `waves` and what belongs to them count from then on for all of
+/// folder says how its stores are opened: `nodes`, `side`, `known` and `armed` count from then on for all of
 /// them, and where it did not `join` none does.
 #[derive(Clone, Copy, Debug)]
 pub struct Ways {
@@ -91,21 +87,9 @@ pub struct Ways {
     pub heavy: u32,
     /// `FlowHow::armed`, which counts from the first search on like `nodes`
     pub armed: u32,
-    /// lines of a wave at most, 0: not in waves. Of the settings above only `nodes`, `out` and `known` are for a search in waves too.
-    pub waves: u32,
-    /// what works beside the GPU in it (`wave::open`); with `core` 2 is the Neural Engine for the core's half (`flow::open_beside`), 3 for
-    /// both halves
-    pub beside: u32,
-    /// two waves at once, and the part of the lines so far that a wave may have (`WaveHow::both`, `share`)
-    pub both: bool,
-    pub share: f32,
-    /// with `waves`: the core has a half of the search (`victris_gpusearch::joint`), and all of the settings above count for that. The
-    /// waves' tree has room for `wave_nodes` then.
-    pub core: bool,
-    pub wave_nodes: u32,
     /// `Flow::pulling`
     pub pull: f32,
-    /// today's search alone, without waves: the Neural Engine runs its network (`flow::open_beside`), from the first search on like `nodes`
+    /// the Neural Engine runs its network (`flow::open_beside`), from the first search on like `nodes`
     pub engine: bool,
     /// how far the search and the Neural Engine's two threads leave the fast cores to the machine's other bots
     pub spare: rank::Leaves,
@@ -117,7 +101,7 @@ pub struct Ways {
     pub most: u32,
     /// `Flow::weighing`
     pub weigh: u32,
-    /// today's search alone, without waves: so many whole trees side by side (`victris_gpusearch::many`), from the first search on like `nodes`, and all of the settings
+    /// so many whole trees side by side (`victris_gpusearch::many`), from the first search on like `nodes`, and all of the settings
     /// above but `most` count for each. With `engine` the last one has the Neural Engine and the others the GPU.
     pub trees: u32,
     /// `Flow::fewest`
@@ -130,22 +114,17 @@ pub struct Ways {
     pub sharing: Option<Sharing>,
 }
 
-/// A search and its tree, of any kind.
-#[allow(clippy::large_enum_variant)]
+/// A search and its tree, or several.
 enum Tree {
     Flow(Flow<Box<dyn Chip + Send>>),
     Many(Many<Box<dyn Chip + Send>>),
-    Waves(Waves<Box<dyn Sea + Send>>),
-    Joint(Joint<Box<dyn Chip + Send>, Box<dyn Sea + Send>>),
 }
-/// The same of all.
+/// The same of both.
 macro_rules! any {
     ($tree:expr, $t:ident => $what:expr) => {
         match $tree {
             Tree::Flow($t) => $what,
             Tree::Many($t) => $what,
-            Tree::Waves($t) => $what,
-            Tree::Joint($t) => $what,
         }
     };
 }
@@ -154,13 +133,6 @@ impl Tree {
         match self {
             Tree::Flow(f) => f.chip.stay_ready(),
             Tree::Many(m) => m.stay_ready(),
-            Tree::Waves(w) => w.sea.stay_ready(),
-            Tree::Joint(j) => {
-                // (it may still wait for the next move of a match that is over)
-                if j.stop().is_err() { return; }
-                j.flow.chip.stay_ready();
-                j.waves.sea.stay_ready();
-            }
         }
     }
     /// For a search that wants it like this. False: it is lost, and not of use again yet.
@@ -170,14 +142,13 @@ impl Tree {
         }
         let pulls = many::pulls(match self { Tree::Many(m) => m.trees.len(), _ => 1 }, ways.trees_apart);
         let flows = match self {
-            Tree::Flow(f) | Tree::Joint(Joint { flow: f, .. }) => std::slice::from_mut(f),
+            Tree::Flow(f) => std::slice::from_mut(f),
             Tree::Many(m) => &mut m.trees,
-            Tree::Waves(_) => &mut [],
         };
         for (f, pull) in flows.iter_mut().zip(pulls) {
-            f.least = if ways.core { 0.0 } else { ways.least };
+            f.least = ways.least;
             f.fewest = ways.fewest;
-            f.ahead_of(if ways.core { 0 } else { ways.ahead });
+            f.ahead_of(ways.ahead);
             f.under_way(ways.waiting);
             f.together(ways.together, ways.heavy);
             f.joining(ways.join);
@@ -194,11 +165,9 @@ impl Tree {
         any!(self, t => t.sound())
     }
     fn sharing(&mut self, how: Option<Sharing>) {
-        // (a search in waves goes by the machine's router alone, `victris_gpusearch::share`)
         match self {
             Tree::Flow(f) => f.sharing = how,
             Tree::Many(m) => m.trees.iter_mut().for_each(|f| f.sharing = how),
-            _ => {}
         }
     }
     /// The next `advance_to` is for a move that has to end by then.
@@ -206,32 +175,25 @@ impl Tree {
         match self {
             Tree::Flow(f) => f.due(by),
             Tree::Many(m) => m.due(by),
-            _ => {}
         }
     }
-    /// Whether it can send lines through given pairs of the root's turns.
-    fn has_pairs(&self) -> bool { matches!(self, Tree::Flow(_) | Tree::Many(_)) }
     fn pair(&mut self, i: usize, j: usize) -> (f32, u32) {
         match self {
             Tree::Flow(f) => f.pair(i, j),
             Tree::Many(m) => m.pair(i, j),
-            _ => (0.0, 0),
         }
     }
     fn fill_pairs(&mut self, pairs: &[(usize, usize)], floor: u32, lines: u32, until: Option<Instant>, out: usize) -> Result<u32, Lost> {
         match self {
             Tree::Flow(f) => f.fill_pairs(pairs, floor, lines, until, out),
             Tree::Many(m) => m.fill_pairs(pairs, floor, lines, until, out),
-            _ => Ok(0),
         }
     }
-    /// batches or waves so far, and those handed over while it held back
+    /// batches so far, and those handed over while it held back
     fn did(&self) -> (u64, u64) {
         match self {
             Tree::Flow(f) => (f.batches as u64, f.held as u64),
             Tree::Many(m) => (m.batches, m.held),
-            Tree::Waves(w) => (w.waves, 0),
-            Tree::Joint(j) => (j.batches + j.waves.waves, 0),
         }
     }
     fn plant_by(&mut self, map: usize, s: &State, cfg: &PvConfig, by: Option<Instant>) -> Result<(), Not> {
@@ -247,8 +209,6 @@ impl Tree {
         match self {
             Tree::Flow(f) => f.run(lines, until, out, Some(lead)),
             Tree::Many(m) => m.run(lines, until, out, lead),
-            Tree::Waves(w) => w.run(lines, until, out, Some(lead)),
-            Tree::Joint(j) => j.run(lines, until, out, lead),
         }
     }
     fn ponder(&mut self, me: usize, ours: &RawTurn, lines: u32, until: Option<Instant>, out: usize) -> Result<Option<u32>, Lost> {
@@ -342,38 +302,14 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             _ => eprintln!("gpu search: {} is not a network of a map this release knows", path.display()),
         }
     }
-    let how = FlowHow { most: MOST, join: ways.join, known: ways.known, armed: ways.armed, own: if ways.core { victris_gpusearch::joint::OWN } else { 0 }, ..FlowHow::with_room(ways.nodes) };
+    let how = FlowHow { most: MOST, join: ways.join, known: ways.known, armed: ways.armed, ..FlowHow::with_room(ways.nodes) };
     let parts = maps.iter().map(|(net, e)| Ok((*net, Tables::new(e, true)?))).collect::<Result<Vec<_>, String>>()?;
-    // (a wave needs room for all its lines, whatever they come to)
-    let known = if ways.known == 0 { 1 << 20 } else { ways.known.max(1 << 17) };
-    let wide = WaveHow { width: ways.waves.clamp(1, wave::WIDEST as u32), ring: known, known, both: ways.both, share: ways.share, ..WaveHow::with_room(if ways.core { ways.wave_nodes } else { ways.nodes }.max(100_000)) };
-    // (with both halves the Neural Engine has the core's boards, and the waves' only with 3)
-    let nine = ways.waves > 0 && ways.core && ways.beside > 1;
-    let beside = if nine { if ways.beside > 2 { 2 } else { 0 } } else { ways.beside };
     let mut stores = Vec::new();
     for _ in 0..STORES.load(Relaxed).max(1) {
         let parts = parts.clone();
-        let sea = if ways.waves > 0 {
-            let sea: Box<dyn Sea + Send> = if STAND_IN.load(Relaxed) {
-                let mut slow = wave::Slow::new(parts.clone(), &wide);
-                slow.silent = Some(&SILENT);
-                slow.engine = (beside > 1).then_some((1, 3));
-                Box::new(slow)
-            } else {
-                wave::open(parts.clone(), &wide, beside, dir.as_ref())?
-            };
-            let waves = Waves::new(sea, &wide);
-            if !ways.core {
-                stores.push(Mutex::new(Store { tree: Tree::Waves(waves), stamp: 0, spent: 0 }));
-                continue;
-            }
-            Some(waves)
-        } else {
-            None
-        };
         // (`engine`: with the Neural Engine)
         let chip = |engine: bool| -> Result<Box<dyn Chip + Send>, String> {
-            let alone = ways.cores > 0 && (nine || engine);
+            let alone = ways.cores > 0 && engine;
             let parts = parts.clone();
             Ok(if STAND_IN.load(Relaxed) && alone {
                 let nets = Nets::new(parts.iter().map(|p| p.0), 128);
@@ -383,7 +319,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
                 slow.silent = Some(&SILENT);
                 slow.early = engine;
                 Box::new(slow)
-            } else if nine || engine {
+            } else if engine {
                 let by_cores = if alone { cores::open(parts.clone(), &how, dir.as_ref(), ways.cores as usize, ways.cores_spare, &SILENT) } else { Err(String::new()) };
                 match by_cores {
                     Ok(c) => {
@@ -400,8 +336,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
                 open(parts, &how, BATCH, ways.side, &SILENT)?
             })
         };
-        let engine = ways.engine && ways.waves == 0;
-        let trees = if ways.waves > 0 { 1 } else { ways.trees.max(1) as usize };
+        let (engine, trees) = (ways.engine, ways.trees.max(1) as usize);
         let tree = if trees > 1 {
             // (with the Neural Engine for the last one)
             let flows = (0..trees).map(|k| Ok(Flow::new(chip(engine && k + 1 == trees)?, &how))).collect::<Result<Vec<_>, String>>()?;
@@ -410,11 +345,7 @@ fn open_all(dir: &str, ways: Ways) -> Result<Folder, String> {
             many.telling((ways.trees_tell > 0).then(|| TopsHow { times: ways.trees_tell, ..TopsHow::default() }));
             Tree::Many(many)
         } else {
-            let flow = Flow::new(chip(engine)?, &how);
-            match sea {
-                Some(waves) => Tree::Joint(Joint::new(flow, waves, JointHow { out: if nine { 4 } else { 2 }, ..JointHow::default() })),
-                None => Tree::Flow(flow),
-            }
+            Tree::Flow(Flow::new(chip(engine)?, &how))
         };
         stores.push(Mutex::new(Store { tree, stamp: 0, spent: 0 }));
     }
@@ -558,13 +489,12 @@ impl Seat {
     /// Searches `s`: `lines` lines, or until `until`. `from`: the root of the kept tree, which goes on
     /// from there when the game went into it. `begins`: a fighter, and who is told that fighter's turns with the lines they have already
     /// before the first new one. With `Nothing` the search without the setting is next.
-    /// `net`: the network for the processor, for `PvConfig::odds`. `mix`: a share of it all goes to the final choice, in a tree that can (`Tree::has_pairs`).
+    /// `net`: the network for the processor, for `PvConfig::odds`. `mix`: a share of it all goes to the final choice.
     #[allow(clippy::too_many_arguments)]
     pub fn search(&mut self, e: &Engine, net: Option<&PvNet>, s: &State, cfg: &PvConfig, from: Option<&State>, lines: u32, until: Option<Instant>, begins: Option<(usize, &dyn Fn(&[(RawTurn, u32, f32)]))>, mix: Option<Mix>) -> Result<Found, Nothing> {
         let _spare = rank::spare_until(self.spare, until);
         if std::mem::take(&mut self.fresh) { self.store.spent = 0; }
         let all = self.within(lines).max(1);
-        let mix = mix.filter(|_| self.store.tree.has_pairs());
         let pairs = match mix { None => 0, Some(_) if all == u32::MAX => u32::MAX, Some(m) => (all as f64 * m.share).round() as u32 };
         let lines = if all == u32::MAX { all } else { all.saturating_sub(pairs).max(1) };
         let stop = until.zip(mix).map(|(u, m)| u - m.back).or(until);

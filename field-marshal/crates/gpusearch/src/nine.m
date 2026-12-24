@@ -1,13 +1,8 @@
-// The Neural Engine's part of the search in waves (ocean.rs, wave.h). Part of shim.m.
+// The Neural Engine's part of the search (gpu.rs). Part of shim.m.
 //
-// It has a queue of its own: places of `views` boards each, in memory that both chips see. The GPU writes the inputs of a wave's
-// boards into the places the wave was given, as its last word but the network; when the wave is over a thread here has the Neural
-// Engine read them, one place after another; a later wave takes the answers in. Nobody waits for anybody: the core looks at
-// `gm_nine_state` when it hands a wave over, and gives it the places that are done and the ones that are free. While the core only
-// waits for the GPU it takes places out of the same queue (`gm_nine_take`) and works them out itself (corenet.c).
-//
-// The core's own batches (gpu.rs) can have a queue like it (`gm_split`): the GPU has a batch in two parts, and the Neural Engine runs
-// the network between them.
+// It has places of `views` boards each, in memory that both chips see. The GPU has a batch in two parts and the Neural Engine runs the
+// network between them: the first part writes the boards' inputs into such a place, a thread here has the Neural Engine read them once
+// the GPU is done with that, and the second part takes the answers from there (`gm_split`, `gm_early`).
 #import <CoreML/CoreML.h>
 #import <CoreVideo/CoreVideo.h>
 
@@ -23,7 +18,6 @@
     uint32_t row[2];                              // half floats from one board to the next, in and out
     id<MLFeatureProvider> in[NINE_MOST];
     MLPredictionOptions* o[NINE_MOST];
-    const volatile uint32_t* filled;              // boards in each place, by the GPU's count
     _Atomic int state[NINE_MOST];
     // the tasks: `boards` boards from place `place` on, once the GPU has said `value` in `said`; then `next`, if there is one, is told `value` too
     struct { int map, place; uint64_t value; unsigned round; const volatile uint32_t* boards; } line[NINE_LINE];
@@ -98,14 +92,13 @@ static id<MTLBuffer> nine_shared(id<MTLDevice> dev, CVPixelBufferRef b) {
     return [dev newBufferWithBytesNoCopy:at length:(len + page - 1) / page * page options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked deallocator:nil];
 }
 // `paths`: a compiled model for each of the maps `gs`, with one input `x` (views x in) and one output `out` (views x out) in half
-// floats. Without `threads` the Neural Engine is left alone, and `paths` may be NULL. `filled`: where the GPU counts the boards of
-// each place. NULL when something is not to be had; the reason is on stderr.
-void* gm_nine(void** gs, const char** paths, int maps, int in, int out, int views, int places, int threads, const uint32_t* filled) {
+// floats. Without `threads` the Neural Engine is left alone, and `paths` may be NULL. NULL when
+// something is not to be had; the reason is on stderr.
+void* gm_nine(void** gs, const char** paths, int maps, int in, int out, int views, int places, int threads) {
     @autoreleasepool {
         Nine* a = [Nine new];
         a->places = places < NINE_MOST ? places : NINE_MOST;
         a->views = views;
-        a->filled = filled;
         a->models = [NSMutableArray new];
         pthread_mutex_init(&a->lock, NULL);
         a->some = dispatch_semaphore_create(0);
@@ -177,11 +170,6 @@ static void nine_ask(Nine* a, int map, int place, const volatile uint32_t* board
     pthread_mutex_unlock(&a->lock);
     dispatch_semaphore_signal(a->some);
 }
-// The place is to be read once the wave that `p` handed over last, with event `at`, is over.
-void gm_nine_put(void* q, void* p, int map, int at, int place) {
-    Search* g = (__bridge Search*)p;
-    nine_ask((__bridge Nine*)q, map, place, &((__bridge Nine*)q)->filled[place], g->events[at], g->sent[at], nil);
-}
 // A batch of the core's, in place `place` of the GPU's: its first `half` steps on the GPU, then the Neural Engine reads the `boards`
 // boards (as the GPU has counted them by then) from its place `from` on, then the GPU does the other steps. Several may be out: a
 // batch's second part waits for the Neural Engine alone, and the next batch's first part for nothing.
@@ -230,26 +218,6 @@ void gm_early(void* p, const Cmd* last, int each, const int* of, int many, const
         if (n > 0) nine_ask((__bridge Nine*)q, map, from, boards, g->asked[place], g->halves[place], nil);
     }
 }
-// For the core: the place that waits longest, if its wave is over; whoever takes it says `gm_nine_done`. -1: none does. `map`, `n`: whose
-// network, and the boards in it.
-int gm_nine_take(void* q, int* map, int* n) {
-    Nine* a = (__bridge Nine*)q;
-    if (dispatch_semaphore_wait(a->some, DISPATCH_TIME_NOW) != 0) return -1;
-    int place = -1;
-    pthread_mutex_lock(&a->lock);
-    unsigned k = a->tail % NINE_LINE;
-    if (a->said[k].signaledValue >= a->line[k].value) {
-        a->tail++;
-        a->said[k] = nil;
-        place = a->line[k].place;
-        *map = a->line[k].map;
-        *n = (int)*a->line[k].boards;
-    }
-    pthread_mutex_unlock(&a->lock);
-    if (place < 0) dispatch_semaphore_signal(a->some);
-    return place;
-}
-void gm_nine_done(void* q, int place) { atomic_store(&((__bridge Nine*)q)->state[place], NINE_DONE); }
 // the same memory as `gm_nine_at`, for the core
 void* gm_nine_ptr(void* q, int place, int side) { return CVPixelBufferGetBaseAddress(side ? ((__bridge Nine*)q)->yb[place] : ((__bridge Nine*)q)->xb[place]); }
 // 0: the place is free, 1: it is with the Neural Engine, 2: its answers are there. -1: the Neural Engine failed.
@@ -257,8 +225,7 @@ int gm_nine_state(void* q, int place) {
     Nine* a = (__bridge Nine*)q;
     return atomic_load(&a->broken) ? -1 : atomic_load(&a->state[place]);
 }
-void gm_nine_free(void* q, int place) { atomic_store(&((__bridge Nine*)q)->state[place], NINE_FREE); }
-// After a loss, with no wave out: nothing that was asked for is wanted. 1 once the Neural Engine has let go of all of it.
+// After a loss, with no batch out: nothing that was asked for is wanted. 1 once the Neural Engine has let go of all of it.
 int gm_nine_drop(void* q) {
     Nine* a = (__bridge Nine*)q;
     atomic_fetch_add(&a->round, 1);

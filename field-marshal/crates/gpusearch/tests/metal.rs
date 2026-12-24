@@ -8,7 +8,7 @@ use victris_engine::pvnet::{Inputs, Pass, PvNet, CLASSES, IN_SOON};
 use victris_engine::pvsearch::PvConfig;
 use victris_engine::state::Since;
 use victris_engine::{Engine, RawTurn};
-use victris_gpusearch::flow::{open, open_beside, Chip, Flow, FlowHow, Lost};
+use victris_gpusearch::flow::{first_shares, open, open_beside, Chip, Flow, FlowHow, Lost, SLOTS};
 use victris_gpusearch::tree::{adds_up, adds_up_joined, list, once, NONE};
 use victris_gpusearch::{cpu, Tables, CAPIN, LISTS, OUT};
 
@@ -25,6 +25,28 @@ fn the_gpu_works_positions_out_as_the_processor_does() {
         println!("the Neural Engine runs the network:");
         check(true, Some(models.as_ref()));
     }
+}
+
+/// Every answer has the shares that its lists of turns begin with, to the last digit but one: all that the core's loop reads of most lists.
+#[test]
+fn the_answers_have_the_first_shares() {
+    let (e, how) = (Engine::shipped("columns-21"), FlowHow::with_room(20_000));
+    let dir = std::env::var("GPUSEARCH_NETS").unwrap_or(format!("{}/../../models/pv", env!("CARGO_MANIFEST_DIR")));
+    let net = PvNet::load(std::path::Path::new(&format!("{dir}/columns-21.json"))).unwrap().widened();
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    let mut f = match open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, false, &NEVER) {
+        Ok(chip) => Flow::new(chip, &how),
+        Err(why) => return println!("nothing to check on this machine: {why}"),
+    };
+    // (one tree on a new chip, so that every answer in its places is about a list that is still there)
+    f.plant(0, &e.new_match(5), &PvConfig::default()).unwrap();
+    f.run(6_000, None, 3, None).unwrap();
+    let got: Vec<_> = (0..SLOTS).flat_map(|slot| f.chip.answers(slot).1.to_vec()).filter(|g| g.result == 0 && g.len[0] > 0).collect();
+    let acts = f.chip.tree().2;
+    for g in &got {
+        for (a, b) in g.first.as_flattened().iter().zip(first_shares(g, acts).as_flattened()) { assert!(a.abs_diff(*b) <= 1, "{g:?}: {a:x} and {b:x}"); }
+    }
+    assert!(got.len() > 256, "{} answers", got.len());
 }
 
 fn check(side: bool, models: Option<&std::path::Path>) {
