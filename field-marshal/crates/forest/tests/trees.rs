@@ -3,7 +3,7 @@
 //! in 4096ths, and of two turns as good as each other the other one is taken then. The yardstick is `lines` itself with every weight of the network off by up to
 //! a part in two thousand, which is what half precision does to a number.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use victris_engine::pvnet::{turns_full, PvNet};
 use victris_engine::pvsearch::{aims_of, lead_turns, widen, Act, Onward, PvConfig, Rng};
 use victris_engine::state::Since;
@@ -35,6 +35,14 @@ fn config(map: &str) -> PvConfig {
 fn forest(e: &Engine, cfg: &PvConfig, most: usize, lines: usize) -> Arc<Forest> {
     let how = How { store: 1 << 28, trees: 64, streams: 2, lines, most, ring: 1 << 16, ..How::default() };
     if nets().is_some() { open(how, e, cfg.c, cfg.fpu, cfg.even).unwrap() } else { alone(how, Tables::new(e, true).unwrap(), cfg.c, cfg.fpu, cfg.even) }
+}
+
+/// On a Mac one test at a time: each has a store and networks of its own on the chip, and all eight together take more memory than a Mac that also does other
+/// work has to spare. (On the processor they are small.)
+fn one_at_a_time() -> Option<MutexGuard<'static, ()>> {
+    static CHIP: Mutex<()> = Mutex::new(());
+    // (a test that failed leaves nothing behind that the next one could trip over)
+    nets().map(|_| CHIP.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Both fighters' turns with their lines.
@@ -125,6 +133,7 @@ fn positions(e: &Engine, games: std::ops::Range<i64>, every: usize) -> Vec<State
 
 /// The same lines as `lines`: from a new tree, and from the one that the next tick goes on with.
 fn the_same_lines(map: &str) {
+    let _one = one_at_a_time();
     let (e, net, cfg, lines) = (Engine::shipped(map), net_of(map), config(map), 900);
     let near = nearly(&net);
     let f = forest(&e, &cfg, 1, 256);
@@ -171,6 +180,7 @@ fn the_same_lines_as_the_live_search_on_arena() { the_same_lines("arena-21"); }
 /// Lines asked for by pairs of the root's turns, for the mixed final move: each pair gets as many as it is to have and no more, and brings what it does in `lines`,
 /// as nearly as the yardstick.
 fn pairs_get_their_lines(map: &str) {
+    let _one = one_at_a_time();
     let (e, net, cfg, lines) = (Engine::shipped(map), net_of(map), config(map), 900);
     let near = nearly(&net);
     let f = forest(&e, &cfg, 8, 256);
@@ -234,6 +244,7 @@ fn pairs_get_their_lines_on_arena() { pairs_get_their_lines("arena-21"); }
 /// Trees of several networks at once, in the same waves: each search and each reading is, to the last bit, what it is with nothing else under way.
 #[test]
 fn networks_side_by_side() {
+    let _one = one_at_a_time();
     let map = "pillars-21";
     let (e, cfg, lines) = (Engine::shipped(map), PvConfig { lead_at: 0, ..config(map) }, 900);
     let mut rng = Rng::new(11);
@@ -289,6 +300,7 @@ fn swapped(s: &State) -> State {
 /// are the exact opposite, and every turn gets the same lines. (Without shots ahead: each fighter draws the other's ways by chance, and not the same ones.)
 #[test]
 fn no_side_is_favored() {
+    let _one = one_at_a_time();
     for map in ["arena-21", "columns-21", "pillars-21"] {
         let (e, net, cfg) = (Engine::shipped(map), net_of(map), PvConfig { lead_at: 0, ..config(map) });
         for most in [1, 8] {
