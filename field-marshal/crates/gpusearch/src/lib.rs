@@ -33,7 +33,8 @@ pub const AREAS: usize = 2;
 pub const PADS: usize = 4;
 pub const ATK: usize = 3;
 pub const SWT: usize = 6;
-pub const REACH: i32 = 30;
+/// Directions up to this many tiles off a side are in the tables. `REACHN` in `gs.h`.
+pub const REACH: i32 = 31;
 pub const DIRW: usize = 64;
 pub const DIR_EXTRA: usize = DIRW * DIRW;
 /// directions beyond the table's own, for shots already in the air: eight, each in its four mirrored forms

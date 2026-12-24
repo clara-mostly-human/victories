@@ -1,6 +1,7 @@
 //! The kernels' functions as C++ against the engine: every position after a turn, every input of the
 //! network and every list of turns, over whole games of drawn turns on each map.
 
+use victris_engine::geom::{chebyshev, DIR_VEC, P};
 use victris_engine::pvnet::{class_of, encode, turns_full, Inputs, Pass, PvNet, CLASSES, DODGE, IN, INTO};
 use victris_engine::pvsearch::{feet, ways_past, Rng};
 use victris_engine::state::Projectile;
@@ -197,6 +198,59 @@ fn shots_as_the_engine(map: &str) {
     }
     println!("{map}: {ticks} ticks of made-up shots, {bounces} thrown back by a wall");
     assert!(bounces > 10_000);
+}
+
+/// A shot ahead of the other fighter that gets there off a wall aims at a point up to 30 tiles off the tile that the step leads to (`pvsearch`, `shot_aim_off_wall`).
+/// Where the other steps onto the same tile, both stay where they are, and the point may be 31 tiles off: the kernels have to know that direction too.
+#[test]
+fn a_stopped_step_shoots_as_in_the_engine() {
+    for map in ["arena-21", "columns-21", "pillars-21"] {
+        let e = Engine::shipped(map);
+        let mut t = Tables::new(&e, true).unwrap();
+        let (mut s, gun, mut far) = (e.new_match(1), t.rules.kind_of[0] as u8, 0);
+        let floor: Vec<_> = e.map.floor_tiles().collect();
+        let from_to = |to: P, way: usize| Some([0, 1].map(|x| to[x] - DIR_VEC[way][x])).filter(|p| !e.map.is_wall(*p) && !e.map.step_blocked(*p, way as u8));
+        for (i, (to, at)) in floor.iter().flat_map(|a| floor.iter().map(move |b| (*a, *b))).enumerate() {
+            // (one in 29 of them, the same every time)
+            let Some(aim) = (i % 29 == 0).then(|| e.map.shot_aim_off_wall(to, at, t.rules.aspeed[gun as usize])).flatten().filter(|a| chebyshev(*a, to) == 30) else { continue };
+            for way in 0..8 {
+                // the step comes from the far side of the aim, and the other from anywhere else
+                let Some(own) = from_to(to, way).filter(|p| chebyshev(*p, aim) == 31) else { continue };
+                let Some((back, other)) = (0..8).filter(|b| *b != way).find_map(|b| Some((b, from_to(to, b)?))) else { continue };
+                (s.fighters[0].pos, s.fighters[1].pos) = (own, other);
+                let pair = [RawTurn::step(way as u8).with_attack(gun, aim), RawTurn::step(back as u8)];
+                let (from, mut next) = (t.pack(&s).unwrap(), s);
+                e.step(&mut next, &pair);
+                let got = cpu::step(&t, &[from], &[pair.map(|t| t.pack().unwrap())])[0];
+                if let Err(why) = t.same(&got, &next) {
+                    panic!("{map}: {why}\n fighters on {own:?} and {other:?}, turns {pair:?}");
+                }
+                assert_eq!(t.pack(&next).unwrap(), got, "{map}: packed otherwise");
+                far += next.projectiles().iter().any(|p| chebyshev(p.origin, p.target) == 31) as usize;
+            }
+        }
+        println!("{map}: {far} shots 31 tiles off");
+        assert!(far > 1000, "{map}: only {far} shots 31 tiles off");
+    }
+}
+
+/// The M4 and M5 compile a whole number's `/` and `%` by a constant that is no power of two wrong (Metal, macOS 26), so the kernels count along instead.
+#[test]
+fn no_kernel_divides_a_whole_number_by_such_a_constant() {
+    let mut bad = Vec::new();
+    for (file, text) in [("gs.h", include_str!("../src/gs.h")), ("net.metal", include_str!("../src/net.metal")), ("lists.metal", include_str!("../src/lists.metal")), ("tree.h", include_str!("../src/tree.h")), ("flow.metal", include_str!("../src/flow.metal"))] {
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap();
+            for (at, _) in code.match_indices(['/', '%']) {
+                let number = code[at + 1..].trim_start_matches(['=', ' ']);
+                let digits = number.len() - number.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                // (`2.0f` is no whole number)
+                if number[digits..].starts_with('.') { continue; }
+                if number[..digits].parse::<u32>().is_ok_and(|n| !n.is_power_of_two()) { bad.push(format!("{file}:{}: {}", i + 1, line.trim())); }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 #[test]
