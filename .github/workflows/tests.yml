@@ -53,16 +53,17 @@ jobs:
       - name: Test
         run: cargo test --locked ${{ matrix.packages }} --lib --test '*' --no-fail-fast
 
-  # GitHub has too few Macs at times, and gives a job up that has waited for one for 15 minutes. It asks again then, twice.
+  # GitHub has too few Macs at times, and gives a job up that has waited for one for 15 minutes: it is "abandoned" then (its page says cancelled). So ask
+  # again, twice. A run that a newer push has cancelled asks for none.
   mac:
     uses: ./.github/workflows/mac.yml
   mac_again:
     needs: mac
-    if: ${{ !cancelled() && needs.mac.result == 'cancelled' }}
+    if: ${{ !cancelled() && needs.mac.result == 'abandoned' }}
     uses: ./.github/workflows/mac.yml
   mac_once_more:
     needs: mac_again
-    if: ${{ !cancelled() && needs.mac_again.result == 'cancelled' }}
+    if: ${{ !cancelled() && needs.mac_again.result == 'abandoned' }}
     uses: ./.github/workflows/mac.yml
 
   green:
