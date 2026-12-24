@@ -1,5 +1,5 @@
 {
   "name": "design-check",
   "version": "1.0.0",
-  "description": "Every 15 steps Claude has to show, in Mike's own words, that it is still building Mike's design. If it isn't, work stops until Mike approves."
+  "description": "Every 15 steps, reminds Claude of Mike's design and asks whether it is still building that."
 }
