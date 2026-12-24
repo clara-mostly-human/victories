@@ -5,7 +5,7 @@ use serde_json::Value;
 use victris_engine::events::visible_events;
 use victris_engine::map::PadKind;
 use victris_engine::observe::View;
-use victris_engine::turn::{DirIn, RawTurn};
+use victris_engine::turn::{AttackIn, DirIn, RawTurn, TargetIn};
 use victris_engine::{Engine, State};
 
 const N: u8 = 0;
@@ -150,4 +150,35 @@ fn a_shot_heard_but_not_seen_flies_on() {
         assert!(s.fighters[1].hp < e.rules.max_hp, "the shot is to hit");
         assert_eq!(found[2] == Sync::Mismatch, !heard);
     }
+}
+
+#[test]
+fn a_shot_that_met_a_wall_tells_where_it_was_fired() {
+    // songbird's step to [9, 12] with a shot past the corner at [7, 10], foot-soldier's loss of Dec 23 on columns at tick 498:
+    // the shot came into view when it had turned at that wall, and the bot still put the other a tile or two away
+    let e = Engine::shipped("columns-21");
+    let mut t = Tracker::for_engine(e.clone(), 0, 1);
+    t.shot_origin = true;
+    let mut s = e.new_match(1);
+    s.tick = 30;
+    (s.fighters[0].pos, s.fighters[1].pos) = ([11, 9], [10, 12]);
+    let stay = RawTurn::IDLE;
+    let gun = e.rules.attack_index("ranged").unwrap();
+    let shot = RawTurn { mv: DirIn::Dir(6), attack: AttackIn::Named { attack: gun, target: TargetIn::Tile([5, 7]) }, ..stay };
+    let (mut events, mut last) = (Vec::new(), None);
+    for turns in [[RawTurn { mv: DirIn::Dir(7), ..stay }, stay], [stay, shot], [stay; 2]] {
+        let view = View::from_state(&e, &s, 0);
+        let told: Vec<Value> = visible_events(&e, &s, 0, &events).iter().map(|v| v.to_json(&e)).collect();
+        t.observe(&view, &told, last);
+        assert_eq!(view.enemy.is_some(), s.tick == 30, "tick {}", s.tick);
+        if s.tick == 32 {
+            assert_eq!((view.projectiles[0].origin, view.projectiles[0].bounces_left), ([8, 10], 0));
+            let open: Vec<_> = (0..e.map.w * e.map.h).filter(|i| t.possible[*i as usize]).map(|i| [i % e.map.w, i / e.map.w]).collect();
+            assert_eq!(open, [[9, 12]]);
+            assert_eq!(t.belief.unwrap().fighters[1].pos, [9, 12]);
+        }
+        last = Some(turns[0]);
+        e.step_events(&mut s, &turns, &mut events);
+    }
+    assert_eq!(s.tick, 33);
 }

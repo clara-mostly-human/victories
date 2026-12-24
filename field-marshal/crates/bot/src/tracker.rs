@@ -14,12 +14,14 @@
 
 use serde_json::{json, Value};
 use victris_engine::geom::{add, chebyshev, DIR_VEC, P};
-use victris_engine::observe::{as_tile, can_see, View};
+use victris_engine::observe::{as_tile, can_see, ProjectileView, View};
 use victris_engine::rules::AttackKind;
 use victris_engine::state::{Area, FState, Pad, Projectile, Since, State, EMPTY_AREA, EMPTY_PROJECTILE, MAX_AREAS, MAX_PROJECTILES, NO_BUFF};
 use victris_engine::step::UNLIMITED_TRAVEL;
-use victris_engine::turn::RawTurn;
+use victris_engine::turn::{AttackIn, RawTurn, TargetIn};
 use victris_engine::{shipped, Engine, MapData, Rules};
+
+use crate::policy::Playbook;
 
 /// How one observation fitted the tracker's prediction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,6 +239,44 @@ pub fn engine_from_hello(hello: &Value) -> Result<(Engine, bool), String> {
     Ok((Engine::new(rules, map)?, known))
 }
 
+/// How long ago a shot that has met a wall is looked for at most (`fired_from`): longer than one flies.
+const TURNED_TICKS: i32 = 24;
+
+/// The tiles from which a shot that has met a wall can have been fired, each with the ticks since (1: in the
+/// tick just played), at most `most`: after a wall a shot names the tile it turned at, but fired from any of
+/// these it is, by the rules, just where this one is now.
+fn fired_from(e: &Engine, me: P, shot: &ProjectileView, most: i32) -> Vec<(P, i32)> {
+    let d = [shot.target[0] - shot.origin[0], shot.target[1] - shot.origin[1]];
+    let long = d[0].abs().max(d[1].abs());
+    let mut found = Vec::new();
+    if long == 0 {
+        return found;
+    }
+    for flip in [[-1, 1], [1, -1], [-1, -1]] {
+        let way = [flip[0] * d[0], flip[1] * d[1]];
+        for from in e.map.floor_tiles() {
+            // (only tiles whose line passes by the tile it turned at, not further off than it can have flown)
+            let to = [shot.origin[0] - from[0], shot.origin[1] - from[1]];
+            let off = (to[0] * way[1] - to[1] * way[0]).abs();
+            if from == me || off > 2 * long || to[0] * way[0] + to[1] * way[1] < 0 || chebyshev(from, shot.origin) > shot.speed * most {
+                continue;
+            }
+            let mut s = e.new_match(1);
+            (s.tick, s.fighters[0].pos, s.fighters[1].pos) = (1, from, me);
+            let turn = RawTurn { attack: AttackIn::Named { attack: shot.attack, target: TargetIn::Tile([from[0] + way[0], from[1] + way[1]]) }, ..RawTurn::IDLE };
+            e.step(&mut s, &[turn, RawTurn::IDLE]);
+            for age in 1..=most {
+                let Some(q) = s.projectiles().iter().find(|q| q.owner == 0) else { break };
+                if (q.origin, q.target, q.exact_pos, q.bounces_left) == (shot.origin, shot.target, shot.exact_pos, shot.bounces_left) {
+                    found.push((from, age));
+                }
+                e.step(&mut s, &[RawTurn::IDLE; 2]);
+            }
+        }
+    }
+    found
+}
+
 /// `VICTRIS_SHOT_FIX` in the environment turns `Tracker::shot_origin` on for every tracker.
 fn shot_fix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -281,6 +321,16 @@ impl Tracker {
             wire_worst_ms: std::cell::Cell::new(0),
             net_cap_ms: std::cell::Cell::new(0),
         })
+    }
+
+    /// The tracker a match with this playbook has (its settings for the map: `Playbook::on_map`).
+    pub fn with(mut self, pb: &Playbook) -> Tracker {
+        self.shot_origin |= pb.track_shot_origin;
+        self.heard_shot = pb.track_heard_shot;
+        self.unseen_deeds = pb.track_unseen;
+        self.healing = pb.track_healing;
+        self.dark = crate::dark::begin(pb, &self.engine);
+        self
     }
 
     /// A tracker for a match run in-process (the arena), where the engine is already built.
@@ -1071,6 +1121,9 @@ impl Tracker {
         // A shot of the opponent's new in view (and not bounced yet) says where it was fired
         // from and, by how far it has flown, when.
         let mut fired: Option<(P, i32)> = None;
+        // One that has met a wall names the tile it turned at instead: then the tiles from which
+        // the same shot can have come, each with the ticks since.
+        let mut turned: Vec<(P, i32)> = Vec::new();
         let full = self.engine.rules.attacks.iter().find_map(|a| match a.kind {
             AttackKind::Projectile { bounces, .. } => Some(bounces),
             _ => None,
@@ -1080,7 +1133,24 @@ impl Tracker {
                 continue;
             }
             self.shots_seen.push(p.id);
-            if p.bounces_left != full || p.speed <= 0 {
+            if p.speed <= 0 {
+                continue;
+            }
+            let hidden_for = self.enemy_last_seen.map(|(t, _)| view.tick - t).unwrap_or(i32::MAX);
+            if p.bounces_left != full {
+                if self.shot_origin {
+                    // the gun as we know it: a shot since the last one we know of would have needed it loaded
+                    let cooldown = self.engine.rules.attacks[p.attack as usize].cooldown;
+                    let left = s.fighters[1 - me].cd_attack[p.attack as usize];
+                    let mut from = fired_from(&self.engine, view.me.pos, p, TURNED_TICKS);
+                    from.retain(|f| left <= 0 || f.1 == cooldown - left || f.1 >= 2 * cooldown - left);
+                    // (one that it can have fired while we still saw it says nothing of where it is now)
+                    let dash = self.engine.rules.dash_distance.max(1);
+                    let seen = self.enemy_last_seen.is_some_and(|(_, at)| from.iter().any(|f| f.1 > hidden_for && chebyshev(f.0, at) < f.1 - hidden_for + dash));
+                    if turned.is_empty() && !seen {
+                        turned = from;
+                    }
+                }
                 continue;
             }
             let dx = (p.target[0] - p.origin[0]).abs();
@@ -1089,7 +1159,6 @@ impl Tracker {
             let traveled = (p.exact_pos[axis] - p.origin[axis] * 1000).abs();
             // ticks played since the start of the tick it was fired on
             let age = ((traveled + p.speed * 1000 - 1) / (p.speed * 1000)).max(1);
-            let hidden_for = self.enemy_last_seen.map(|(t, _)| view.tick - t).unwrap_or(i32::MAX);
             if age <= hidden_for && fired.map(|f| age < f.1).unwrap_or(true) {
                 fired = Some((p.origin, age));
             }
@@ -1172,6 +1241,17 @@ impl Tracker {
                     }
                     self.belief = Some(s);
                 }
+            }
+        }
+        if fired.is_none() && !turned.is_empty() {
+            // on a tile it can have reached since from one of them, by a step a tick or a dash
+            let dashed = if s.fighters[1 - me].cd_dash <= 1 { self.engine.rules.dash_distance.max(1) - 1 } else { 0 };
+            let keep: Vec<bool> = (0..n).map(|i| self.possible[i] && {
+                let p = [(i as i32) % w, (i as i32) / w];
+                turned.iter().any(|(q, age)| chebyshev(p, *q) <= if *age > 1 { age - 1 + dashed } else { 0 }) && p != view.me.pos && !can_see(&self.engine.rules, &self.engine.map, view.me.pos, p)
+            }).collect();
+            if keep.iter().any(|b| *b) {
+                self.possible = keep;
             }
         }
         // A hit of ours that ended on a hidden opponent says where it stood.

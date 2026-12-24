@@ -16,6 +16,8 @@
 //!
 //! --iters fixes the lines searched (a cloud core is slower than the Mac, so the live
 //! thinking time would search fewer). --pv points `tree_pv_dir` at another folder of networks.
+//! The settings are the map's own (`Playbook::on_map`), and the tracker's are the playbook's, as in the match. Where there is
+//! no GPU this processor stands in for it, so a playbook with `tree_pv_flow` decides by the same way as there, only slower.
 //! A tick is searched fresh unless the tick before it was asked for too: ask for a run of
 //! ticks (57,58,59) to carry the tree forward as the live bot did.
 //!
@@ -28,10 +30,23 @@ use marshal::policy::{decide, Playbook, LAST_ROOT};
 use marshal::session::turn_json;
 use marshal::tracker::Tracker;
 use serde_json::Value;
+use std::sync::atomic::Ordering::Relaxed;
 use victris_engine::observe::View;
 use victris_engine::rules::AttackKind;
 use victris_engine::turn::{AttackIn, DirIn};
 use victris_engine::RawTurn;
+
+/// What a bot that has been up for a minute has ready.
+fn begin(pb: &Playbook, map: &str) {
+    marshal::policy::ready(pb, &[map.to_string()]);
+    marshal::gpuflow::STAND_IN.store(!cfg!(target_os = "macos"), Relaxed);
+    if !pb.tree_pv_gpu_dir.is_empty() {
+        marshal::gpu::wait(&pb.tree_pv_gpu_dir);
+        if pb.tree_pv_flow {
+            marshal::gpuflow::wait(&pb.tree_pv_gpu_dir, pb.flow_ways());
+        }
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,7 +62,7 @@ fn main() {
     if let Some(dir) = opt("--pv") {
         pbv["tree_pv_dir"] = Value::from(dir);
     }
-    let pb = Playbook::from_json(pbv.get("name").and_then(Value::as_str).unwrap_or("refight"), &pbv);
+    let mut pb = Playbook::from_json(pbv.get("name").and_then(Value::as_str).unwrap_or("refight"), &pbv);
     let ticks: Vec<i64> = opt("--ticks").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
     let top: usize = opt("--top").and_then(|s| s.parse().ok()).unwrap_or(8);
     let cross: u32 = opt("--cross").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -71,7 +86,10 @@ fn main() {
         let msg = &l["msg"];
         match msg.get("type").and_then(Value::as_str) {
             Some("hello") => {
-                tracker = Some(Tracker::new(msg).expect("the hello message was not understood"));
+                let map = msg["map_name"].as_str().expect("the hello message names no map");
+                pb = pb.on_map(map);
+                begin(&pb, map);
+                tracker = Some(Tracker::new(msg).expect("the hello message was not understood").with(&pb));
                 println!("{} against {} on {}, playbook {}", msg["match_id"], msg["opponent"]["name"], msg["map_name"], pb.name);
             }
             Some("observation") => {
