@@ -1,0 +1,41 @@
+// The network (gpunet's kernels, from the live bot): 643 inputs, H1 and H2 hidden, OUT numbers. Weights in half floats, all
+// three layers in one buffer, the biases in another. NV: the most views of a batch, a multiple of 32.
+#define ACT(z) ((z) / (1.0f + abs(z)))
+#define W2 (NET_IN * H1)
+#define W3 (W2 + H1 * H2)
+#define TABLES constant GRules& rules [[buffer(0)]], device const uchar* walls [[buffer(1)]], device const uchar* blocked [[buffer(2)]], device const uchar* los [[buffer(3)]], device const ulong* near7 [[buffer(4)]], device const GSweep* sweeps [[buffer(5)]], device const GDir* dirs [[buffer(6)]], device const schar* reach [[buffer(7)]], device const schar* bounce [[buffer(8)]]
+#define WORLD World c; c.R = &rules; c.walls = walls; c.blocked = blocked; c.los = los; c.near7 = near7; c.sweeps = sweeps; c.dirs = dirs; c.reach = reach; c.bounce = bounce
+
+// first layer: only the inputs that are not zero; its result for all views in half floats
+kernel void first(device const ushort* idx [[buffer(22)]], device const float* val [[buffer(23)]], device const ushort* cnt [[buffer(24)]],
+                  device const half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], uint2 p [[thread_position_in_grid]]) {
+    int v = p.y, at = p.x * 4;
+    float4 z = float4(*(device const packed_float4*)(b + at));
+    int n = cnt[v];
+    for (int k = 0; k < n; k++) z += val[v * CAPIN + k] * float4(*(device const packed_half4*)(w + idx[v * CAPIN + k] * H1 + at));
+    *(device packed_half4*)(a1 + v * H1 + at) = packed_half4(half4(ACT(z)));
+}
+// a tile of 32 views by 32 units: a1 x w2, bias and curve in place
+kernel void second(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a1 [[buffer(27)]], device half* a2 [[buffer(28)]], uint2 g [[threadgroup_position_in_grid]]) {
+    using namespace mpp; using namespace mpp::tensor_ops;
+    constexpr auto d = matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), false, false, false);
+    matmul2d<d, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> A(a1, dextents<int32_t, 2>(H1, NV)), W(w + W2, dextents<int32_t, 2>(H2, H1)), O(a2, dextents<int32_t, 2>(H2, NV));
+    auto mA = A.slice(0, g.y * 32); auto mW = W.slice(g.x * 32, 0); auto mO = O.slice(g.x * 32, g.y * 32);
+    auto c = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mW), half>();
+    op.run(mA, mW, c);
+    for (uint16_t i = 0; i < c.get_capacity(); i++) if (c.is_valid_element(i)) { auto at = c.get_multidimensional_index(i); float z = float(c[i]) + b[H1 + g.x * 32 + at[0]]; c[i] = half(ACT(z)); }
+    c.store(mO);
+}
+kernel void third(device half* w [[buffer(25)]], device const float* b [[buffer(26)]], device half* a2 [[buffer(28)]], device float* out [[buffer(29)]], uint2 g [[threadgroup_position_in_grid]]) {
+    using namespace mpp; using namespace mpp::tensor_ops;
+    constexpr auto d = matmul2d_descriptor(32, 24, static_cast<int>(dynamic_extent), false, false, false);
+    matmul2d<d, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> A(a2, dextents<int32_t, 2>(H2, NV)), W(w + W3, dextents<int32_t, 2>(OUT, H2));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> O(out, dextents<int32_t, 2>(OUT, NV));
+    auto mA = A.slice(0, g.y * 32); auto mW = W.slice(g.x * 24, 0); auto mO = O.slice(g.x * 24, g.y * 32);
+    auto c = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mW), float>();
+    op.run(mA, mW, c);
+    for (uint16_t i = 0; i < c.get_capacity(); i++) if (c.is_valid_element(i)) { auto at = c.get_multidimensional_index(i); c[i] += b[H1 + H2 + g.x * 24 + at[0]]; }
+    c.store(mO);
+}

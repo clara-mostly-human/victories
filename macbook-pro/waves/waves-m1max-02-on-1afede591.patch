@@ -1,0 +1,739 @@
+diff --git a/field-marshal/crates/gpusearch/examples/waves.rs b/field-marshal/crates/gpusearch/examples/waves.rs
+new file mode 100644
+index 000000000..7bd3d9a49
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/examples/waves.rs
+@@ -0,0 +1,131 @@
++//! The search in waves on the GPU (`ocean`): what each step of a wave takes, and what a move gets at live speed.
++//!   waves NETS_FOLDER [MS A MOVE] [MS WAITING] [TICKS A MAP] [WIDTHS] [ROOM] [MAPS]
++//! WIDTHS: lines of a wave at most, with commas between (512,1024,2048,4096,8192). First, for every map and width, the steps, each
++//! in a hand-over of its own, at a tree of about 500,000 lines; then the moves of `game::game`, played as `speed` plays them, two
++//! waves out. WAVES_ONLY=steps or =moves in the environment: only that. WAVES_OUT=3: so many waves out.
++//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4: other settings of `WaveHow`.
++
++#[cfg(not(target_os = "macos"))]
++fn main() { println!("this needs the GPU of a Mac"); }
++
++#[cfg(target_os = "macos")]
++fn main() {
++    use std::time::{Duration, Instant};
++    use victris_engine::pvnet::PvNet;
++    use victris_engine::pvsearch::PvConfig;
++    use victris_engine::Engine;
++    use victris_gpusearch::flow::Lead;
++    use victris_gpusearch::game::game;
++    use victris_gpusearch::ocean::Ocean;
++    use victris_gpusearch::wave::{Sea, WAsk, WaveHow, Waves};
++    use victris_gpusearch::Tables;
++
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    let number = |i: usize, or: u32| a.get(i).map_or(or, |v| v.parse().expect("a number"));
++    let (think, wait, ticks, room) = (Duration::from_millis(number(1, 450) as u64), Duration::from_millis(number(2, 100) as u64), number(3, 30), number(5, 4_000_000));
++    let widths: Vec<u32> = a.get(4).map_or("512,1024,2048,4096,8192", |v| v).split(',').map(|w| w.parse().expect("a width")).collect();
++    let maps: Vec<String> = a.get(6).map_or("arena-21,columns-21,pillars-21", |v| v).split(',').map(|m| m.to_string()).collect();
++    let nets: Vec<_> = maps.iter().map(|m| PvNet::load(std::path::Path::new(&format!("{}/{m}.json", a[0]))).expect("a network for each map").widened()).collect();
++    let engines: Vec<_> = maps.iter().map(|m| Engine::shipped(m)).collect();
++    let mut how = WaveHow { width: 8192, ..WaveHow::with_room(room) };
++    for (k, v) in std::env::var("WAVES_SET").unwrap_or_default().split(',').filter_map(|w| w.split_once('=')) {
++        match k {
++            "cap" => how.cap = v.parse().unwrap(),
++            "grow" => how.grow = v.parse().unwrap(),
++            "share" => how.share = v.parse().unwrap(),
++            "first" => how.first = v.parse().unwrap(),
++            "pair_n" => how.pair_n = v.parse().unwrap(),
++            "seq" => how.seq = v.parse().unwrap(),
++            _ => panic!("no setting {k}"),
++        }
++    }
++    let only = std::env::var("WAVES_ONLY").unwrap_or_default();
++    let ahead: usize = std::env::var("WAVES_OUT").map_or(2, |v| v.parse().unwrap());
++    let sea = Ocean::open(nets.iter().zip(&engines).map(|(n, e)| (n, Tables::new(e, true).unwrap())).collect(), &how).expect("the GPU");
++    let mut w = Waves::new(sea, &how);
++    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
++    let games: Vec<_> = std::thread::scope(|t| {
++        let all: Vec<_> = engines.iter().zip(&nets).map(|(e, net)| t.spawn(move || game(e, net, cfg, ticks as usize))).collect();
++        while !all.iter().all(|g| g.is_finished()) {
++            w.sea.stay_ready();
++            std::thread::sleep(Duration::from_millis(500));
++        }
++        all.into_iter().map(|g| g.join().unwrap()).collect()
++    });
++    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0); }
++
++    if only != "moves" {
++        for (m, map) in maps.iter().enumerate() {
++            let s = &games[m][ticks as usize / 2].0;
++            let mut table: Vec<(String, Vec<f64>)> = Vec::new();
++            let mut facts: Vec<(&str, Vec<f64>)> = ["lines", "new positions", "lists made", "boards new", "boards known", "lines alone", "steps alone", "met", "capped", "stopped"].map(|n| (n, Vec::new())).into();
++            let mut wholes = Vec::new();
++            for &width in &widths {
++                w.set_width(width);
++                w.plant(m, s, &cfg).unwrap();
++                w.run(500_000, None, 2, None).unwrap();
++                // (a whole wave in one hand-over, in a flow of them)
++                w.sea.worked();
++                let (was, t0) = (w.told(), Instant::now());
++                w.run(20 * width, None, 2, None).unwrap();
++                let (t, n) = (w.told(), (w.told().waves - was.waves) as f64);
++                wholes.push([w.sea.worked() * 1e6 / n, t0.elapsed().as_secs_f64() * 1e6 / n]);
++                let ask = WAsk::new(0, width);
++                let (was, times, mut sum, mut boards) = (t, 20, Vec::new(), [0f64; 2]);
++                for _ in 0..times {
++                    let t = w.sea.time(&ask).unwrap();
++                    let f = w.sea.store().fresh;
++                    boards = [boards[0] + f.n as f64, boards[1] + f.had as f64];
++                    if sum.is_empty() { sum = t } else { sum.iter_mut().zip(t).for_each(|(s, t)| s.1 += t.1) }
++                }
++                let t = w.told();
++                assert_eq!(t.full, 0);
++                for (k, (name, v)) in sum.iter().enumerate() {
++                    if table.len() <= k { table.push((name.clone(), Vec::new())); }
++                    table[k].1.push(v * 1e6 / times as f64);
++                }
++                let d = [t.lines - was.lines, t.nodes - was.nodes, t.grown - was.grown, 0, 0, 0, t.steps - was.steps, t.met - was.met, t.capped - was.capped, t.stopped - was.stopped].map(|v| v as f64 / times as f64);
++                for (k, f) in facts.iter_mut().enumerate() { f.1.push(match k { 3 | 4 => boards[k - 3] / times as f64, 5 => t.lines_now as f64, _ => d[k] }); }
++            }
++            println!("\n{map}: microseconds of each step, a hand-over each, at a tree of 500,000 lines; waves of at most");
++            println!("{:>16}{}", "", widths.iter().map(|w| format!("{w:>9}")).collect::<String>());
++            let line = |name: &str, v: &[f64]| println!("{name:>16}{}", v.iter().map(|x| format!("{x:9.1}")).collect::<String>());
++            for (name, v) in &table { line(name, v); }
++            line("all steps", &(0..widths.len()).map(|i| table.iter().map(|t| t.1[i]).sum()).collect::<Vec<_>>());
++            line("in one hand-over", &wholes.iter().map(|w| w[0]).collect::<Vec<_>>());
++            line("wave to wave", &wholes.iter().map(|w| w[1]).collect::<Vec<_>>());
++            for (name, v) in &facts { line(name, v); }
++        }
++    }
++    if only == "steps" { return; }
++    println!();
++    for (m, map) in maps.iter().enumerate() {
++        for &width in &widths {
++            w.set_width(width);
++            // sums over the ticks: lines, lines kept, lines while waiting, tick over time, waves, tree kept, waiting, met, capped, deepest
++            let mut sum = [0f64; 10];
++            let (mut late, mut moved, mut at_work, mut fewest) = (0f64, (0, 0f64), 0f64, u32::MAX);
++            for (t, (s, pair)) in games[m].iter().enumerate() {
++                let begun = Instant::now();
++                let kept = t > 0 && w.advance_to(&engines[m], &games[m][t - 1].0, s, &cfg);
++                if kept { w.aim(s, &cfg) } else {
++                    moved = (moved.0 + w.moved.0, moved.1 + w.moved.1);
++                    w.plant(m, s, &cfg).unwrap();
++                }
++                let (had, was, idle) = (if kept { w.visits() } else { 0 }, if kept { w.told() } else { unsafe { std::mem::zeroed() } }, w.idle);
++                w.sea.worked();
++                let lines = w.run(u32::MAX, Some(begun + think), ahead, Some(&Lead { e: &engines[m], cfg: &cfg, root: s })).unwrap();
++                at_work += w.sea.worked() / ticks as f64;
++                let over = (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3;
++                (late, fewest) = (late.max(over), fewest.min(lines));
++                let (now, idle) = (w.told(), w.idle - idle);
++                let more = w.ponder(0, &pair[0], u32::MAX, Some(begun + think + wait), ahead).unwrap().unwrap_or(0);
++                for (s, v) in sum.iter_mut().zip([lines as f64, had as f64, more as f64, over, (now.waves - was.waves) as f64, kept as u8 as f64, idle, (now.met - was.met) as f64, (now.capped - was.capped) as f64, now.deep as f64]) { *s += v / ticks as f64; }
++            }
++            moved = (moved.0 + w.moved.0, moved.1 + w.moved.1);
++            println!("{map}, waves of {width}, {ticks} moves of {} ms: {:.0} new lines a move ({fewest} at least) on top of {:.0} kept (tree kept at {:.0}% of them), {:.0} more in {} ms of waiting; {:.0} waves of {:.0} lines, the GPU at work {:.0}% of the move; {:.0} met, {:.0} capped, {:.0} deep; over time by {:.1} ms on average, {:.1} at most; store moved together {} times, {:.1} ms each",
++                think.as_millis(), sum[0], sum[1], 100.0 * sum[5], sum[2], wait.as_millis(), sum[4], sum[0] / sum[4], 100.0 * at_work / think.as_secs_f64(), sum[7], sum[8], sum[9], sum[3], late, moved.0, moved.1 * 1e3 / moved.0.max(1) as f64);
++            w.moved = (0, 0.0);
++        }
++    }
++}
+diff --git a/field-marshal/crates/gpusearch/src/gather.metal b/field-marshal/crates/gpusearch/src/gather.metal
+new file mode 100644
+index 000000000..406b427db
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/src/gather.metal
+@@ -0,0 +1,164 @@
++// The store moved together on the graphics chip (`gather.rs`; `Waves::make_room` in wave.rs says what stays and is the same on the
++// core). What stays is put together in a memory of its own first and then goes back to the front of the store, so that no thread
++// writes where another still has to read. The table of children is empty when this begins (`WCfg::round` is a new one).
++
++#define BLOCK 1024u          /* positions that one SIMD group goes through */
++#define COUNTS 4096u         /* the last one: that many lines or more */
++struct Ask {
++    uint value, n, root, most;     // positions in the store; the root; most that stay
++    uint most_acts, turn;          // turns that stay at most, in ACT_STEPs; `turn`: only what comes after this pair stays, with
++    uint mask, level;              // `mask` over the pair (0: everything)
++};
++struct Got {
++    uint least, m, acts, spare;    // fewest lines of what stays; positions that stay; turns, in ACT_STEPs
++    uint args[2][4];               // thread groups of 32: over the positions, over the turns
++};
++#define GATHER constant WCfg& cfg [[buffer(10)]], device WCount* count [[buffer(11)]], device WNode* nodes [[buffer(14)]], device GPos* pos [[buffer(15)]], device GAct* acts [[buffer(16)]], device WKid* kids [[buffer(17)]], \
++    device uint* what [[buffer(0)]], device uint* number [[buffer(1)]], device uint* lines [[buffer(2)]], device uint2* sums [[buffer(3)]], device WNode* nodes2 [[buffer(4)]], device GPos* pos2 [[buffer(5)]], device uint4* acts2 [[buffer(6)]], device uint* place [[buffer(7)]], device Got* got [[buffer(8)]], constant Ask& ask [[buffer(30)]]
++
++#define LIVE 0x80000000u     /* `what`: it lies under the root and has lists; its lines up to COUNTS - 1; from bit 12 its turns, in ACT_STEPs */
++#define DEAD 0x40000000u
++inline uint steps_of(uint len) { return ((len & 0xffff) + ACT_STEP - 1) / ACT_STEP + ((len >> 16) + ACT_STEP - 1) / ACT_STEP; }
++
++kernel void g_clear(GATHER, uint i [[thread_position_in_grid]]) {
++    if (i < 2 * COUNTS) lines[i] = 0;
++}
++kernel void g_clear_what(GATHER, uint i [[thread_position_in_grid]]) {
++    if (i < ask.n) what[i] = 0;
++}
++// what lies under the root: up from each position until one is known or the root is there. (One before the root in the store is
++// not under it: a position comes after the one before it.)
++kernel void g_mark(GATHER, uint i [[thread_position_in_grid]]) {
++    bool mine = i < ask.n && i >= ask.root;
++    uint n = 0, len = 0, up = NONE, pair = 0;
++    if (mine) {
++        device const WNode& d = nodes[i];
++        n = d.n;
++        len = d.len;
++        up = d.parent;
++        pair = d.pair;
++        mine = d.grown != 0 && len != 0;
++        if (!mine) what[i] = DEAD;
++    }
++    if (mine && i != ask.root) {
++        while (up != ask.root) {
++            if (up == NONE || up < ask.root) { mine = false; break; }
++            uint known = what[up];
++            if (known != 0) { mine = (known & LIVE) != 0; break; }
++            pair = nodes[up].pair;
++            up = nodes[up].parent;
++        }
++        if (up == ask.root && mine && (pair & ask.mask) != ask.turn) mine = false;
++        if (!mine) what[i] = DEAD;
++    }
++    uint c = min(n, COUNTS - 1), s = i == ask.root ? 0 : steps_of(len);
++    if (mine) what[i] = LIVE | s << 12 | c;
++    // (most have few lines: those are counted together)
++    EACH for (uint k = 0; k < 8; k++) {
++        uint many = simd_sum(uint(mine && c == k)), turns = simd_sum(mine && c == k ? s : 0u);
++        if (many != 0 && simd_is_first()) {
++            aadd(&lines[2 * k], many);
++            aadd(&lines[2 * k + 1], turns);
++        }
++    }
++    if (mine && c >= 8) {
++        aadd(&lines[2 * c], 1);
++        aadd(&lines[2 * c + 1], s);
++    }
++}
++kernel void g_least(GATHER) {
++    uint least = COUNTS, many = 1, turns = 0;
++    while (least > 0) {
++        uint a = many + lines[2 * least - 2], b = turns + lines[2 * least - 1];
++        if (a > ask.most || b > ask.most_acts) break;
++        least--;
++        many = a;
++        turns = b;
++    }
++    got->least = least;
++}
++inline bool stays(uint w, uint i, uint least, uint root) { return (w & LIVE) != 0 && ((w & (COUNTS - 1)) >= least || i == root); }
++kernel void g_count(GATHER, uint b [[threadgroup_position_in_grid]], uint m [[thread_index_in_simdgroup]]) {
++    uint2 sum = uint2(0);
++    uint least = got->least;
++    for (uint k = 0; k < BLOCK / 32; k++) {
++        uint i = b * BLOCK + 32 * k + m, w = i < ask.n && i >= ask.root ? what[i] : 0u;
++        if (stays(w, i, least, ask.root)) sum += uint2(1, w >> 12 & 63);
++    }
++    sum = simd_sum(sum);
++    if (m == 0) sums[b] = sum;
++}
++kernel void g_sum(GATHER, uint m [[thread_index_in_simdgroup]]) {
++    uint blocks = (ask.n + BLOCK - 1) / BLOCK;
++    uint2 at = uint2(0, 1);  // (0 says "no lists" in the table of children)
++    for (uint b = 0; b < blocks; b += 32) {
++        uint2 s = b + m < blocks ? sums[b + m] : uint2(0), from = simd_prefix_exclusive_sum(s) + at;
++        if (b + m < blocks) sums[b + m] = from;
++        at += simd_sum(s);
++    }
++    if (m == 0) {
++        got->m = at.x;
++        got->acts = at.y;
++        args_to(got->args[0], (at.x + 31) / 32, 1);
++        args_to(got->args[1], (at.y + 31) / 32, 1);
++    }
++}
++kernel void g_number(GATHER, uint b [[threadgroup_position_in_grid]], uint m [[thread_index_in_simdgroup]]) {
++    uint2 at = sums[b];
++    uint least = got->least;
++    for (uint k = 0; k < BLOCK / 32; k++) {
++        uint i = b * BLOCK + 32 * k + m, w = i < ask.n && i >= ask.root ? what[i] : 0u;
++        bool on = stays(w, i, least, ask.root);
++        uint2 s = on ? uint2(1, w >> 12 & 63) : uint2(0), to = simd_prefix_exclusive_sum(s) + at;
++        at += simd_sum(s);
++        if (on) {
++            number[i] = to.x;
++            place[to.x] = to.y;
++            nodes2[to.x] = nodes[i];
++        }
++    }
++}
++kernel void g_out(GATHER, uint i [[thread_position_in_grid]]) {
++    if (i >= got->m) return;
++    WNode d = nodes2[i];
++    pos2[i] = pos[d.grown - 1];
++    uint to = place[i], old = d.parent;
++    if (i != 0) {
++        for (uint x = 0; x < 2; x++) {
++            uint many = ((x == 0 ? d.len & 0xffff : d.len >> 16) + ACT_STEP - 1) / ACT_STEP;
++            device const uint4* from = (device const uint4*)(acts + (size_t)d.at[x] * ACT_STEP);
++            for (uint k = 0; k < many; k++) {
++                uint4 a[ACT_STEP];
++                EACH for (uint e = 0; e < ACT_STEP; e++) a[e] = from[k * ACT_STEP + e];
++                EACH for (uint e = 0; e < ACT_STEP; e++) acts2[(size_t)(to + k) * ACT_STEP + e] = a[e];
++            }
++            nodes2[i].at[x] = to;
++            to += many;
++        }
++    }
++    nodes2[i].grown = i + 1;
++    nodes2[i].parent = i == 0 ? NONE : number[old];
++    nodes2[i].place = NONE;
++}
++kernel void g_home(GATHER, uint i [[thread_position_in_grid]]) {
++    if (i >= got->m) return;
++    WNode d = nodes2[i];
++    Wave t;
++    t.C = &cfg;
++    t.kids = kids;
++    pos[i] = pos2[i];
++    if (i != 0) {
++        uint at = add_kid(t, d.parent, d.pair, i, false);
++        kids[at].at[0] = (d.pair >> 16) << 24 | d.at[0];
++        kids[at].at[1] = (d.pair & 0xffff) << 24 | d.at[1];
++        d.place = at;
++    }
++    nodes[i] = d;
++}
++kernel void g_turns(GATHER, uint i [[thread_position_in_grid]]) {
++    if (i >= got->acts || i == 0) return;
++    device uint4* to = (device uint4*)(acts + (size_t)i * ACT_STEP);
++    uint4 a[ACT_STEP];
++    EACH for (uint e = 0; e < ACT_STEP; e++) a[e] = acts2[(size_t)i * ACT_STEP + e];
++    EACH for (uint e = 0; e < ACT_STEP; e++) to[e] = a[e];
++}
+diff --git a/field-marshal/crates/gpusearch/src/gather.rs b/field-marshal/crates/gpusearch/src/gather.rs
+new file mode 100644
+index 000000000..2dbcd9ba2
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/src/gather.rs
+@@ -0,0 +1,70 @@
++//! The store moved together on the GPU (`gather.metal`), for `Waves::make_room`: what lies under the root and has lists goes to
++//! the front of the store, or of that the positions that the most lines went through, while the core only waits for it.
++
++use crate::flow::Lost;
++use crate::gpu::*;
++use crate::ocean::Step;
++use crate::wave::*;
++use std::ffi::c_void;
++use std::mem::{offset_of, size_of};
++
++const NAMES: [&str; 10] = ["g_clear", "g_clear_what", "g_mark", "g_least", "g_count", "g_sum", "g_number", "g_out", "g_home", "g_turns"];
++/// `BLOCK` and `COUNTS` in `gather.metal`.
++const BLOCK: u32 = 1024;
++const COUNTS: u32 = 4096;
++
++/// What is to stay.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Gathering { pub value: u32, pub n: u32, pub root: u32, pub most: u32, pub most_acts: u32, pub turn: u32, pub mask: u32, pub level: u32 }
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++struct Got { least: u32, m: u32, acts: u32, spare: u32, args: [[u32; 4]; 2] }
++
++pub(crate) struct Gather {
++    g: Gpu,
++    got: Buf<Got>,
++    most: u32,
++    most_acts: u32,
++}
++impl Gather {
++    /// `kernels`: all that `gather.metal` builds on; `lent`: the store's buffers with their slots, which are `of`'s.
++    pub fn open(of: &Gpu, defs: &[(&str, usize)], kernels: &str, lent: &[(i32, i32)], how: &WaveHow) -> Result<Gather, String> {
++        let g = Gpu::open(defs, &format!("{kernels}\n{}", include_str!("gather.metal")), &NAMES, false)?;
++        for &(slot, id) in lent { unsafe { gm_lend(of.0, id, g.0, slot) }; }
++        let (most, most_acts) = ((how.grown / 4).max(1), (how.acts / 2).max(64));
++        let (n, m) = (how.nodes as usize, most as usize + 1);
++        // whether a position stays, its new number, the positions and turns there are by their lines, and those of each block; then
++        // what stays, and where its lists go
++        for (slot, bytes) in [(0, n * 4), (1, n * 4), (2, 8 * COUNTS as usize), (3, (n / BLOCK as usize + 1) * 8), (4, m * size_of::<WNode>()), (5, m * size_of::<crate::GPos>()), (6, (most_acts as usize + 1) * 128), (7, m * 4)] {
++            g.buffer(slot, bytes, true)?;
++        }
++        let got = g.shared(8, 1)?;
++        Ok(Gather { g, got, most, most_acts })
++    }
++    pub fn stay_ready(&self) { unsafe { gm_ready(self.g.0) } }
++    fn steps(&self, n: u32) -> Vec<Step> {
++        let s = |k: i32, groups: u32| Step { kernel: k, args: -1, level: 0, groups: [groups, 1, 1], threads: [32, 1, 1] };
++        let by = |k: i32, at: usize| Step { args: (offset_of!(Got, args) + 16 * at) as i32, ..s(k, 0) };
++        let one = Step { threads: [1; 3], ..s(3, 1) };
++        let blocks = n.div_ceil(BLOCK);
++        vec![s(0, COUNTS / 16), s(1, n.div_ceil(32)), s(2, n.div_ceil(32)), one, s(4, blocks), s(5, 1), s(6, blocks), by(7, 0), by(8, 0), by(9, 1)]
++    }
++    /// Gives up after `patience` seconds. How many positions stayed, and where the turns after theirs begin (in ACT_STEPs).
++    pub fn go(&mut self, mut ask: Gathering, patience: f64) -> Result<(u32, u32), Lost> {
++        (ask.most, ask.most_acts) = (self.most, self.most_acts);
++        let steps = self.steps(ask.n);
++        self.got[0].m = 0;
++        unsafe { gm_wave(self.g.0, &ask as *const Gathering as *const c_void, size_of::<Gathering>(), offset_of!(Gathering, level), steps.as_ptr(), steps.len() as i32, self.got.id, 0) };
++        if unsafe { gm_poll(self.g.0, patience, patience) } != 1 { return Err(Lost); }
++        Ok((self.got[0].m, self.got[0].acts))
++    }
++    /// For measuring: the seconds each step takes.
++    pub fn time(&mut self, mut ask: Gathering) -> Result<Vec<(String, f64)>, Lost> {
++        (ask.most, ask.most_acts) = (self.most, self.most_acts);
++        let steps = self.steps(ask.n);
++        let mut t = vec![0.0; steps.len()];
++        let ok = unsafe { gm_wave_time(self.g.0, &ask as *const Gathering as *const c_void, size_of::<Gathering>(), offset_of!(Gathering, level), steps.as_ptr(), steps.len() as i32, self.got.id, t.as_mut_ptr()) };
++        if ok == 1 { Ok(NAMES.iter().map(|n| n.to_string()).zip(t).collect()) } else { Err(Lost) }
++    }
++}
+diff --git a/field-marshal/crates/gpusearch/src/gpu.rs b/field-marshal/crates/gpusearch/src/gpu.rs
+index 24872735f..893eb63bf 100644
+--- a/field-marshal/crates/gpusearch/src/gpu.rs
++++ b/field-marshal/crates/gpusearch/src/gpu.rs
+@@ -18,6 +18,7 @@ extern "C" {
+     pub(crate) fn gm_ready(g: *mut c_void);
+     fn gm_arm(g: *mut c_void, c: *const Cmd, n: i32, ahead: i32);
+     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
++    fn gm_there() -> i32;
+     pub(crate) fn gm_wave(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, place: i32);
+     pub(crate) fn gm_wave_time(g: *mut c_void, ask: *const c_void, len: usize, level_at: usize, s: *const crate::ocean::Step, n: i32, counts: i32, t: *mut f64) -> i32;
+     fn gm_time(g: *mut c_void, c: *const Cmd, n: i32) -> f64;
+@@ -216,6 +217,9 @@ pub(crate) fn layers(net: &PvNet, t: &Tables) -> (Vec<u16>, Vec<f32>) {
+     (halves, bias)
+ }
+ 
++/// Whether this machine has a GPU: a test that cannot open a search is no pass then.
++pub fn there() -> bool { unsafe { gm_there() != 0 } }
++
+ /// f32 to the nearest half float.
+ fn half(v: f32) -> u16 {
+     let b = v.to_bits();
+diff --git a/field-marshal/crates/gpusearch/src/lib.rs b/field-marshal/crates/gpusearch/src/lib.rs
+index b79f6704e..0f84d42a9 100644
+--- a/field-marshal/crates/gpusearch/src/lib.rs
++++ b/field-marshal/crates/gpusearch/src/lib.rs
+@@ -18,6 +18,8 @@ pub mod game;
+ pub mod gpu;
+ #[cfg(gpusearch)]
+ pub mod ocean;
++#[cfg(gpusearch)]
++pub mod gather;
+ pub mod tree;
+ pub mod share;
+ pub mod turns;
+diff --git a/field-marshal/crates/gpusearch/src/ocean.rs b/field-marshal/crates/gpusearch/src/ocean.rs
+index ae70d5884..3f0ea83b9 100644
+--- a/field-marshal/crates/gpusearch/src/ocean.rs
++++ b/field-marshal/crates/gpusearch/src/ocean.rs
+@@ -2,6 +2,7 @@
+ //! steps, each over as many items as the steps before it found, so nobody but the GPU has to know how many there are.
+ 
+ use crate::flow::Lost;
++use crate::gather::{Gather, Gathering};
+ use crate::gpu::*;
+ use crate::tree::GAct;
+ use crate::wave::*;
+@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
+ use victris_engine::pvnet::PvNet;
+ 
+ const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"), "\n", include_str!("wave.metal"));
++/// What `gather.metal` builds on: all but the steps of a wave.
++const STORE: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"));
+ const NAMES: [&str; 14] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend"];
+ const PLANT: i32 = 8;
+ const READ: i32 = 9;
+@@ -24,12 +27,12 @@ const SPLITS: u32 = 96;
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) struct Step {
+-    kernel: i32,
++    pub(crate) kernel: i32,
+     /// where in `WCount` its number of thread groups is, below 0: `groups` has it
+-    args: i32,
+-    level: u32,
+-    groups: [u32; 3],
+-    threads: [u32; 3],
++    pub(crate) args: i32,
++    pub(crate) level: u32,
++    pub(crate) groups: [u32; 3],
++    pub(crate) threads: [u32; 3],
+ }
+ /// Kernel `kernel` over as many thread groups as `WCount::args[at]` says (`A_WALK` and so on in `wave.h`).
+ fn step(kernel: i32, at: usize) -> Step {
+@@ -157,6 +160,10 @@ pub struct Ocean {
+     begun: u32,
+     broke: bool,
+     last: Instant,
++    /// moves the store together; none: the core does
++    gather: Option<Gather>,
++    /// for tests and for measuring: the core moves the store together
++    pub by_core: bool,
+     /// seconds the GPU worked, as far as `spent` was told, since `worked` was last asked
+     spent: f64,
+ }
+@@ -199,13 +206,16 @@ impl Ocean {
+             now: 0, cfg: g.shared(10, 1)?, count: g.shared(11, 1)?, fresh: g.shared(12, 1)?, seen: g.shared(13, views)?,
+             nodes: g.shared(14, how.nodes as usize)?, pos: g.shared(15, how.grown as usize)?, acts: g.shared(16, how.acts as usize * 8)?, kids: g.shared(17, how.buckets() * 4)?,
+             boards: g.shared(20, how.known as usize)?, rows: g.shared(19, how.ring as usize * OUT)?, filled: g.shared(21, PLACES + PLACES * PLACE_VIEWS * size_of::<WAway>() / 4)?, nine: None,
+-            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, broke: false, last: Instant::now(), spent: 0.0, maps,
++            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
+         };
+         for m in &o.maps[1..] {
+             for (slot, id) in [(10, o.cfg.id), (11, o.count.id), (12, o.fresh.id), (13, o.seen.id), (14, o.nodes.id), (15, o.pos.id), (16, o.acts.id), (17, o.kids.id), (19, o.rows.id), (20, o.boards.id), (21, o.filled.id)] {
+                 unsafe { gm_lend(o.maps[0].g.0, id, m.g.0, slot) };
+             }
+         }
++        let lent = [(10, o.cfg.id), (11, o.count.id), (14, o.nodes.id), (15, o.pos.id), (16, o.acts.id), (17, o.kids.id)];
++        let defs = [("H1", 128), ("H2", 64), ("OUT", OUT), ("NV", views), ("ROWS", 1), ("KNOWN", 1), ("SALT", 0), ("NAMES", 0), ("SIDE", 0), ("WAVE_BITS", WAVE_BITS)];
++        let mut gather = Gather::open(&o.maps[0].g, &defs, STORE, &lent, how)?;
+         // No search is to wait for memory or for a kernel's first run: waves of no lines until they come back at once on every map.
+         o.cfg[0] = how.cfg();
+         let (from, mut good) = (Instant::now(), 0);
+@@ -221,6 +231,10 @@ impl Ocean {
+                 }
+                 worst = worst.max(t.elapsed().as_secs_f64());
+             }
++            gather.stay_ready();
++            let t = Instant::now();
++            gather.go(Gathering { n: 1, ..Gathering::default() }, FIRST).map_err(|_| "the GPU does not move the store")?;
++            worst = worst.max(t.elapsed().as_secs_f64());
+             good = if worst < READY.0 { good + 1 } else { 0 };
+             if from.elapsed().as_secs_f64() > 2.0 * FIRST { return Err("the GPU's memory does not stay ready".into()); }
+         }
+@@ -234,7 +248,7 @@ impl Ocean {
+             o.engine(&models.split(',').map(str::to_string).collect::<Vec<_>>(), &how)?;
+         }
+         eprintln!("gpu waves: ready after {:.0} ms", from.elapsed().as_secs_f64() * 1e3);
+-        (o.now, o.last) = (0, Instant::now());
++        (o.now, o.last, o.gather) = (0, Instant::now(), Some(gather));
+         // (from here on every hand-over's time is kept until `spent` asks)
+         o.worked();
+         Ok(o)
+@@ -272,6 +286,8 @@ impl Ocean {
+         self.broke |= !ok;
+         ok
+     }
++    /// For measuring, with nothing out: the store moved together with each step in a hand-over of its own.
++    pub fn time_gather(&mut self, ask: Gathering) -> Result<Vec<(String, f64)>, Lost> { self.gather.as_mut().ok_or(Lost)?.time(ask) }
+     /// For measuring, with nothing out: a wave with each step in a hand-over of its own. The seconds the GPU worked on each.
+     pub fn time(&mut self, ask: &WAsk) -> Result<Vec<(String, f64)>, Lost> {
+         let ask = &self.numbered(ask);
+@@ -382,9 +398,16 @@ impl Sea for Ocean {
+         }
+         all
+     }
++    fn gather(&mut self, ask: Gathering) -> Option<Result<(u32, u32), Lost>> {
++        if self.by_core { return None; }
++        let r = self.gather.as_mut()?.go(ask, COLD);
++        self.last = Instant::now();
++        Some(r)
++    }
+     fn away(&self) -> bool { self.nine.as_ref().is_some_and(|n| (0..PLACES).any(|p| n.state(p) != 0)) }
+     fn engine(&mut self, of_8: u8) { if let Some(n) = &mut self.nine { n.of_8 = of_8; } }
+     fn stay_ready(&mut self) {
++        if let Some(g) = &self.gather { g.stay_ready(); }
+         for m in &self.maps {
+             let late = unsafe {
+                 gm_ready(m.g.0);
+diff --git a/field-marshal/crates/gpusearch/src/shim.m b/field-marshal/crates/gpusearch/src/shim.m
+index 654882413..36a71ce0b 100644
+--- a/field-marshal/crates/gpusearch/src/shim.m
++++ b/field-marshal/crates/gpusearch/src/shim.m
+@@ -77,6 +77,8 @@ typedef struct {
+ 
+ static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+ 
++// whether there is a GPU at all
++int gm_there(void) { @autoreleasepool { return MTLCreateSystemDefaultDevice() != nil; } }
+ // `side`: see above
+ void* gm_open(const char* src, const char** names, int n, int side) {
+     @autoreleasepool {
+diff --git a/field-marshal/crates/gpusearch/src/wave.h b/field-marshal/crates/gpusearch/src/wave.h
+index 0c0ccbb79..6ecadc613 100644
+--- a/field-marshal/crates/gpusearch/src/wave.h
++++ b/field-marshal/crates/gpusearch/src/wave.h
+@@ -237,9 +237,9 @@ inline float whole(float v) { return floor(v * 4096.0f + 0.5f) * (1.0f / 4096.0f
+ // ---------------------------------------------------------------- down the tree
+ 
+ inline void args_to(device uint* a, uint x, uint y) {
+-    a[0] = x;
+-    a[1] = y;
+-    a[2] = 1;
++    astore(a, x);
++    astore(a + 1, y);
++    astore(a + 2, 1);
+ }
+ // An item: written by one SIMD group, read by another of the same step.
+ inline void put_item(thread const Wave& t, uint k, thread const WItem& c, uint parts) {
+@@ -280,9 +280,11 @@ inline void wave_open(thread const Wave& t) {
+     if (N.full != 0) wide = 0;
+     N.wide = wide;
+     N.waves += wide > 0 ? 1 : 0;
+-    N.lines_now = 0;
+-    N.leaves = 0;
+-    N.growing = 0;
++    // (what the other SIMD groups of this step add to is never written plainly: a plain write may arrive after their additions, and
++    // undo them, whatever fence is between)
++    astore(&N.lines_now, 0);
++    astore(&N.leaves, 0);
++    astore(&N.growing, 0);
+     args_to(N.args[A_WALK], 0, 1);
+     args_to(N.args[A_LISTS], 0, 1);
+     args_to(N.args[A_LEAF], 0, 1);
+diff --git a/field-marshal/crates/gpusearch/src/wave.rs b/field-marshal/crates/gpusearch/src/wave.rs
+index 210b45d9c..446580469 100644
+--- a/field-marshal/crates/gpusearch/src/wave.rs
++++ b/field-marshal/crates/gpusearch/src/wave.rs
+@@ -134,6 +134,10 @@ pub trait Sea {
+     fn back(&mut self) -> bool;
+     /// Whether boards are still with the Neural Engine. The next hand-overs with a width of 0 take all of them in.
+     fn away(&self) -> bool { false }
++    /// Moves the tree together at the front of the store (`Waves::make_room`), but for the root's own lists; the table of children
++    /// is empty. How many positions stayed, and where the turns after theirs begin. None: the core has to.
++    #[cfg(gpusearch)]
++    fn gather(&mut self, _: crate::gather::Gathering) -> Option<Result<(u32, u32), Lost>> { None }
+     /// Of every 8 batches that the Neural Engine takes, so many may be this search's from now on (`share::Part::ane`).
+     fn engine(&mut self, _of_8: u8) {}
+     /// Twice a second while nothing is asked: the memory stays at hand.
+@@ -193,6 +197,8 @@ impl<C: Sea> Waves<C> {
+         Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
+     }
+     pub fn lost(&self) -> bool { self.lost }
++    /// Most lines of a wave from now on.
++    pub fn set_width(&mut self, width: u32) { self.how.width = width.clamp(1, WMAX as u32); }
+     /// Whether the search can be used: after a loss, once all that was out has ended. The tree is gone then.
+     pub fn recover(&mut self) -> bool {
+         if self.lost && self.sea.back() {
+@@ -480,6 +486,11 @@ impl<C: Sea> Waves<C> {
+     fn make_room(&mut self, first: Option<(usize, usize)>) -> bool {
+         let t0 = Instant::now();
+         let root = self.root as usize;
++        #[cfg(gpusearch)]
++        if let Some(room) = self.make_room_there(first) {
++            self.moved = (self.moved.0 + 1, self.moved.1 + t0.elapsed().as_secs_f64());
++            return room;
++        }
+         let mut to = std::mem::take(&mut self.to);
+         let most = (self.how.grown as usize / 4).max(1);
+         let k = self.sea.store();
+@@ -567,6 +578,34 @@ impl<C: Sea> Waves<C> {
+         m + 2 * WMAX < self.how.grown as usize
+     }
+ 
++    /// `make_room` where the store lies, if that can do it.
++    #[cfg(gpusearch)]
++    fn make_room_there(&mut self, first: Option<(usize, usize)>) -> Option<bool> {
++        let root = self.root as usize;
++        let k = self.sea.store();
++        let d = k.nodes[root];
++        let own: [Vec<GAct>; 2] = [0, 1].map(|x| k.acts[d.at[x] as usize * ACT_STEP..][..(d.len >> (16 * x) & 0xffff) as usize].to_vec());
++        let (turn, mask) = first.map_or((0, 0), |(x, turn)| ((turn as u32) << (16 * (1 - x)), 0xffff << (16 * (1 - x))));
++        let ask = crate::gather::Gathering { n: k.count.nodes, root: root as u32, turn, mask, ..Default::default() };
++        self.forget();
++        let (m, mut acts) = match self.sea.gather(ask)? {
++            Ok(r) => r,
++            Err(Lost) => {
++                self.lost = true;
++                return Some(false);
++            }
++        };
++        let k = self.sea.store();
++        for x in 0..2 {
++            k.acts[acts as usize * ACT_STEP..][..own[x].len()].copy_from_slice(&own[x]);
++            k.nodes[0].at[x] = acts;
++            acts += (ROOT_ROOM / ACT_STEP) as u32;
++        }
++        (k.count.nodes, k.count.grown, k.count.acts, k.count.full) = (m, m, acts, 0);
++        self.root = 0;
++        Some(m as usize + 2 * WMAX < self.how.grown as usize)
++    }
++
+     /// Lines that went through the root.
+     pub fn visits(&mut self) -> u32 {
+         let root = self.root as usize;
+@@ -588,6 +627,10 @@ impl<C: Sea> Waves<C> {
+     }
+     pub fn told(&mut self) -> WCount { *self.sea.store().count }
+ 
++    /// For tests and for measuring, with nothing out: the root's place, and the store moved together now.
++    pub fn at_root(&self) -> u32 { self.root }
++    pub fn set_root(&mut self, root: u32) { self.root = root; }
++    pub fn gather_now(&mut self) -> bool { self.make_room(None) }
+     /// For tests: nothing is out or with the Neural Engine any more.
+     pub fn quiet(&mut self) -> bool { matches!(self.settle(None), Ok(true)) }
+     /// For tests, with nothing out: whether the tree holds together. A position's lines are its turns' lines, and those of the
+diff --git a/field-marshal/crates/gpusearch/tests/ocean.rs b/field-marshal/crates/gpusearch/tests/ocean.rs
+index b915bbb6f..8e90e68fc 100644
+--- a/field-marshal/crates/gpusearch/tests/ocean.rs
++++ b/field-marshal/crates/gpusearch/tests/ocean.rs
+@@ -36,7 +36,7 @@ fn net(map: &str) -> PvNet {
+ fn open(nets: &[PvNet], engines: &[Engine], how: &WaveHow, exact: bool) -> Option<Ocean> {
+     match Ocean::open_as(nets.iter().zip(engines).map(|(n, e)| (n, Tables::new(e, true).unwrap())).collect(), how, exact) {
+         Ok(o) => Some(o),
+-        Err(why) => { println!("nothing to check on this machine: {why}"); None }
++        Err(why) => { assert!(!victris_gpusearch::gpu::there(), "{why}"); println!("nothing to check on this machine: {why}"); None }
+     }
+ }
+ 
+@@ -135,3 +135,66 @@ fn it_is_the_processors_tree() {
+     }
+     assert!(parted < 6, "{parted} of 12 parted");
+ }
++
++/// The GPU moves the store together as the core does.
++#[test]
++fn it_moves_the_store_as_the_core_does() {
++    let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
++    let how = WaveHow { width: 4096, nodes: 400_000, grown: 200_000, acts: 1_600_000, ring: 1 << 18, known: 1 << 16, ..WaveHow::with_room(1) };
++    let Some(sea) = open(&nets, &engines, &how, false) else { return };
++    let mut w = Waves::new(sea, &how);
++    let cfg = PvConfig::default();
++    for (m, map) in MAPS.iter().enumerate() {
++        let (e, n) = (&engines[m], &nets[m]);
++        let mut rng = Rng::new(9);
++        let mut s = start(e, n, 21);
++        w.plant(m, &s, &cfg).unwrap();
++        for t in 0..6 {
++            w.run(90_000, None, 2, None).unwrap();
++            let r = w.root();
++            let pair = [0, 1].map(|x| pick(&r[x].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), 1.0, &mut rng));
++            let old = s;
++            e.step(&mut s, &pair);
++            if s.result.is_some() || !w.advance_to(e, &old, &s, &cfg) { break; }
++            // both from the same memory
++            let root = w.at_root();
++            let k = w.sea.store();
++            let was = (*k.cfg, *k.count, k.nodes.to_vec(), k.pos.to_vec(), k.acts.to_vec(), k.kids.to_vec());
++            w.sea.by_core = true;
++            let there = w.gather_now();
++            w.adds_up().unwrap();
++            let core = (w.by_path(), all_of(&mut w), there);
++            let k = w.sea.store();
++            (*k.cfg, *k.count) = (was.0, was.1);
++            k.nodes.copy_from_slice(&was.2);
++            k.pos.copy_from_slice(&was.3);
++            k.acts.copy_from_slice(&was.4);
++            k.kids.copy_from_slice(&was.5);
++            w.sea.by_core = false;
++            w.set_root(root);
++            let there = w.gather_now();
++            w.adds_up().unwrap();
++            let gpu = (w.by_path(), all_of(&mut w), there);
++            println!("{map}, move {t}: {} of {} positions stay, root {root}", core.0.len(), was.1.nodes);
++            assert!(core.0 == gpu.0 && core.1 == gpu.1 && core.2 == gpu.2, "{map}, move {t}: {} positions by the core, {} by the GPU", core.0.len(), gpu.0.len());
++        }
++    }
++}
++/// Every position's own numbers, its turns and what it is, whatever its place in the store.
++fn all_of(w: &mut Waves<Ocean>) -> Vec<(u64, u64, u64, u64)> {
++    use std::hash::{DefaultHasher, Hash, Hasher};
++    let root = w.at_root() as usize;
++    let k = w.sea.store();
++    let hash = |f: &dyn Fn(&mut DefaultHasher)| { let mut h = DefaultHasher::new(); f(&mut h); h.finish() };
++    let mut path = vec![0u64; k.count.nodes as usize];
++    let mut all: Vec<_> = (0..k.count.nodes as usize).map(|i| {
++        let d = k.nodes[i];
++        if i != root { path[i] = hash(&|h| (path[d.parent as usize], d.pair).hash(h)); }
++        let turns = hash(&|h| for x in 0..2 { for a in &k.acts[d.at[x] as usize * 8..][..(d.len >> (16 * x) & 0xffff) as usize] { (a.code, a.prior.to_bits(), a.n, a.w.to_bits()).hash(h); } });
++        let p = &k.pos[d.grown as usize - 1];
++        let bytes = unsafe { std::slice::from_raw_parts(p as *const _ as *const u8, std::mem::size_of_val(p)) };
++        (path[i], hash(&|h| (d.n, d.w.to_bits(), d.v.to_bits(), d.len, d.pair, d.state, d.spare).hash(h)), turns, hash(&|h| bytes.hash(h)))
++    }).collect();
++    all.sort_unstable();
++    all
++}

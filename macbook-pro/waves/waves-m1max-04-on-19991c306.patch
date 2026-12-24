@@ -1,0 +1,358 @@
+diff --git a/field-marshal/crates/gpusearch/examples/play.rs b/field-marshal/crates/gpusearch/examples/play.rs
+index 7eec9a6ea..311a223e2 100644
+--- a/field-marshal/crates/gpusearch/examples/play.rs
++++ b/field-marshal/crates/gpusearch/examples/play.rs
+@@ -36,7 +36,7 @@ fn main() {
+     static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+     // (a way: a number, then letters with a number each, as `speed` reads them)
+     let set = |w: &str, c: char, or: u32| w.split_once(c).map_or(or, |(_, v)| v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().expect("a number in a way"));
+-    let mut by: Vec<Side> = a[5..7].iter().map(|w| match w.strip_prefix('w') {
++    let mut by: Vec<Side> = a[5..].iter().map(|w| match w.strip_prefix('w') {
+         Some(_) => {
+             let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), ..WaveHow::with_room(rooms[0]) };
+             Side::Waves(Box::new(Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)))
+@@ -72,6 +72,61 @@ fn main() {
+         };
+         (root, lines, (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3)
+     };
++    // PLAY_LOOK=20:2000: no games, but what both choose at so many positions of one, with a new tree and with one kept from the tick
++    // before, held against B's choice after so many ms: how much of the lines of each fighter goes to other turns, and the value.
++    if let Some((ticks, long)) = std::env::var("PLAY_LOOK").ok().and_then(|v| v.split_once(':').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<u64>().unwrap()))) {
++        let game = victris_gpusearch::game::game(&e, &net, cfg, 4 * ticks);
++        let off = |r: &[Vec<(RawTurn, u32)>; 2], q: &[Vec<(RawTurn, u32)>; 2]| [0, 1].map(|x| {
++            let sum = |l: &Vec<(RawTurn, u32)>| l.iter().map(|t| t.1 as f64).sum::<f64>().max(1.0);
++            let (a, b) = (sum(&r[x]), sum(&q[x]));
++            0.5 * (r[x].iter().map(|t| (t.1 as f64 / a - q[x].iter().filter(|u| u.0 == t.0).map(|u| u.1 as f64).sum::<f64>() / b).abs()).sum::<f64>()
++                + q[x].iter().filter(|u| !r[x].iter().any(|t| t.0 == u.0)).map(|u| u.1 as f64 / b).sum::<f64>())
++        });
++        let value = |by: &mut Side| match by { Side::Waves(w) => w.value(), Side::Flow(f, _) => f.value() };
++        // (PLAY_LOOK=20:2000 with a third search named after B: it is the judge, and both trees are kept through the whole game)
++        if by.len() > 2 {
++            let long_game = victris_gpusearch::game::game(&e, &net, cfg, 8 * ticks);
++            let (mut all, mut old, mut told) = ([[0f64; 4]; 2], None, 0.0);
++            for k in 0..8 * ticks {
++                let now = &long_game[k].0;
++                let judged = k % 8 == 7;
++                let mut line = String::new();
++                let truth = if judged { let r = ask(&mut by[2], None, now, Duration::from_millis(long)).0; line = format!("{k}: value {:.3};", value(&mut by[2])); told += 1.0; Some((r, value(&mut by[2]))) } else { None };
++                for p in 0..2 {
++                    let (root, l, _) = ask(&mut by[p], old.as_ref(), now, think);
++                    let Some((t, v)) = &truth else { continue };
++                    let (d, w) = (off(t, &root), value(&mut by[p]));
++                    // what the turn it would play gets of the judge's lines, against the judge's own
++                    let miss = [0, 1].map(|x| { let sum: f64 = t[x].iter().map(|u| u.1 as f64).sum(); let own = root[x].iter().max_by_key(|u| u.1).unwrap().0; (t[x].iter().map(|u| u.1).max().unwrap() as f64 - t[x].iter().filter(|u| u.0 == own).map(|u| u.1 as f64).sum::<f64>()) / sum });
++                    line += &format!("  {} {l} lines, off {:.2} {:.2}, choice worse by {:.2} {:.2}, value {w:.3};", ["A", "B"][p], d[0], d[1], miss[0], miss[1]);
++                    for (s, x) in all[p].iter_mut().zip([(d[0] + d[1]) / 2.0, (w - v).abs() as f64, l as f64, (miss[0] + miss[1]) / 2.0]) { *s += x; }
++                }
++                if judged { println!("{line}"); }
++                old = Some(*now);
++            }
++            for (i, a) in all.iter().enumerate() { println!("{} kept: {:.3} of the lines elsewhere, value off by {:.3}, {:.0} lines, choices worse by {:.3}", ["A", "B"][i], a[0] / told, a[1] / told, a[2] / told, a[3] / told); }
++            return;
++        }
++        let mut all = [[0f64; 3]; 4];
++        for k in 0..ticks {
++            let (old, now) = (&game[4 * k].0, &game[4 * k + 1].0);
++            let (truth, _, _) = ask(&mut by[1], None, now, Duration::from_millis(long));
++            let v = value(&mut by[1]);
++            let mut line = format!("{k}: value {v:.3};");
++            for (p, q) in by.iter_mut().enumerate() {
++                for kept in 0..2 {
++                    if kept == 1 { ask(q, None, old, think); }
++                    let (root, l, _) = ask(q, if kept == 1 { Some(old) } else { None }, now, think);
++                    let (d, w) = (off(&truth, &root), value(q));
++                    line += &format!("  {}{} {l} lines, off {:.2} {:.2}, value {w:.3};", ["A", "B"][p], [" new", " kept"][kept], d[0], d[1]);
++                    for (s, v) in all[2 * p + kept].iter_mut().zip([(d[0] + d[1]) / 2.0, (w - v).abs() as f64, l as f64]) { *s += v / ticks as f64; }
++                }
++            }
++            println!("{line}");
++        }
++        for (i, a) in all.iter().enumerate() { println!("{}: {:.3} of the lines elsewhere, value off by {:.3}, {:.0} lines", ["A new", "A kept", "B new", "B kept"][i], a[0], a[1], a[2]); }
++        return;
++    }
+     let mut got = Vec::new();
+     for k in first..first + pairs {
+         let mut both = 0.0;
+diff --git a/field-marshal/crates/gpusearch/src/gather.rs b/field-marshal/crates/gpusearch/src/gather.rs
+index afb9e7baa..0a2aa4233 100644
+--- a/field-marshal/crates/gpusearch/src/gather.rs
++++ b/field-marshal/crates/gpusearch/src/gather.rs
+@@ -32,7 +32,8 @@ impl Gather {
+     pub fn open(of: &Gpu, defs: &[(&str, usize)], kernels: &str, lent: &[(i32, i32)], how: &WaveHow) -> Result<Gather, String> {
+         let g = Gpu::open(defs, &format!("{kernels}\n{}", include_str!("gather.metal")), &NAMES, false)?;
+         for &(slot, id) in lent { unsafe { gm_lend(of.0, id, g.0, slot) }; }
+-        let (most, most_acts) = ((how.grown / 4).max(1), (how.acts / 16 * 5).max(64));
++        let (most, most_acts) = how.stay();
++        let (most, most_acts) = (most as u32, most_acts as u32);
+         let (n, m) = (how.nodes as usize, most as usize + 1);
+         // whether a position stays, its new number, the positions and turns there are by their lines, and those of each block; then
+         // what stays, and where its lists go
+diff --git a/field-marshal/crates/gpusearch/src/ocean.rs b/field-marshal/crates/gpusearch/src/ocean.rs
+index af8109682..5dfaae472 100644
+--- a/field-marshal/crates/gpusearch/src/ocean.rs
++++ b/field-marshal/crates/gpusearch/src/ocean.rs
+@@ -17,12 +17,13 @@ use victris_engine::pvnet::PvNet;
+ const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"), "\n", include_str!("wave.metal"));
+ /// What `gather.metal` builds on: all but the steps of a wave.
+ const STORE: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"));
+-const NAMES: [&str; 16] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open", "w_grow"];
++const NAMES: [&str; 17] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open", "w_grow", "w_up"];
+ const PLANT: i32 = 8;
+ const READ: i32 = 9;
+ const BEAT: i32 = 10;
+ const OPEN: i32 = 14;
+ const GROW: i32 = 15;
++const UP: i32 = 16;
+ 
+ /// Waves in one hand-over, at most.
+ const SEVERAL: u32 = 8;
+@@ -47,11 +48,12 @@ fn step(kernel: i32, at: usize) -> Step {
+ /// The steps of a wave with a name for each.
+ fn wave_steps() -> Vec<(String, Step)> {
+     let one = Step { kernel: OPEN, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3] };
+-    // (the levels stand behind the eight others in `WCount::args`)
++    // (the levels stand behind the nine others in `WCount::args`)
+     let mut s: Vec<Step> = std::iter::once(one).chain((0..LEVELS).map(|l| Step { level: l as u32, ..step(0, STEPS - LEVELS + l) })).collect();
+     // (walk, lists, leaf, the network's three, back: as they come in `NAMES` and in `WCount::args`)
+     s.extend((0..7).map(|k| step(1 + k as i32, k)));
+     s.insert(2 + LEVELS, step(GROW, 7));
++    s.push(step(UP, 8));
+     s.into_iter().map(|s| (NAMES[s.kernel as usize].trim_start_matches("w_").to_string() + &if s.kernel == 0 { format!(" {}", s.level) } else { String::new() }, s)).collect()
+ }
+ /// The first `n` places of the Neural Engine that a hand-over names, a thread a board.
+diff --git a/field-marshal/crates/gpusearch/src/wave.cpp b/field-marshal/crates/gpusearch/src/wave.cpp
+index f268b7ed6..bd21524bf 100644
+--- a/field-marshal/crates/gpusearch/src/wave.cpp
++++ b/field-marshal/crates/gpusearch/src/wave.cpp
+@@ -217,5 +217,6 @@ void gs_wave_up(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* a
+         return;
+     }
+     each(32 * t.N->args[A_BACK][0], how, [&](uint i) { wave_back(t, out, i); });
++    each(32 * t.N->args[A_UP][0], how, [&](uint i) { wave_up(t, i); });
+ }
+ }
+diff --git a/field-marshal/crates/gpusearch/src/wave.h b/field-marshal/crates/gpusearch/src/wave.h
+index 0cb419f75..7072252bd 100644
+--- a/field-marshal/crates/gpusearch/src/wave.h
++++ b/field-marshal/crates/gpusearch/src/wave.h
+@@ -93,10 +93,9 @@ struct WLine {
+ };
+ enum { L_ON = 0, L_NEW = 1, L_GROW = 2, L_AGAIN = 3, L_VALUE = 4, L_STOP = 5 };
+ struct WStep { uint node, x, y; };
+-struct WSum {           // of an item: the lines that came back and their results, and how many parts and ways on are not done yet
++struct WSum {           // of an item: the lines that came back, and their results in 4096ths
+     uint n;
+-    float w;
+-    uint left, spare;
++    int w;
+ };
+ 
+ struct WCfg {
+@@ -138,7 +137,8 @@ struct WAsk {
+ #define A_THIRD 5
+ #define A_BACK 6
+ #define A_GROW 7
+-#define A_SPLIT 8                 /* and one for every level more */
++#define A_UP 8
++#define A_SPLIT 9                 /* and one for every level more */
+ #define A_ALL (A_SPLIT + LEVELS)
+ struct WCount {
+     // the store
+@@ -258,13 +258,11 @@ inline void args_to(device uint* a, uint x, uint y) {
+     a[1] = y;
+     a[2] = 1;
+ }
+-inline void put_item(thread const Wave& t, uint k, thread const WItem& c, uint parts) {
++inline void put_item(thread const Wave& t, uint k, thread const WItem& c) {
+     t.items[k] = c;
+     WSum s;
+     s.n = 0;
+-    s.w = 0.0f;
+-    s.left = parts;
+-    s.spare = 0;
++    s.w = 0;
+     t.sums[k] = s;
+ }
+ #define TODO_OF(item, part) ((item) << 4 | (part))
+@@ -298,6 +296,7 @@ inline void wave_open(thread const Wave& t) {
+     args_to(N.args[A_SECOND], H2 / 32, 0);
+     args_to(N.args[A_THIRD], OUT / 24, 0);
+     args_to(N.args[A_BACK], 0, 1);
++    args_to(N.args[A_UP], wide > 0 ? 1 : 0, 1);
+     N.reach -= (N.begun & 15) == 0 && N.reach > 0 ? 1 : 0;
+     EACH for (uint k = 1; k < LEVELS; k++) args_to(N.args[A_SPLIT + k], 0, 1);
+     uint parts = wide == 0 ? 0 : (t.A->first_x < 0 && one_by_one(t, n, wide) ? 1 : parts_of(wide));
+@@ -312,7 +311,7 @@ inline void wave_open(thread const Wave& t) {
+         r.x = r.y = r.way = 0;
+         r.n = n;
+         r.len = d.len;
+-        put_item(t, 0, r, parts);
++        put_item(t, 0, r);
+         for (uint k = 0; k < parts; k++) t.todo[k] = TODO_OF(0, k);
+     }
+     N.items = 1;
+@@ -325,32 +324,28 @@ inline void count_at(thread const Wave& t, uint x, uint y, uint n, float w) {
+     aadd(&t.acts[y].n, n);
+     faddd(&t.acts[y].w, -w);
+ }
+-// Something of an item is done: a part of its work, or a way on, from which `n` lines came back with the results `w`. Who was the last
+-// counts what came back at the item's position, and goes on to the item before it.
+-inline void part_done(thread const Wave& t, uint item, uint n, float w) {
+-    for (;;) {
+-        device WSum& s = t.sums[item];
+-        if (n != 0) {
+-            aadd(&s.n, n);
+-            faddd(&s.w, w);
+-        }
+-        FENCE;
+-        if (aadd(&s.left, ~0u) != 1) return;
+-        FENCE;
+-        n = aload(&s.n);
+-        w = as_type<float>(aload((device uint*)&s.w));
+-        WItem I = t.items[item];
+-        if (n != 0) {
+-            device WNode& d = t.nodes[I.node];
+-            d.n += n;
+-            d.w += w;
+-            if (I.up == NONE) t.N->lines += n;
+-            else count_at(t, I.x, I.y, n, w);
+-        }
+-        if (I.up == NONE) return;
+-        item = I.up;
++// `n` lines with the results `w`, in 4096ths, came back to `item`: they count there and at every item before it. Nobody waits for
++// anybody: `wave_up` puts what came together into the tree.
++inline void came_back(thread const Wave& t, uint item, uint n, int w) {
++    if (n == 0) return;
++    for (; item != NONE; item = t.items[item].up) {
++        aadd(&t.sums[item].n, n);
++        aadd((device uint*)&t.sums[item].w, (uint)w);
+     }
+ }
++// ... an item a thread, once all lines are back
++inline void wave_up(thread const Wave& t, uint k) {
++    if (k >= t.N->items) return;
++    WSum s = t.sums[k];
++    if (s.n == 0) return;
++    WItem I = t.items[k];
++    float w = (float)s.w * (1.0f / 4096.0f);
++    device WNode& d = t.nodes[I.node];
++    d.n += s.n;
++    d.w += w;
++    if (I.up == NONE) t.N->lines += s.n;
++    else count_at(t, I.x, I.y, s.n, w);
++}
+ 
+ // Pairs of turns, a thread each: the child + 1 or 0, where its lists are, and how many lines of a wave may go there: one where
+ // there is nothing yet, none while its board is with the Neural Engine, 1 + grow * the lines it had, or any number where the game is over.
+@@ -406,9 +401,8 @@ inline void go_on(thread const Wave& t, uint item, uint way, uint node, uint at0
+     uint n4 = n1 != 0 ? simd_sum(parts) : 0;
+     vu p4 = simd_prefix_exclusive_sum(parts);
+     ONE_LANE {
+-        aadd(&t.sums[item].left, n1 + n2);
+         if (n1 != 0) {
+-            b1 = aadd(&t.N->items, n1);
++            b1 = more(&t.N->items, &t.N->args[A_UP][0], n1, 5);
+             b3 = aadd(&t.N->args[A_SPLIT + t.A->level + 1][0], n4);
+         }
+         if (n2 != 0) {
+@@ -433,7 +427,7 @@ inline void go_on(thread const Wave& t, uint item, uint way, uint node, uint at0
+             c.way = way * 29 + (AT(i) << 5) + AT(i) + AT(j) * 5 + 1;
+             c.n = AT(p.n);
+             c.len = AT(p.len);
+-            put_item(t, b1 + AT(p1), c, AT(parts));
++            put_item(t, b1 + AT(p1), c);
+         }
+         LANES(down) {
+             for (uint k = 0; k < AT(parts); k++) t.todo[b3 + AT(p4) + k] = TODO_OF(b1 + AT(p1), k);
+@@ -710,10 +704,7 @@ inline void wave_split(thread const Wave& t, uint g, uint m) {
+     if (most <= 32) wave_split_by<1>(t, item, I, part, deeper, m);
+     else if (most <= 64) wave_split_by<2>(t, item, I, part, deeper, m);
+     else wave_split_by<TURNS_MAX / 32>(t, item, I, part, deeper, m);
+-    ONE_LANE {
+-        part_done(t, item, 0, 0.0f);
+-        if (g == 0) amax(&t.N->reach, level);
+-    }
++    if (g == 0) ONE_LANE amax(&t.N->reach, level);
+ }
+ 
+ // The best turn of a list for one more line. The turns stand by their share, and all but a few before the last one that was tried
+@@ -1027,5 +1018,5 @@ inline void wave_back(thread const Wave& t, device const float* out, uint me) {
+         }
+         amax(&t.N->deep, len + 1);
+     }
+-    part_done(t, L.item, n, w);
++    came_back(t, L.item, n, (int)floor(w * 4096.0f + 0.5f));
+ }
+diff --git a/field-marshal/crates/gpusearch/src/wave.metal b/field-marshal/crates/gpusearch/src/wave.metal
+index eba8904f5..2596480f2 100644
+--- a/field-marshal/crates/gpusearch/src/wave.metal
++++ b/field-marshal/crates/gpusearch/src/wave.metal
+@@ -115,5 +115,9 @@ kernel void w_back(SEA, device const float* out [[buffer(29)]], uint i [[thread_
+     WAVE;
+     wave_back(t, out, i);
+ }
++kernel void w_up(SEA, uint i [[thread_position_in_grid]]) {
++    WAVE;
++    wave_up(t, i);
++}
+ // next to nothing: see `gm_beat`
+ kernel void w_beat(device uint* out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i; }
+diff --git a/field-marshal/crates/gpusearch/src/wave.rs b/field-marshal/crates/gpusearch/src/wave.rs
+index e8fbaaaef..21bbe0487 100644
+--- a/field-marshal/crates/gpusearch/src/wave.rs
++++ b/field-marshal/crates/gpusearch/src/wave.rs
+@@ -20,7 +20,7 @@ const NODE_BITS: u32 = 23;
+ const KIDS: usize = 4;
+ /// Steps in which positions with several lines are gone through, at most, and all steps that find their own number of items.
+ pub(crate) const LEVELS: usize = 32;
+-pub(crate) const STEPS: usize = 8 + LEVELS;
++pub(crate) const STEPS: usize = 9 + LEVELS;
+ /// The Neural Engine's places, the boards of each, and how many of them a wave fills or empties at most.
+ pub const PLACES: usize = 32;
+ pub const PLACE_VIEWS: usize = 512;
+@@ -106,6 +106,10 @@ impl WaveHow {
+     pub(crate) fn buckets(&self) -> usize {
+         (self.nodes as usize * 2 / KIDS).next_power_of_two()
+     }
++    /// Of the positions with lists, and of their turns (in eights), so many stay at most when the store is moved together.
++    pub(crate) fn stay(&self) -> (usize, usize) {
++        ((self.grown as usize / 4).max(1), (self.acts as usize / 16 * 5).max(64))
++    }
+     pub(crate) fn cfg(&self) -> WCfg {
+         assert!(self.nodes < 1 << NODE_BITS && self.acts < ENDED && self.ring.is_power_of_two() && self.known.is_power_of_two() && self.ring as usize > 8 * WMAX && self.width as usize <= WMAX);
+         WCfg { c: self.c, fpu: self.fpu, even: self.even, cap: self.cap, share: self.share, first: self.first, pair_n: self.pair_n, seq: self.seq.min(16), max_nodes: self.nodes, max_grown: self.grown, max_acts: self.acts, ring: self.ring, known_mask: self.known - 1, kid_mask: self.buckets() as u32 - 1, round: 1, grow: self.grow, other: self.other, odds: [0.0; LISTS + 1] }
+@@ -553,13 +557,13 @@ impl<C: Sea> Waves<C> {
+             return room;
+         }
+         let mut to = std::mem::take(&mut self.to);
+-        let most = (self.how.grown as usize / 4).max(1);
++        let (most, most_acts) = self.how.stay();
+         let k = self.sea.store();
+         let n = k.count.nodes as usize;
+         to.clear();
+         to.resize(n, NONE);
+-        // how many positions with lists lie under the root, by their lines
+-        let mut with = vec![0u32; 1 << 12];
++        // how many positions with lists lie under the root, by their lines, and how much their turns take
++        let mut with = vec![(0usize, 0usize); 1 << 12];
+         to[root] = 0;
+         let by = first.map(|(x, turn)| (16 * (1 - x), turn as u32));
+         for i in root + 1..n {
+@@ -567,12 +571,13 @@ impl<C: Sea> Waves<C> {
+             if d.grown == 0 || d.len == 0 || to[d.parent as usize] == NONE { continue; }
+             if d.parent as usize == root && by.is_some_and(|(s, t)| d.pair >> s & 0xffff != t) { continue; }
+             to[i] = 0;
+-            with[(d.n as usize).min(4095)] += 1;
++            let w = &mut with[(d.n as usize).min(4095)];
++            *w = (w.0 + 1, w.1 + [0, 16].map(|s| (d.len >> s & 0xffff) as usize).iter().map(|l| l.div_ceil(ACT_STEP)).sum::<usize>());
+         }
+-        let (mut least, mut sum) = (4096, 1usize);
+-        while least > 0 && sum + with[least - 1] as usize <= most {
++        let (mut least, mut sum) = (4096, (1usize, 0usize));
++        while least > 0 && sum.0 + with[least - 1].0 <= most && sum.1 + with[least - 1].1 <= most_acts {
+             least -= 1;
+-            sum += with[least] as usize;
++            sum = (sum.0 + with[least].0, sum.1 + with[least].1);
+         }
+         // (a position comes after the one before it, and has no more lines, so what stays hangs together; everything moves down)
+         let (mut m, mut acts) = (0usize, 1usize);

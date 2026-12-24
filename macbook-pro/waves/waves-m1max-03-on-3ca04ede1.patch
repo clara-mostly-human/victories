@@ -1,0 +1,624 @@
+diff --git a/field-marshal/crates/gpusearch/examples/play.rs b/field-marshal/crates/gpusearch/examples/play.rs
+new file mode 100644
+index 000000000..7eec9a6ea
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/examples/play.rs
+@@ -0,0 +1,110 @@
++//! Two searches against each other in whole games on the GPU of a Mac, each with the same time a move, the same network, and the chip
++//! to itself while it thinks. Both keep their trees from tick to tick, and both fighters are always in sight:
++//!   play MAP NET.json PAIRS FIRST_PAIR MS A B
++//! A and B: `wWIDTH` the search in waves (`ocean`), waves of so many lines at most; `w8192k2` two waves in a hand-over;
++//!          else a way of `speed`, such as 2t8h128w2048n512.
++//! PLAY_ROOM=waves,flow in the environment: positions there is room for in the store of each (3000000,1200000).
++//! Every start is played twice, seats swapped. The first turns are drawn from the lines, so that no two starts are one game.
++//! A line a game as it ends (GAME, twice its start's number and one more with the seats swapped, A's points, how much more hp A had
++//! left, ticks, lines a move of A and of B, the latest move of each in ms), the score at the end.
++
++#[cfg(not(target_os = "macos"))]
++fn main() { println!("this needs the GPU of a Mac"); }
++
++#[cfg(target_os = "macos")]
++fn main() {
++    use std::time::{Duration, Instant};
++    use victris_engine::pvnet::PvNet;
++    use victris_engine::pvsearch::{outcome, pick, PvConfig, Rng};
++    use victris_engine::state::FState;
++    use victris_engine::{Engine, RawTurn, State};
++    use victris_gpusearch::flow::{open, Chip, Flow, FlowHow, Lead};
++    use victris_gpusearch::ocean::Ocean;
++    use victris_gpusearch::wave::{WaveHow, Waves};
++    use victris_gpusearch::Tables;
++
++    enum Side<'a> {
++        Waves(Box<Waves<Ocean>>),
++        Flow(Box<Flow<Box<dyn Chip + Send + 'a>>>, usize),
++    }
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    let n = |i: usize| a[i].parse::<usize>().expect("a number");
++    let (e, net) = (Engine::shipped(&a[0]), PvNet::load(std::path::Path::new(&a[1])).expect("the map's network").widened());
++    let (pairs, first, think) = (n(2), n(3), Duration::from_millis(n(4) as u64));
++    let rooms: Vec<u32> = std::env::var("PLAY_ROOM").unwrap_or("3000000,1200000".into()).split(',').map(|v| v.parse().expect("a number")).collect();
++    let cfg = PvConfig { lead_at: 256, corner: [2, 2], ..PvConfig::default() };
++    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    // (a way: a number, then letters with a number each, as `speed` reads them)
++    let set = |w: &str, c: char, or: u32| w.split_once(c).map_or(or, |(_, v)| v.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().expect("a number in a way"));
++    let mut by: Vec<Side> = a[5..7].iter().map(|w| match w.strip_prefix('w') {
++        Some(_) => {
++            let how = WaveHow { width: set(w, 'w', 8192), several: set(w, 'k', 1), ..WaveHow::with_room(rooms[0]) };
++            Side::Waves(Box::new(Waves::new(Ocean::open(vec![(&net, Tables::new(&e, true).unwrap())], &how).expect("the GPU"), &how)))
++        }
++        None => {
++            let how = FlowHow { most: set(w, 'w', 1024), known: set(w, 'n', 0) * 1024, ..FlowHow::with_room(rooms[1]) };
++            let chip = open(vec![(&net, Tables::new(&e, true).unwrap())], &how, if how.most > 2048 { 2048 } else { 1024 }, false, &NEVER).expect("the GPU");
++            let mut f = Flow::new(chip, &how);
++            f.ahead_of(set(w, 'k', 1));
++            f.under_way(how.most);
++            f.together(set(w, 't', 1), set(w, 'h', 128));
++            f.chip.look_up(how.known > 0);
++            let out = w.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().expect("batches out");
++            Side::Flow(Box::new(f), out)
++        }
++    }).collect();
++    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0); }
++    // The most tried turns of both fighters after `think` at `s`, the lines and how many ms late; the tree goes on from `old` if it can.
++    let ask = |by: &mut Side, old: Option<&State>, s: &State, think: Duration| -> ([Vec<(RawTurn, u32)>; 2], u32, f64) {
++        let begun = Instant::now();
++        let (until, lead) = (Some(begun + think), Lead { e: &e, cfg: &cfg, root: s });
++        let (root, lines) = match by {
++            Side::Waves(w) => {
++                if old.is_some_and(|o| w.advance_to(&e, o, s, &cfg)) { w.aim(s, &cfg) } else { w.plant(0, s, &cfg).unwrap() }
++                let lines = w.run(u32::MAX, until, 2, Some(&lead)).expect("the GPU answers");
++                (w.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
++            }
++            Side::Flow(f, out) => {
++                if old.is_some_and(|o| f.advance_to(&e, o, s, &cfg)) { f.aim(s, &cfg) } else { f.plant(0, s, &cfg).unwrap() }
++                let lines = f.run(u32::MAX, until, *out, Some(&lead)).expect("the GPU answers");
++                (f.root().map(|l| l.iter().map(|t| (t.0, t.1)).collect()), lines)
++            }
++        };
++        (root, lines, (begun.elapsed().as_secs_f64() - think.as_secs_f64()) * 1e3)
++    };
++    let mut got = Vec::new();
++    for k in first..first + pairs {
++        let mut both = 0.0;
++        for swap in 0..2 {
++            let (mut s, mut rng) = (e.new_match(9000 + k as i64), Rng::new(177 + k as u64));
++            let (mut before, mut moves, mut lines, mut late): (Option<State>, u32, [f64; 2], [f64; 2]) = (None, 0, [0.0; 2], [0.0; 2]);
++            while s.result.is_none() {
++                let mut pair = [RawTurn::IDLE; 2];
++                if (0..2).any(|x: usize| s.fighters[x].alive && s.fighters[x].state == FState::Idle) {
++                    moves += 1;
++                    for (p, q) in by.iter_mut().enumerate() {
++                        let seat = p ^ swap;
++                        let (root, l, ms) = ask(q, before.as_ref(), &s, think);
++                        (lines[p], late[p]) = (lines[p] + l as f64, late[p].max(ms));
++                        pair[seat] = pick(&root[seat], if s.tick < 12 { 1.0 } else { 0.0 }, &mut rng);
++                    }
++                } else {
++                    // (nobody can do anything this tick: the trees go along)
++                    for q in &mut by { ask(q, before.as_ref(), &s, Duration::ZERO); }
++                }
++                before = Some(s);
++                e.step(&mut s, &pair);
++            }
++            let z = outcome(&s).unwrap_or(0.0) as f64;
++            let points = (1.0 + if swap == 0 { z } else { -z }) / 2.0;
++            let each = lines.map(|l| l / moves.max(1) as f64);
++            println!("GAME {} {points} {} ticks {} lines {:.0} {:.0} late {:.1} {:.1}", 2 * k + swap, (s.fighters[swap].hp - s.fighters[1 - swap].hp).clamp(-100, 100), s.tick, each[0], each[1], late[0], late[1]);
++            both += points / 2.0;
++        }
++        got.push(both);
++    }
++    let c = got.len() as f64;
++    let m = got.iter().sum::<f64>() / c;
++    let sd = (got.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (c - 1.0).max(1.0)).sqrt();
++    println!("{} v {} on {}, {} ms a move: {} games, A scored {:.1}% +- {:.1}", a[5], a[6], a[0], think.as_millis(), 2 * got.len(), 100.0 * m, 196.0 * sd / c.sqrt());
++}
+diff --git a/field-marshal/crates/gpusearch/examples/waves.rs b/field-marshal/crates/gpusearch/examples/waves.rs
+index 612ce460e..66bc2a1cf 100644
+--- a/field-marshal/crates/gpusearch/examples/waves.rs
++++ b/field-marshal/crates/gpusearch/examples/waves.rs
+@@ -4,7 +4,7 @@
+ //! in a hand-over of its own, at a tree of about 500,000 lines; then the moves of `game::game`, played as `speed` plays them, two
+ //! waves out. WAVES_ONLY=steps or =moves in the environment: only that. WAVES_OUT=3: so many waves out.
+ //! GPUSEARCH_NINE=MODEL,MODEL,MODEL (or `core`) and GPUSEARCH_NINE_HOW: the Neural Engine and the core beside it (`Ocean::open`).
+-//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4: other settings of `WaveHow`.
++//! WAVES_SET=cap=1,grow=1,share=0.25,first=32,pair_n=64,seq=4,several=2: other settings of `WaveHow`.
+ 
+ #[cfg(not(target_os = "macos"))]
+ fn main() { println!("this needs the GPU of a Mac"); }
+@@ -37,6 +37,7 @@ fn main() {
+             "first" => how.first = v.parse().unwrap(),
+             "pair_n" => how.pair_n = v.parse().unwrap(),
+             "seq" => how.seq = v.parse().unwrap(),
++            "several" => how.several = v.parse().unwrap(),
+             _ => panic!("no setting {k}"),
+         }
+     }
+diff --git a/field-marshal/crates/gpusearch/src/gather.rs b/field-marshal/crates/gpusearch/src/gather.rs
+index 2dbcd9ba2..bead5c3dd 100644
+--- a/field-marshal/crates/gpusearch/src/gather.rs
++++ b/field-marshal/crates/gpusearch/src/gather.rs
+@@ -44,7 +44,7 @@ impl Gather {
+     }
+     pub fn stay_ready(&self) { unsafe { gm_ready(self.g.0) } }
+     fn steps(&self, n: u32) -> Vec<Step> {
+-        let s = |k: i32, groups: u32| Step { kernel: k, args: -1, level: 0, groups: [groups, 1, 1], threads: [32, 1, 1] };
++        let s = |k: i32, groups: u32| Step { kernel: k, args: -1, level: 0, wave: 0, groups: [groups, 1, 1], threads: [32, 1, 1] };
+         let by = |k: i32, at: usize| Step { args: (offset_of!(Got, args) + 16 * at) as i32, ..s(k, 0) };
+         let one = Step { threads: [1; 3], ..s(3, 1) };
+         let blocks = n.div_ceil(BLOCK);
+diff --git a/field-marshal/crates/gpusearch/src/ocean.rs b/field-marshal/crates/gpusearch/src/ocean.rs
+index 05538e99f..af8109682 100644
+--- a/field-marshal/crates/gpusearch/src/ocean.rs
++++ b/field-marshal/crates/gpusearch/src/ocean.rs
+@@ -17,12 +17,15 @@ use victris_engine::pvnet::PvNet;
+ const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"), "\n", include_str!("wave.metal"));
+ /// What `gather.metal` builds on: all but the steps of a wave.
+ const STORE: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.metal"), "\n", include_str!("tree.h"), "\n", include_str!("lists.metal"), "\n", include_str!("sea.metal"), "\n", include_str!("lanes.h"), "\n", include_str!("wave.h"));
+-const NAMES: [&str; 15] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open"];
++const NAMES: [&str; 16] = ["w_split", "w_walk", "w_lists", "w_leaf", "first", "second", "third", "w_back", "w_plant", "w_read", "w_beat", "w_send", "w_late", "w_mend", "w_open", "w_grow"];
+ const PLANT: i32 = 8;
+ const READ: i32 = 9;
+ const BEAT: i32 = 10;
+ const OPEN: i32 = 14;
++const GROW: i32 = 15;
+ 
++/// Waves in one hand-over, at most.
++const SEVERAL: u32 = 8;
+ /// A step of a wave, for `gm_wave` in `shim.m`.
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+@@ -31,29 +34,32 @@ pub(crate) struct Step {
+     /// where in `WCount` its number of thread groups is, below 0: `groups` has it
+     pub(crate) args: i32,
+     pub(crate) level: u32,
++    /// of which wave of the hand-over it is
++    pub(crate) wave: u32,
+     pub(crate) groups: [u32; 3],
+     pub(crate) threads: [u32; 3],
+ }
+ /// Kernel `kernel` over as many thread groups as `WCount::args[at]` says (`A_WALK` and so on in `wave.h`).
+ fn step(kernel: i32, at: usize) -> Step {
+     let threads = if NAMES[kernel as usize] == "first" { [32, 4, 1] } else { [32, 1, 1] };
+-    Step { kernel, args: (offset_of!(WCount, args) + 12 * at) as i32, level: 0, groups: [0; 3], threads }
++    Step { kernel, args: (offset_of!(WCount, args) + 12 * at) as i32, level: 0, wave: 0, groups: [0; 3], threads }
+ }
+ /// The steps of a wave with a name for each.
+ fn wave_steps() -> Vec<(String, Step)> {
+-    let one = Step { kernel: OPEN, args: -1, level: 0, groups: [1; 3], threads: [1; 3] };
+-    // (the levels stand behind the seven others in `WCount::args`)
++    let one = Step { kernel: OPEN, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3] };
++    // (the levels stand behind the eight others in `WCount::args`)
+     let mut s: Vec<Step> = std::iter::once(one).chain((0..LEVELS).map(|l| Step { level: l as u32, ..step(0, STEPS - LEVELS + l) })).collect();
+     // (walk, lists, leaf, the network's three, back: as they come in `NAMES` and in `WCount::args`)
+     s.extend((0..7).map(|k| step(1 + k as i32, k)));
++    s.insert(2 + LEVELS, step(GROW, 7));
+     s.into_iter().map(|s| (NAMES[s.kernel as usize].trim_start_matches("w_").to_string() + &if s.kernel == 0 { format!(" {}", s.level) } else { String::new() }, s)).collect()
+ }
+ /// The first `n` places of the Neural Engine that a hand-over names, a thread a board.
+ fn places(kernel: &str, n: u32) -> Step {
+-    Step { kernel: NAMES.iter().position(|k| *k == kernel).unwrap() as i32, args: -1, level: 0, groups: [n * PLACE_VIEWS as u32 / 32, 1, 1], threads: [32, 1, 1] }
++    Step { kernel: NAMES.iter().position(|k| *k == kernel).unwrap() as i32, args: -1, level: 0, wave: 0, groups: [n * PLACE_VIEWS as u32 / 32, 1, 1], threads: [32, 1, 1] }
+ }
+ fn plant_steps() -> Vec<Step> {
+-    let one = Step { kernel: PLANT, args: -1, level: 0, groups: [1; 3], threads: [1; 3] };
++    let one = Step { kernel: PLANT, args: -1, level: 0, wave: 0, groups: [1; 3], threads: [1; 3] };
+     vec![one, step(READ, 2), step(4, 3), step(5, 4), step(6, 5), step(7, 6), step(2, 1)]
+ }
+ 
+@@ -208,9 +214,12 @@ pub struct Ocean {
+     nine: Option<Nine>,
+     wave: Vec<(String, Step)>,
+     plant: Vec<Step>,
+-    /// hand-overs so far, and the ones that came back; `WCount::now` and `begun` when none had
++    /// waves handed over so far, and the ones that came back; `WCount::now` and `begun` when none had
+     handed: u32,
+     came: u32,
++    /// the waves of each hand-over that is out; and hand-overs so far
++    each: VecDeque<u32>,
++    turn: i32,
+     began: u32,
+     begun: u32,
+     broke: bool,
+@@ -261,7 +270,7 @@ impl Ocean {
+             now: 0, cfg: g.shared(10, 1)?, count: g.shared(11, 1)?, fresh: g.shared(12, 1)?, seen: g.shared(13, views)?,
+             nodes: g.shared(14, how.nodes as usize)?, pos: g.shared(15, how.grown as usize)?, acts: g.shared(16, how.acts as usize * 8)?, kids: g.shared(17, how.buckets() * 4)?,
+             boards: g.shared(20, how.known as usize)?, rows: g.shared(19, how.ring as usize * OUT)?, filled: g.shared(21, PLACES + PLACES * PLACE_VIEWS * size_of::<WAway>() / 4)?, nine: None,
+-            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
++            wave: wave_steps(), plant: plant_steps(), handed: 0, came: 0, began: 0, begun: 0, each: VecDeque::new(), turn: 0, broke: false, last: Instant::now(), spent: 0.0, maps, gather: None, by_core: false,
+         };
+         for m in &o.maps[1..] {
+             for (slot, id) in [(10, o.cfg.id), (11, o.count.id), (12, o.fresh.id), (13, o.seen.id), (14, o.nodes.id), (15, o.pos.id), (16, o.acts.id), (17, o.kids.id), (19, o.rows.id), (20, o.boards.id), (21, o.filled.id)] {
+@@ -339,9 +348,9 @@ impl Ocean {
+         if self.handed == self.came { (self.began, self.begun, self.handed, self.came) = (self.count[0].now, self.count[0].begun, 0, 0); }
+         WAsk { now: self.began.wrapping_add(self.handed).wrapping_add(1), ..*ask }
+     }
+-    /// Whether the wave that just came back was begun by the GPU at all.
++    /// Whether the waves that just came back were begun by the GPU at all.
+     fn whole(&mut self) -> bool {
+-        self.came = self.came.wrapping_add(1);
++        self.came = self.came.wrapping_add(self.each.pop_front().unwrap_or(1));
+         // (the GPU may be at work on the next one, which counts on)
+         let now = unsafe { std::ptr::read_volatile(&(*self.count.p).begun) };
+         let ok = now.wrapping_sub(self.begun.wrapping_add(self.came)) as i32 >= 0;
+@@ -396,14 +405,32 @@ impl Sea for Ocean {
+             n.waves[0] = n.waves[0].wrapping_add(1);
+             n.out.push_back(ask.from[..ask.late as usize].to_vec());
+         }
++        // (several waves one after another: what the Neural Engine has done goes in with the first, and the last one fills its places)
++        let waves = if plant { 1 } else { ask.waves.clamp(1, SEVERAL) };
++        let mut asks = vec![ask; waves as usize];
++        let n = steps.len();
++        for k in 1..waves {
++            asks[k as usize].now = ask.now.wrapping_add(k);
++            asks[k as usize].late = 0;
++            asks[k as usize - 1].away = 0;
++            steps.extend_from_within(..n);
++        }
++        for (k, s) in steps.iter_mut().enumerate() { s.wave = (k / n) as u32; }
++        if waves > 1 {
++            let name = |s: &Step| NAMES[s.kernel as usize];
++            steps.retain(|s| match name(s) { "w_late" | "w_mend" => s.wave == 0, "w_send" => s.wave + 1 == waves, _ => true });
++        }
++        self.each.push_back(waves);
+         // (each of those out has an event of its own)
+-        let place = self.handed as i32 & 7;
+-        unsafe { gm_wave(self.maps[self.now].g.0, &ask as *const WAsk as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), place) };
++        let place = self.turn & 7;
++        self.turn = self.turn.wrapping_add(1);
++        unsafe { gm_wave(self.maps[self.now].g.0, asks.as_ptr() as *const c_void, size_of::<WAsk>(), offset_of!(WAsk, level), steps.as_ptr(), steps.len() as i32, self.counts(), place) };
+         if let Some(n) = &self.nine {
+             for p in &ask.into[..ask.away as usize] { unsafe { gm_nine_put(n.q, self.maps[self.now].g.0, self.now as i32, place, *p as i32) }; }
+         }
+-        self.handed = self.handed.wrapping_add(1);
++        self.handed = self.handed.wrapping_add(waves);
+     }
++    fn several(&self) -> u32 { SEVERAL }
+     fn done(&mut self, wait: f64) -> Result<bool, Lost> {
+         let g = self.maps[self.now].g.0;
+         let patience = if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
+@@ -451,6 +478,7 @@ impl Sea for Ocean {
+         }
+         if all {
+             self.came = self.handed;
++            self.each.clear();
+             if std::mem::take(&mut self.broke) {
+                 let new = self.maps.iter().filter(|m| unsafe { gm_anew(m.g.0) == 1 }).count();
+                 eprintln!("gpu waves: a wave broke; {new} of {} maps have new queues", self.maps.len());
+diff --git a/field-marshal/crates/gpusearch/src/shim.m b/field-marshal/crates/gpusearch/src/shim.m
+index 36a71ce0b..fdba7104b 100644
+--- a/field-marshal/crates/gpusearch/src/shim.m
++++ b/field-marshal/crates/gpusearch/src/shim.m
+@@ -344,19 +344,19 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
+ }
+ // A wave (ocean.rs): its steps one after another in one encoder. A step's number of thread groups is in buffer `counts` at `args`,
+ // where the steps before it wrote it, or, with `args` below 0, in `groups`. Every kernel sees `ask` in slot 30, with the step's level
+-// in it at `level_at`.
++// in it at `level_at`; with several waves there is an `ask` for each, one after another.
+ typedef struct {
+     int32_t kernel, args;
+-    uint32_t level, groups[3], threads[3];
++    uint32_t level, wave, groups[3], threads[3];
+ } Step;
+ static void wave_steps(Search* g, id<MTLCommandBuffer> cb, const void* ask, size_t len, size_t level_at, const Step* s, int n, int counts) {
+     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+     char said[512];
+-    memcpy(said, ask, len < sizeof said ? len : sizeof said);
+     for (int i = 0; i < 30; i++)
+         if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:0 atIndex:i];
+     for (int i = 0; i < n; i++) {
+-        if (i == 0 || s[i].level != s[i - 1].level) {
++        if (i == 0 || s[i].level != s[i - 1].level || s[i].wave != s[i - 1].wave) {
++            memcpy(said, (const char*)ask + len * s[i].wave, len);
+             memcpy(said + level_at, &s[i].level, 4);
+             [e setBytes:said length:len atIndex:30];
+         }
+diff --git a/field-marshal/crates/gpusearch/src/wave.cpp b/field-marshal/crates/gpusearch/src/wave.cpp
+index a508faa5d..f268b7ed6 100644
+--- a/field-marshal/crates/gpusearch/src/wave.cpp
++++ b/field-marshal/crates/gpusearch/src/wave.cpp
+@@ -94,19 +94,16 @@ static void wave_plant(const Wave& t) {
+ }
+ // SIMD group `g`: a position that a second line came to, and both fighters' lists there
+ static void wave_lists(const Wave& t, const World& c, const GAims& aim, uint g) {
+-    if (g >= t.N->growing) return;
+-    wave_grow(t, c, g);
+-    uint node = t.lines[t.grow[g]].node;
++    if (g / 2 >= t.N->growing) return;
++    uint x = g & 1, node = t.lines[t.grow[g / 2]].node;
+     WNode& d = t.nodes[node];
+-    for (uint x = 0; x < 2; x++) {
+-        uint code[TURNS_MAX];
+-        float prior[TURNS_MAX];
+-        int n = turns(c, t.pos[d.grown - 1], (int)x, aim, code);
+-        shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, n, code, prior);
+-        uint at = aadd(&t.N->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
+-        for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
+-        lists_at(t, node, x, at, (uint)n);
+-    }
++    uint code[TURNS_MAX];
++    float prior[TURNS_MAX];
++    int n = turns(c, t.pos[d.grown - 1], (int)x, aim, code);
++    shares(t.rows + (size_t)(d.at[x] & (t.C->ring - 1)) * OUT + 1, t.C->even, n, code, prior);
++    uint at = aadd(&t.N->acts, ((uint)n + ACT_STEP - 1) / ACT_STEP);
++    for (int i = 0; i < n; i++) new_act(t.acts[at * ACT_STEP + i], code[i], prior[i]);
++    lists_at(t, node, x, at, (uint)n);
+ }
+ 
+ // The items of a step, in the order they come or, with `mixed`, in another one each time: nothing may hang on it.
+@@ -203,6 +200,7 @@ void gs_wave_down(const Tables* w, const WaveAt* at, const WAsk* a, const GAims*
+     Wave l = wave_at(at, &one);
+     for (one.level = 0; one.level < one.levels; one.level++) each(N.args[A_SPLIT + one.level][0], how, [&](uint i) { wave_split(l, i, 0); });
+     each(32 * N.args[A_WALK][0], how, [&](uint i) { wave_walk(t, i); });
++    each(32 * N.args[A_GROW][0], how, [&](uint i) { wave_grow(t, c, i); });
+     each(N.args[A_LISTS][0], how, [&](uint i) { wave_lists(t, c, *aim, i); });
+     each(32 * N.args[A_LEAF][0], how, [&](uint i) {
+         wave_leaf(t, c, i);
+@@ -215,7 +213,7 @@ void gs_wave_up(const Tables* w, const WaveAt* at, const WAsk* a, const GAims* a
+     if (plant) {
+         World c = world(w);
+         wave_back(t, out, 0);
+-        wave_lists(t, c, *aim, 0);
++        for (uint x = 0; x < 2; x++) wave_lists(t, c, *aim, x);
+         return;
+     }
+     each(32 * t.N->args[A_BACK][0], how, [&](uint i) { wave_back(t, out, i); });
+diff --git a/field-marshal/crates/gpusearch/src/wave.h b/field-marshal/crates/gpusearch/src/wave.h
+index da3e47856..1bca67e55 100644
+--- a/field-marshal/crates/gpusearch/src/wave.h
++++ b/field-marshal/crates/gpusearch/src/wave.h
+@@ -122,7 +122,7 @@ struct WAsk {
+     uint now;                     // the wave's number, not that of the one before
+     uint away, late;              // the Neural Engine's places to fill, and to empty
+     uint x_row, y_row;            // numbers from one board to the next there, in and out
+-    uint levels, spare;           // steps of `wave_split` that are handed over
++    uint levels, waves;           // steps of `wave_split` that are handed over; waves in the hand-over
+     uint into[PLACES_MOST], from[PLACES_MOST];
+     HALVES x_at[PLACES_MOST];     // and where they lie: the inputs of those to fill, the answers of those to empty
+     HALVES y_at[PLACES_MOST];
+@@ -134,6 +134,7 @@ struct WAsk {
+ #define A_SECOND 4
+ #define A_THIRD 5
+ #define A_BACK 6
++#define A_GROW 7
+ #define A_SPLIT 8                 /* and one for every level more */
+ #define A_ALL (A_SPLIT + LEVELS)
+ struct WCount {
+@@ -280,6 +281,7 @@ inline void wave_open(thread const Wave& t) {
+     N.leaves = 0;
+     N.growing = 0;
+     args_to(N.args[A_WALK], 0, 1);
++    args_to(N.args[A_GROW], 0, 1);
+     args_to(N.args[A_LISTS], 0, 1);
+     args_to(N.args[A_LEAF], 0, 1);
+     args_to(N.args[A_FIRST], 1, 0);
+@@ -732,8 +734,9 @@ inline void wave_walk(thread const Wave& t, uint me) {
+         L.leaf = k + 1;
+     }
+     if (state == L_GROW) {
+-        uint k = aadd(&t.N->growing, 1);
+-        aadd(&t.N->args[A_LISTS][0], 1);
++        // (the game is played on to 32 of them at a time, then each has a SIMD group for either fighter's list)
++        uint k = more(&t.N->growing, &t.N->args[A_GROW][0], 1, 5);
++        aadd(&t.N->args[A_LISTS][0], 2);
+         t.grow[k] = me;
+     }
+     if (state == L_STOP) aadd(&t.N->stopped, 1);
+diff --git a/field-marshal/crates/gpusearch/src/wave.metal b/field-marshal/crates/gpusearch/src/wave.metal
+index 6c0037a3a..eba8904f5 100644
+--- a/field-marshal/crates/gpusearch/src/wave.metal
++++ b/field-marshal/crates/gpusearch/src/wave.metal
+@@ -23,7 +23,7 @@ kernel void w_plant(SEA) {
+     args_to(N.args[A_SECOND], H2 / 32, 0);
+     args_to(N.args[A_THIRD], OUT / 24, 0);
+     args_to(N.args[A_BACK], 1, 1);
+-    args_to(N.args[A_LISTS], 1, 1);
++    args_to(N.args[A_LISTS], 2, 1);
+     N.lines_now = 1;
+     N.leaves = 1;
+     N.growing = 1;
+@@ -51,27 +51,27 @@ kernel void w_walk(SEA, uint i [[thread_position_in_grid]]) {
+     WAVE;
+     wave_walk(t, i);
+ }
+-// a SIMD group a position that a second line came to: its place in the store, and both fighters' lists there
++// 32 positions a SIMD group (in the step after it, it would be one: the game is long, and every other thread would wait for it)
++kernel void w_grow(TABLES, SEA, uint i [[thread_position_in_grid]]) {
++    WORLD;
++    WAVE;
++    wave_grow(t, c, i);
++}
++// a SIMD group a list: fighter `g & 1`'s at a position that a second line came to
+ kernel void w_lists(TABLES, constant GAims& aim [[buffer(9)]], SEA, uint g [[threadgroup_position_in_grid]], uint m [[thread_index_in_simdgroup]]) {
+     threadgroup uint codes[TURNS_MAX];
+     threadgroup float4 pool[TURNS_MAX / 4];
+     threadgroup float* part = (threadgroup float*)pool;
+     WORLD;
+     WAVE;
+-    if (g >= count->growing) return;
+-    uint node = t.lines[t.grow[g]].node, at[2] = {nodes[node].at[0], nodes[node].at[1]};
+-    if (m == 0) wave_grow(t, c, g);
+-    threadgroup_barrier(mem_flags::mem_device);
+-    uint place = nodes[node].grown - 1;
+-    for (uint x = 0; x < 2; x++) {
+-        float4 z = float4(((device const packed_half4*)(rows + (size_t)(at[x] & (cfg.ring - 1)) * OUT + 1))[way_of(m)]);
+-        GF f = pos[place].f[x], o = pos[place].f[1 - x];
+-        uint total = listed(c, f, o, (int)x, aim, z, cfg.even, m, codes, part);
+-        uint from = simd_broadcast_first(m == 0 ? aadd(&count->acts, (total + ACT_STEP - 1) / ACT_STEP) : 0u);
+-        for (uint i = m; i < total; i += 32) new_act(acts[from * ACT_STEP + place_of(pool, total, i)], codes[i], part[i]);
+-        if (m == 0) lists_at(t, node, x, from, total);
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+-    }
++    if (g / 2 >= count->growing) return;
++    uint x = g & 1, node = t.lines[t.grow[g / 2]].node, at = nodes[node].at[x], place = nodes[node].grown - 1;
++    float4 z = float4(((device const packed_half4*)(rows + (size_t)(at & (cfg.ring - 1)) * OUT + 1))[way_of(m)]);
++    GF f = pos[place].f[x], o = pos[place].f[1 - x];
++    uint total = listed(c, f, o, (int)x, aim, z, cfg.even, m, codes, part);
++    uint from = simd_broadcast_first(m == 0 ? aadd(&count->acts, (total + ACT_STEP - 1) / ACT_STEP) : 0u);
++    for (uint i = m; i < total; i += 32) new_act(acts[from * ACT_STEP + place_of(pool, total, i)], codes[i], part[i]);
++    if (m == 0) lists_at(t, node, x, from, total);
+ }
+ kernel void w_leaf(TABLES, SEA, NETIN, uint i [[thread_position_in_grid]]) {
+     WORLD;
+diff --git a/field-marshal/crates/gpusearch/src/wave.rs b/field-marshal/crates/gpusearch/src/wave.rs
+index c53575ef5..d57e2623c 100644
+--- a/field-marshal/crates/gpusearch/src/wave.rs
++++ b/field-marshal/crates/gpusearch/src/wave.rs
+@@ -44,7 +44,7 @@ pub struct WBoard { pub name: [u32; 2], pub now: u32, pub row: u32 }
+ pub struct WCfg { pub c: f32, pub fpu: f32, pub even: f32, pub cap: f32, pub share: f32, pub first: u32, pub pair_n: u32, pub seq: u32, pub max_nodes: u32, pub max_grown: u32, pub max_acts: u32, pub ring: u32, pub known_mask: u32, pub kid_mask: u32, pub round: u32, pub grow: f32, pub odds: [f32; LISTS + 1] }
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+-pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub spare: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
++pub struct WAsk { pub value: u32, pub width: u32, pub stop: u32, pub root: u32, pub first_x: i32, pub first_turn: u32, pub level: u32, pub now: u32, pub away: u32, pub late: u32, pub x_row: u32, pub y_row: u32, pub levels: u32, pub waves: u32, pub into: [u32; PLACES_MOST], pub from: [u32; PLACES_MOST], pub x_at: [u64; PLACES_MOST], pub y_at: [u64; PLACES_MOST] }
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug)]
+ pub struct WCount {
+@@ -60,7 +60,7 @@ pub struct WCount {
+ pub struct GFresh { pub now: u32, pub n: u32, pub had: u32, pub lists: u32 }
+ 
+ impl WAsk {
+-    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, spare: 0, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
++    pub fn new(root: u32, width: u32) -> WAsk { WAsk { value: 0, width, stop: u32::MAX, root, first_x: -1, first_turn: 0, level: 0, now: 0, away: 0, late: 0, x_row: 0, y_row: 0, levels: LEVELS as u32, waves: 1, into: [0; PLACES_MOST], from: [0; PLACES_MOST], x_at: [0; PLACES_MOST], y_at: [0; PLACES_MOST] } }
+ }
+ /// A board with the Neural Engine.
+ #[repr(C)]
+@@ -77,6 +77,8 @@ pub struct WaveHow {
+     pub width: u32,
+     pub share: f32,
+     pub first: u32,
++    /// waves in one hand-over, while nobody else wants the GPU: it stands still between two hand-overs, and not between two waves of one
++    pub several: u32,
+     /// a turn gets at most 1 + `cap` x its lines so far of a wave, the position after a pair of turns 1 + `grow` x
+     pub cap: f32,
+     pub grow: f32,
+@@ -96,7 +98,7 @@ impl WaveHow {
+     pub fn with_room(nodes: u32) -> WaveHow {
+         let d = PvConfig::default();
+         let grown = nodes / 2;
+-        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
++        WaveHow { c: d.c, fpu: d.fpu, even: d.even, width: 4096, share: 0.25, first: 32, several: 2, cap: 1.0, grow: 1.0, pair_n: 64, seq: 4, nodes, grown, acts: grown * 5 + 400_000, ring: 1 << 20, known: 1 << 20 }
+     }
+     pub(crate) fn buckets(&self) -> usize {
+         (self.nodes as usize * 2 / KIDS).next_power_of_two()
+@@ -130,6 +132,8 @@ pub trait Sea {
+     fn aims(&mut self) -> &mut GAims;
+     /// Hands a wave over; with `plant` the first position of all goes through the network and gets its lists.
+     fn go(&mut self, ask: &WAsk, plant: bool);
++    /// Waves that it takes in one hand-over (`WAsk::waves`), at most.
++    fn several(&self) -> u32 { 1 }
+     /// Whether the oldest hand-over is done, after a wait of up to `wait` seconds. Err: it took longer than one ever should.
+     fn done(&mut self, wait: f64) -> Result<bool, Lost>;
+     /// After a loss: whether nothing is out any more.
+@@ -212,14 +216,16 @@ pub struct Waves<C: Sea> {
+     pub share: &'static Share,
+     purse: Purse,
+     clock: Instant,
+-    /// when each wave that is out was handed over, and when the last one came back
+-    began: VecDeque<Instant>,
++    /// when each hand-over that is out went, with how many waves, and when the last one came back
++    began: VecDeque<(Instant, u32)>,
+     ended: Instant,
+     /// seconds the GPU works on a wave, by the last ones, and what was paid for those that have not told theirs yet
+     cost: f64,
+-    paid: VecDeque<f64>,
++    paid: VecDeque<(f64, u32)>,
+     /// how often the store was moved together, and the seconds it took
+     pub moved: (u32, f64),
++    /// how long that took the last time
++    takes: f64,
+     pub waves: u64,
+     /// seconds the core stood waiting
+     pub idle: f64,
+@@ -233,11 +239,13 @@ impl<C: Sea> Waves<C> {
+         let k = sea.store();
+         assert!(k.nodes.len() >= how.nodes as usize && k.pos.len() >= how.grown as usize && k.acts.len() >= how.acts as usize * ACT_STEP && k.kids.len() == how.buckets() * KIDS);
+         *k.cfg = how.cfg();
+-        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
++        Waves { sea, how: *how, root: 0, out: 0, lost: false, led: 0, pace: 1e-3, share: &SHARE, purse: Purse::default(), clock: Instant::now(), began: VecDeque::new(), ended: Instant::now(), cost: 0.0, paid: VecDeque::new(), moved: (0, 0.0), takes: 0.0, waves: 0, idle: 0.0, to: Vec::new(), kept: 0 }
+     }
+     pub fn lost(&self) -> bool { self.lost }
+     /// Most lines of a wave from now on.
+     pub fn set_width(&mut self, width: u32) { self.how.width = width.clamp(1, WMAX as u32); }
++    /// Waves in a hand-over from now on.
++    pub fn set_several(&mut self, waves: u32) { self.how.several = waves.max(1); }
+     /// Whether the search can be used: after a loss, once all that was out has ended. The tree is gone then.
+     pub fn recover(&mut self) -> bool {
+         if self.lost && self.sea.back() {
+@@ -269,23 +277,24 @@ impl<C: Sea> Waves<C> {
+         let ask = &WAsk { levels: (unsafe { std::ptr::read_volatile(&self.sea.store().count.reach) } + 5).clamp(10, LEVELS as u32), ..*ask };
+         self.sea.go(ask, plant);
+         self.out += 1;
+-        self.began.push_back(Instant::now());
+-        self.purse.pays(self.cost);
+-        self.paid.push_back(self.cost);
++        self.began.push_back((Instant::now(), ask.waves));
++        let cost = self.cost * ask.waves as f64;
++        self.purse.pays(cost);
++        self.paid.push_back((cost, ask.waves));
+     }
+     /// The oldest wave is back. Those that have told how long the GPU worked on them have cost that and not what was paid.
+     fn came(&mut self) {
+         self.out -= 1;
+         let now = Instant::now();
+-        let from = self.began.pop_front().map_or(self.ended, |b| b.max(self.ended));
++        let (from, waves) = self.began.pop_front().map_or((self.ended, 1), |(b, waves)| (b.max(self.ended), waves));
+         // (one that hung for once must not end the moves after it early)
+-        self.pace += 0.3 * (now.saturating_duration_since(from).min(GRACE).as_secs_f64() - self.pace);
++        self.pace += 0.3 * (now.saturating_duration_since(from).min(GRACE).as_secs_f64() / waves as f64 - self.pace);
+         self.ended = now;
+         let (n, seconds) = self.sea.spent();
+         if n > 0 {
+-            let paid: f64 = self.paid.drain(..n.min(self.paid.len())).sum();
++            let (paid, waves) = self.paid.drain(..n.min(self.paid.len())).fold((0.0, 0), |(p, k), (q, w)| (p + q, k + w));
+             self.purse.pays(seconds - paid);
+-            self.cost = seconds / n as f64;
++            self.cost = seconds / waves.max(1) as f64;
+         }
+         // (some never tell: `worked` asked for them)
+         while self.paid.len() > self.out + 8 { self.paid.pop_front(); }
+@@ -401,7 +410,8 @@ impl<C: Sea> Waves<C> {
+         loop {
+             // (a wave that is out ends after the time is up by as long as is left of it)
+             let left = until.map(|u| u.saturating_duration_since(Instant::now()).as_secs_f64());
+-            let over = left.is_some_and(|l| l <= self.pace * (self.out as f64 + 0.5)) || self.visits() >= to;
++            let ahead_of_it = self.began.iter().map(|b| b.1).sum::<u32>() as f64 + 0.5;
++            let over = left.is_some_and(|l| l <= self.pace * ahead_of_it) || self.visits() >= to;
+             let (part, may) = self.may();
+             if self.out > 0 && (over || self.out >= if part.out >= 2 { ahead } else { 1 }) {
+                 let t = Instant::now();
+@@ -432,13 +442,20 @@ impl<C: Sea> Waves<C> {
+             // (the GPU may write there)
+             if unsafe { std::ptr::read_volatile(&self.sea.store().count.full) } != 0 {
+                 if !self.settle(until)? { break; }
++                // (what the time left is not enough for is done in the next move, whose tree is smaller too)
++                let t = Instant::now();
++                if ask.first_x < 0 && until.is_some_and(|u| u.saturating_duration_since(t).as_secs_f64() < self.takes) { break; }
+                 full += 1;
+                 if full > 8 || !self.make_room(None) { break; }
++                self.takes = t.elapsed().as_secs_f64();
+                 ask.root = self.root;
+                 continue;
+             }
++            // (no more of them than the time is enough for, and one by one beside others, who want the GPU in between)
++            let fit = left.map_or(f64::MAX, |l| l / self.pace.max(1e-6) - ahead_of_it + 1.0);
++            ask.waves = if part.out >= 2 { self.how.several.min(self.sea.several()).min(fit as u32).max(1) } else { 1 };
+             self.send(&ask, false);
+-            self.waves += 1;
++            self.waves += ask.waves as u64;
+         }
+         self.wait(until)?;
+         Ok(self.visits() - from)
+diff --git a/field-marshal/crates/gpusearch/tests/ocean.rs b/field-marshal/crates/gpusearch/tests/ocean.rs
+index 8e90e68fc..9363ccb1b 100644
+--- a/field-marshal/crates/gpusearch/tests/ocean.rs
++++ b/field-marshal/crates/gpusearch/tests/ocean.rs
+@@ -43,7 +43,7 @@ fn open(nets: &[PvNet], engines: &[Engine], how: &WaveHow, exact: bool) -> Optio
+ #[test]
+ fn the_tree_holds_together_through_a_game() {
+     let (nets, engines) = (MAPS.map(net), MAPS.map(Engine::shipped));
+-    let how = WaveHow { width: 2048, nodes: 300_000, grown: 150_000, acts: 1_500_000, ring: 1 << 18, known: 1 << 16, ..WaveHow::with_room(1) };
++    let how = WaveHow { width: 2048, several: 3, nodes: 300_000, grown: 150_000, acts: 1_500_000, ring: 1 << 18, known: 1 << 16, ..WaveHow::with_room(1) };
+     let Some(sea) = open(&nets, &engines, &how, false) else { return };
+     let mut w = Waves::new(sea, &how);
+     for (m, map) in MAPS.iter().enumerate() {

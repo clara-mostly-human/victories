@@ -1,0 +1,29 @@
+From 820e58f69dcaa01926e2aa6ad382dda0372879d3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 17:46:34 -0500
+Subject: [PATCH] joint: the core's root is matched with the waves' before its
+ first line
+
+Its first lines went down by its own list, and when the halves first told each other its turns' counts began at 0 while the root's own count did not: some 300 lines a move were counted at the root and at none of its turns. joint with JOINT_CHECK=1 on an M1 Max: 55 faults in 60 moves before, none now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ field-marshal/crates/gpusearch/src/joint.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/field-marshal/crates/gpusearch/src/joint.rs b/field-marshal/crates/gpusearch/src/joint.rs
+index 4df2b0494..4c6445418 100644
+--- a/field-marshal/crates/gpusearch/src/joint.rs
++++ b/field-marshal/crates/gpusearch/src/joint.rs
+@@ -118,6 +118,8 @@ impl<C: Chip, S: Sea> Joint<C, S> {
+         self.flow.apart(self.part, self.how.grain);
+         let (w, f) = (self.waves.at_root(), self.flow.root_at() as u32);
+         self.shared.push(Shared { w, f, at: Default::default(), turns: Default::default(), all: (0, 0.0), on: false, up: None });
++        // (before the core's first line: it is to pick from the waves' list, and what it counts there stays. A wave that is out changes no list)
++        self.begin(0);
+         Ok(())
+     }
+ 
+-- 
+2.43.0
+

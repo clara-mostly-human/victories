@@ -1,0 +1,14 @@
+[package]
+name = "victris-gpusearch"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[dependencies]
+victris-engine = { path = "../engine" }
+
+[workspace]
+[profile.release]
+opt-level = 3
+debug = 1

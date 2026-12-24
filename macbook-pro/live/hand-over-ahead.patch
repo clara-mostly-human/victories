@@ -1,0 +1,574 @@
+From 80bd61dee9af45beff0c7ad4789610a3e2e6d33f Mon Sep 17 00:00:00 2001
+From: Mike <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:33:47 -0500
+Subject: [PATCH] Search on the GPU: a second thread writes hand-overs down
+ ahead of time, and the core only gives the word
+
+Handing a batch over cost the core 47,000 to 68,000 cycles, nearly all of it Metal's own work on a command buffer. Now up to
+twelve wait on the GPU already, each for its number on a shared event; the core writes how much there is to do and sets the
+number, 7,000 to 11,700 cycles. Metal breaks off what has waited for five seconds, so a second after the core's last word
+those that wait are let go with nothing in them (tests/pause.rs). GPUSEARCH_AHEAD=0 is the way it was, to compare
+(examples/hand.rs times the hand-over by itself). A look whether a batch is there reads no clock any more.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../check/apple/Foundation/Foundation.h       |  19 ++
+ .../gpusearch/check/apple/Metal/Metal.h       |   1 +
+ .../crates/gpusearch/check/apple/os/lock.h    |   5 +
+ .../crates/gpusearch/examples/hand.rs         |  62 ++++++
+ field-marshal/crates/gpusearch/src/gpu.rs     |  28 ++-
+ field-marshal/crates/gpusearch/src/shim.m     | 204 ++++++++++++++++--
+ field-marshal/crates/gpusearch/tests/pause.rs |  54 +++++
+ 7 files changed, 349 insertions(+), 24 deletions(-)
+ create mode 100644 field-marshal/crates/gpusearch/check/apple/os/lock.h
+ create mode 100644 field-marshal/crates/gpusearch/examples/hand.rs
+ create mode 100644 field-marshal/crates/gpusearch/tests/pause.rs
+
+diff --git a/field-marshal/crates/gpusearch/check/apple/Foundation/Foundation.h b/field-marshal/crates/gpusearch/check/apple/Foundation/Foundation.h
+index f9dde9e..abbd97b 100644
+--- a/field-marshal/crates/gpusearch/check/apple/Foundation/Foundation.h
++++ b/field-marshal/crates/gpusearch/check/apple/Foundation/Foundation.h
+@@ -28,4 +28,23 @@ typedef struct { unsigned long state; id __unsafe_unretained* itemsPtr; unsigned
+ - (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState*)s objects:(id __unsafe_unretained[])b count:(NSUInteger)n;
+ @end
+ #define CLOCK_UPTIME_RAW 8
++#ifndef __APPLE__
+ uint64_t clock_gettime_nsec_np(int c);
++#endif
++// (for the thread that writes hand-overs down)
++#include <pthread.h>
++@protocol OS_dispatch_semaphore
++@end
++typedef id<OS_dispatch_semaphore> dispatch_semaphore_t;
++#define DISPATCH_TIME_FOREVER (~0ull)
++#define DISPATCH_TIME_NOW 0ull
++#define NSEC_PER_SEC 1000000000ull
++uint64_t dispatch_time(uint64_t from, int64_t ns);
++dispatch_semaphore_t dispatch_semaphore_create(long v);
++long dispatch_semaphore_wait(dispatch_semaphore_t s, uint64_t until);
++long dispatch_semaphore_signal(dispatch_semaphore_t s);
++#ifndef __APPLE__
++enum { QOS_CLASS_USER_INITIATED = 0x19 };
++int pthread_setname_np(const char* name);
++int pthread_set_qos_class_self_np(unsigned c, int r);
++#endif
+diff --git a/field-marshal/crates/gpusearch/check/apple/Metal/Metal.h b/field-marshal/crates/gpusearch/check/apple/Metal/Metal.h
+index dd1f0f2..f205871 100644
+--- a/field-marshal/crates/gpusearch/check/apple/Metal/Metal.h
++++ b/field-marshal/crates/gpusearch/check/apple/Metal/Metal.h
+@@ -34,6 +34,7 @@ typedef enum { MTLLanguageVersion4_0 } MTLLanguageVersion;
+ - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i;
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)p;
+ - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;
++- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)t;
+ - (void)endEncoding;
+ @end
+ @protocol MTLCommandBuffer
+diff --git a/field-marshal/crates/gpusearch/check/apple/os/lock.h b/field-marshal/crates/gpusearch/check/apple/os/lock.h
+new file mode 100644
+index 0000000..e0ff403
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/check/apple/os/lock.h
+@@ -0,0 +1,5 @@
++#pragma once
++typedef struct { uint32_t opaque; } os_unfair_lock;
++#define OS_UNFAIR_LOCK_INIT ((os_unfair_lock){0})
++void os_unfair_lock_lock(os_unfair_lock* l);
++void os_unfair_lock_unlock(os_unfair_lock* l);
+diff --git a/field-marshal/crates/gpusearch/examples/hand.rs b/field-marshal/crates/gpusearch/examples/hand.rs
+new file mode 100644
+index 0000000..54d3406
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/examples/hand.rs
+@@ -0,0 +1,62 @@
++//! What handing a batch to the GPU costs the core, in the search's own chip:
++//!   hand NETS_FOLDER BATCHES OUT [MICROSECONDS]
++//! The batches hold 1 to 300 empty positions, OUT are out at once, and between two of them the core is busy for so many
++//! microseconds (60), as with its tree. GPUSEARCH_AHEAD=0: the core writes every batch down itself when it is wanted.
++
++#[cfg(not(gpusearch))]
++fn main() {
++    println!("this needs a Mac with Metal 4");
++}
++
++/// instructions and processor cycles of this thread so far
++#[cfg(gpusearch)]
++fn work() -> [u64; 2] {
++    extern "C" {
++        fn thread_selfcounts(kind: u32, to: *mut u64, size: usize) -> i32;
++    }
++    let mut b = [0u64; 2];
++    unsafe { thread_selfcounts(1, b.as_mut_ptr(), 16) };
++    b
++}
++
++#[cfg(gpusearch)]
++fn main() {
++    use std::time::Instant;
++    use victris_engine::pvnet::PvNet;
++    use victris_engine::Engine;
++    use victris_gpusearch::flow::{Chip, FlowHow, SLOTS};
++    use victris_gpusearch::gpu::Metal;
++    use victris_gpusearch::Tables;
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    let (batches, out, pause) = (a[1].parse::<usize>().unwrap(), a[2].parse::<usize>().unwrap(), a.get(3).map_or(60.0, |v| v.parse::<f64>().unwrap()) * 1e-6);
++    let net = PvNet::load(std::path::Path::new(&format!("{}/columns-21.json", a[0]))).unwrap().widened();
++    let e = Engine::shipped("columns-21");
++    let mut chip = Metal::open(vec![(&net, Tables::new(&e, true).unwrap())], &FlowHow::with_room(100_000), 1024, false).unwrap();
++    chip.clear();
++    let (mut start, mut look, mut looks, mut idle) = ([0u64; 2], 0u64, 0u64, 0f64);
++    let from = Instant::now();
++    for i in 0..batches {
++        if i >= out {
++            // (every place its turn; looked at now and then, as in a search)
++            let t = Instant::now();
++            loop {
++                let c = work()[1];
++                let there = chip.done((i - out) % SLOTS, 0.0).expect("a batch is lost");
++                (look, looks) = (look + work()[1] - c, looks + 1);
++                if there { break; }
++                let w = Instant::now();
++                while w.elapsed().as_secs_f64() < 3e-6 {}
++                if t.elapsed().as_secs_f64() > 2.0 { panic!("no answer") }
++            }
++            idle += t.elapsed().as_secs_f64();
++        }
++        let w = Instant::now();
++        while w.elapsed().as_secs_f64() < pause {}
++        let c = work();
++        chip.start(i % SLOTS, 1 + i * 37 % 300);
++        let d = work();
++        start = [start[0] + d[0] - c[0], start[1] + d[1] - c[1]];
++    }
++    let took = from.elapsed().as_secs_f64();
++    println!("{out} out: {:.0} cycles and {:.0} instructions to hand a batch over; {:.0} cycles a look; {:.0} us a batch, {:.0} of them waiting", start[1] as f64 / batches as f64, start[0] as f64 / batches as f64, look as f64 / looks as f64, took / batches as f64 * 1e6, idle / batches as f64 * 1e6);
++}
+diff --git a/field-marshal/crates/gpusearch/src/gpu.rs b/field-marshal/crates/gpusearch/src/gpu.rs
+index 17511dd..cd41ece 100644
+--- a/field-marshal/crates/gpusearch/src/gpu.rs
++++ b/field-marshal/crates/gpusearch/src/gpu.rs
+@@ -16,7 +16,9 @@ extern "C" {
+     fn gm_bind(g: *mut c_void, slot: i32, b: i32);
+     fn gm_lend(from: *mut c_void, b: i32, to: *mut c_void, slot: i32);
+     fn gm_ready(g: *mut c_void);
++    fn gm_arm(g: *mut c_void, c: *const Cmd, n: i32, ahead: i32);
+     fn gm_go(g: *mut c_void, c: *const Cmd, n: i32, place: i32);
++    fn gm_time(g: *mut c_void, c: *const Cmd, n: i32) -> f64;
+     fn gm_beat(g: *mut c_void, kernel: i32) -> f64;
+     fn gm_trip(g: *mut c_void, c: *const Cmd, n: i32, armed: i32, t: *mut f64) -> i32;
+     fn gm_poll(g: *mut c_void, wait: f64, cold: f64) -> i32;
+@@ -40,6 +42,8 @@ const KERNELS: &str = concat!(include_str!("gs.h"), "\n", include_str!("net.meta
+ /// The kernels in the order a batch goes through them, and the one of `gm_beat`.
+ const KERNEL: [&str; STEPS + 1] = ["f_step", "f_read", "first", "second", "third", "f_learn", "f_beat"];
+ const STEPS: usize = 6;
++/// Batches that are with the GPU before the core knows what is in them, on each map (`shim.m`).
++const AHEAD: i32 = 12;
+ /// Views a tile of the second and third layer (`net.metal`).
+ const TILE: u32 = 16;
+ 
+@@ -264,6 +268,12 @@ impl Metal {
+         }
+         let known = (boards > 0).then_some(known);
+         let mut m = Metal { now: 0, size, nodes: vec![GNode::default(); n], table: vec![Kid::default(); buckets(n)], pos, acts, known, look_up: true, names: how.join != 0, handed: 0, spared: (0, 0), maps, last: Instant::now(), silent: None };
++        let ahead = std::env::var("GPUSEARCH_AHEAD").map_or(AHEAD, |v| v.parse().unwrap());
++        for map in 0..m.maps.len() {
++            m.now = map;
++            let c = m.steps(0, 1);
++            unsafe { gm_arm(m.maps[map].g.0, c.as_ptr(), c.len() as i32, ahead) };
++        }
+         // No search is to wait for memory or for a kernel's first run: all of the store is made ready
+         // here, and every kernel runs, on batches of one position, which is all zeros.
+         let (from, mut good, mut slow) = (Instant::now(), 0, Vec::new());
+@@ -328,11 +338,8 @@ impl Metal {
+         let c: Vec<Cmd> = (0..times).flat_map(|_| self.steps(0, n)[which.clone()].to_vec()).collect();
+         let g = self.maps[self.now].g.0;
+         self.maps[self.now].fresh[0] = GFresh::default();
+-        unsafe {
+-            gm_worked(g);
+-            gm_go(g, c.as_ptr(), c.len() as i32, 0);
+-            if gm_poll(g, FIRST, FIRST) == 1 { Ok(gm_worked(g)) } else { Err(Lost) }
+-        }
++        let t = unsafe { gm_time(g, c.as_ptr(), c.len() as i32) };
++        if t >= 0.0 { Ok(t) } else { Err(Lost) }
+     }
+     /// For measuring, with nothing out: a batch of `n` positions handed over and waited for (see
+     /// `gm_trip` for what the six numbers of seconds are).
+@@ -382,13 +389,16 @@ impl Chip for Metal {
+         self.hand_over(slot, n);
+     }
+     fn done(&mut self, slot: usize, wait: f64) -> Result<bool, Lost> {
+-        let patience = if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
++        let patience = || if self.last.elapsed().as_secs_f64() > 1.0 { COLD } else { PATIENCE };
+         if self.is_silent() {
+-            return silence(wait, patience);
++            return silence(wait, patience());
+         }
+         let g = self.maps[self.now].g.0;
+-        let r = if wait >= patience {
+-            unsafe { gm_poll(g, patience, COLD) }
++        // (the core looks after every few lines, and the clock would cost it more than the look)
++        let r = if wait <= 0.0 {
++            unsafe { gm_poll(g, 0.0, 0.0) }
++        } else if wait >= patience() {
++            unsafe { gm_poll(g, patience(), COLD) }
+         } else {
+             let from = Instant::now();
+             loop {
+diff --git a/field-marshal/crates/gpusearch/src/shim.m b/field-marshal/crates/gpusearch/src/shim.m
+index 75f60c7..9b90c89 100644
+--- a/field-marshal/crates/gpusearch/src/shim.m
++++ b/field-marshal/crates/gpusearch/src/shim.m
+@@ -6,14 +6,32 @@
+ // is run at a lower clock, stands still less for it, and stays there: on an M1 Max that took more than half of the lines side
+ // by side with two out (222k a move v 550k), and nothing with three. (Other work beside the batches does not help: the GPU
+ // takes turns between the two.)
++// Writing a hand-over down costs a core some 40,000 cycles, whatever is in it. So a thread of its own does that ahead of time
++// (`gm_arm`): the GPU has the next ones already, each waits for the core's word, and how much there is to do lies in memory.
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #include <math.h>
++#include <os/lock.h>
++#include <pthread.h>
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #define PLACES 8
++#define RING 32            /* hand-overs written down and not done, at most */
++#define STEPS_MOST 8
++#define WORDS 256          /* bytes of `Words`, and room behind them */
++
++typedef struct {
++    int kernel;
++    uint32_t groups[3], threads[3], value;
++} Cmd;
++// what the core says of a hand-over that waits: the value its kernels see, and the groups of each step
++typedef struct {
++    uint32_t value, spare[3], groups[STEPS_MOST][3];
++} Words;
+ 
+ @interface Search : NSObject {
+ @public
+@@ -35,16 +53,27 @@ @interface Search : NSObject {
+     id<MTLBuffer> waste;
+     id<MTLCommandBuffer> beat;
+     double beaten;
++    // The hand-overs that wait for the core's word, numbered from 1 on; number r is ring[r % RING].
++    int ahead;                                    // so many are to wait during a search, 0: each is written down when it is wanted
++    Cmd plan[STEPS_MOST];                         // the steps of each (their groups and value: as `said` has it)
++    int steps;
++    id<MTLCommandBuffer> ring[RING];
++    id<MTLBuffer> said;                           // RING times `Words`
++    id<MTLSharedEvent> word, done[4];             // the number of the last one that may start; that of number r says when it is done
++    _Atomic uint64_t made, given;                 // written down so far; begun so far
++    uint64_t mine[PLACES];                        // those out that the core handed over, the oldest first
++    int many;
++    os_unfair_lock pen, voice;                    // held while one is written down; while the word is given
++    double spoken;                                // when the core did last, and whether the thread that writes sleeps since then
++    bool idle;
++    dispatch_semaphore_t want;                    // there is room for more
++    pthread_t clerk;
++    _Atomic int over;
+ }
+ @end
+ @implementation Search
+ @end
+ 
+-typedef struct {
+-    int kernel;
+-    uint32_t groups[3], threads[3], value;
+-} Cmd;
+-
+ static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+ 
+ // `side`: see above
+@@ -90,9 +119,121 @@ @implementation Search
+         return (__bridge_retained void*)g;
+     }
+ }
++// the next hand-over is written down and goes to the GPU, where it waits for the word (with `pen` held)
++static void write_down(Search* g) {
++    @autoreleasepool {
++        uint64_t r = atomic_load(&g->made) + 1;
++        size_t at = r % RING * WORDS;
++        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
++        [cb encodeWaitForEvent:g->word value:r];
++        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++        // (its own part of the buffers between the steps, which with `side` those out at once need)
++        for (int i = 0; i < 30; i++)
++            if (g->bound[i] >= 0) [e setBuffer:g->buffers[g->bound[i]] offset:g->stride[i] * (r % 4) atIndex:i];
++        [e setBuffer:g->said offset:at atIndex:30];
++        for (int i = 0; i < g->steps; i++) {
++            const uint32_t* t = g->plan[i].threads;
++            [e setComputePipelineState:g->kernels[g->plan[i].kernel]];
++            [e dispatchThreadgroupsWithIndirectBuffer:g->said indirectBufferOffset:at + offsetof(Words, groups) + 12 * i threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
++        }
++        [e endEncoding];
++        [cb encodeSignalEvent:g->done[r % 4] value:r];
++        [cb commit];
++        g->ring[r % RING] = cb;
++        atomic_store(&g->made, r);
++    }
++}
++// those that wait have nothing to do (with `voice` held)
++static void let_go(Search* g) {
++    uint64_t last = atomic_load(&g->made);
++    if (atomic_load(&g->given) == last) return;
++    for (uint64_t r = atomic_load(&g->given) + 1; r <= last; r++) {
++        Words* w = (Words*)((char*)g->said.contents + r % RING * WORDS);
++        w->value = 0;
++        for (int i = 0; i < g->steps; i++) w->groups[i][0] = w->groups[i][1] = w->groups[i][2] = 1;
++    }
++    atomic_store(&g->given, last);
++    g->word.signaledValue = last;
++}
++// Metal breaks off what has waited for five seconds. So a second after the core's last word none is left waiting, and the next
++// ones are written down when it speaks again.
++#define IDLE 1.0
++static void* clerk(void* p) {
++    Search* g = (__bridge Search*)p;
++    pthread_setname_np("gpu search: hand-overs");
++    // (at a lower one it hardly runs on a busy machine: at load 27 the core had to write down 9 in 10 itself)
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
++    bool idle = true;
++    while (!atomic_load(&g->over)) {
++        if (dispatch_semaphore_wait(g->want, idle ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, (int64_t)(IDLE / 2 * NSEC_PER_SEC)))) {
++            os_unfair_lock_lock(&g->voice);
++            if (now() - g->spoken > IDLE) {
++                let_go(g);
++                g->idle = idle = true;
++            }
++            os_unfair_lock_unlock(&g->voice);
++            continue;
++        }
++        idle = false;
++        for (bool more = true; more && !atomic_load(&g->over);) {
++            os_unfair_lock_lock(&g->pen);
++            more = atomic_load(&g->made) < atomic_load(&g->given) + g->ahead;
++            if (more) write_down(g);
++            os_unfair_lock_unlock(&g->pen);
++        }
++    }
++    return NULL;
++}
++// From now on up to `ahead` hand-overs with the steps `c` wait for the core's word. Once, when all the buffers are bound.
++void gm_arm(void* p, const Cmd* c, int n, int ahead) {
++    Search* g = (__bridge Search*)p;
++    if (n > STEPS_MOST || ahead <= 0) return;
++    memcpy(g->plan, c, n * sizeof(Cmd));
++    g->steps = n;
++    g->said = [g->dev newBufferWithLength:RING * WORDS options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++    [g->set addAllocation:g->said];
++    [g->set commit];
++    g->word = [g->dev newSharedEvent];
++    for (int i = 0; i < 4; i++) g->done[i] = [g->dev newSharedEvent];
++    g->want = dispatch_semaphore_create(0);
++    g->pen = g->voice = OS_UNFAIR_LOCK_INIT;
++    g->idle = true;
++    g->ahead = ahead < RING - PLACES ? ahead : RING - PLACES;
++    if (pthread_create(&g->clerk, NULL, clerk, p)) g->ahead = 0;
++}
++// the word for the next one that waits
++static void say(Search* g, const Cmd* c, int n) {
++    os_unfair_lock_lock(&g->voice);
++    uint64_t r = atomic_load(&g->given) + 1, made = atomic_load(&g->made);
++    if (made < r) {  // (the other thread has not come to it)
++        os_unfair_lock_lock(&g->pen);
++        if (atomic_load(&g->made) < r) write_down(g);
++        os_unfair_lock_unlock(&g->pen);
++    }
++    Words* w = (Words*)((char*)g->said.contents + r % RING * WORDS);
++    w->value = c[0].value;
++    for (int i = 0; i < n; i++) memcpy(w->groups[i], c[i].groups, 12);
++    atomic_store(&g->given, r);
++    g->word.signaledValue = r;
++    g->mine[g->many++] = r;
++    g->spoken = now();
++    // (half of them at a time: waking a thread costs a core something too)
++    bool wake = g->idle || made == r + g->ahead / 2 || made < r + 2;
++    g->idle = false;
++    os_unfair_lock_unlock(&g->voice);
++    if (wake) dispatch_semaphore_signal(g->want);
++}
++
+ // lets everything go, once all that was handed over is done
+ void gm_close(void* p) {
+     Search* g = (__bridge_transfer Search*)p;
++    if (g->ahead) {
++        atomic_store(&g->over, 1);
++        dispatch_semaphore_signal(g->want);
++        pthread_join(g->clerk, NULL);
++        let_go(g);
++        [g->ring[atomic_load(&g->made) % RING] waitUntilCompleted];
++    }
+     for (id<MTLCommandBuffer> cb in g->out) [cb waitUntilCompleted];
+     [g->beat waitUntilCompleted];
+     g = nil;
+@@ -144,7 +285,7 @@ int gm_trip(void* p, const Cmd* c, int n, int armed, double* t) {
+     @autoreleasepool {
+         id<MTLSharedEvent> go = g->events[PLACES - 1], done = g->events[0];
+         double t0 = now();
+-        id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
++        id<MTLCommandBuffer> cb = [g->beside commandBufferWithUnretainedReferences];
+         if (armed) [cb encodeWaitForEvent:go value:++g->sent[PLACES - 1]];
+         encode(g, cb, c, n, 0);
+         [cb encodeSignalEvent:done value:++g->sent[0]];
+@@ -171,9 +312,24 @@ int gm_trip(void* p, const Cmd* c, int n, int armed, double* t) {
+         return 1;
+     }
+ }
++// For measuring, with nothing out: any steps, waited for. Seconds the GPU worked, below 0 when it broke.
++double gm_time(void* p, const Cmd* c, int n) {
++    Search* g = (__bridge Search*)p;
++    @autoreleasepool {
++        id<MTLCommandBuffer> cb = [g->beside commandBufferWithUnretainedReferences];
++        encode(g, cb, c, n, 0);
++        [cb commit];
++        [cb waitUntilCompleted];
++        return cb.status == MTLCommandBufferStatusCompleted ? cb.GPUEndTime - cb.GPUStartTime : -1;
++    }
++}
+ // hands the steps over, one after another; nothing else is out in that place
+ void gm_go(void* p, const Cmd* c, int n, int place) {
+     Search* g = (__bridge Search*)p;
++    if (g->ahead) {
++        say(g, c, n);
++        return;
++    }
+     @autoreleasepool {
+         id<MTLCommandBuffer> cb = [g->queue commandBufferWithUnretainedReferences];
+         encode(g, cb, c, n, place);
+@@ -202,11 +358,22 @@ void gm_go(void* p, const Cmd* c, int n, int place) {
+         return took;
+     }
+ }
++// how many are out, and the one that has been longest
++static int out(Search* g) { return g->ahead ? g->many : (int)g->out.count; }
++static id<MTLCommandBuffer> oldest(Search* g) { return g->ahead ? g->ring[g->mine[0] % RING] : g->out[0]; }
++static void taken(Search* g) {
++    g->many--;
++    for (int i = 0; i < g->many; i++) g->mine[i] = g->mine[i + 1];
++}
+ // the oldest is out no longer; 1, or -1 when it broke
+ static int back(Search* g) {
+-    id<MTLCommandBuffer> cb = g->out[0];
+-    [g->out removeObjectAtIndex:0];
+-    for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
++    id<MTLCommandBuffer> cb = oldest(g);
++    if (g->ahead) {
++        taken(g);
++    } else {
++        [g->out removeObjectAtIndex:0];
++        for (NSUInteger i = 0; i < g->out.count; i++) g->places[i] = g->places[i + 1];
++    }
+     if (cb.status == MTLCommandBufferStatusError) {
+         fprintf(stderr, "gpu search: %s\n", cb.error.description.UTF8String);
+         return -1;
+@@ -219,11 +386,18 @@ static int back(Search* g) {
+ // long, 0 looks once.
+ int gm_poll(void* p, double wait, double cold) {
+     Search* g = (__bridge Search*)p;
+-    if (!g->out.count) return 0;
++    if (!out(g)) return 0;
++    if (g->ahead && !g->past) {  // (the usual case, and the cheapest look)
++        if (g->done[g->mine[0] % 4].signaledValue >= g->mine[0]) {
++            taken(g);
++            return 1;
++        }
++        if (wait <= 0) return 0;
++    }
+     @autoreleasepool {
+         double from = 0, came = 0;
+-        id<MTLSharedEvent> event = g->events[g->places[0]];
+-        uint64_t want = g->sent[g->places[0]];
++        id<MTLSharedEvent> event = g->ahead ? g->done[g->mine[0] % 4] : g->events[g->places[0]];
++        uint64_t want = g->ahead ? g->mine[0] : g->sent[g->places[0]];
+         for (unsigned k = 1;; k++) {
+             if (event.signaledValue >= want) {
+                 double t = from == 0 ? 0 : now() - from;
+@@ -232,7 +406,7 @@ int gm_poll(void* p, double wait, double cold) {
+             }
+             if (wait <= 0) return 0;
+             if (k % 4096 == 0) {
+-                MTLCommandBufferStatus s = g->out[0].status;
++                MTLCommandBufferStatus s = oldest(g).status;
+                 if (s == MTLCommandBufferStatusError) return back(g);
+                 double t = now();
+                 if (from == 0) from = t;
+@@ -253,9 +427,9 @@ int gm_poll(void* p, double wait, double cold) {
+ int gm_out(void* p) {
+     Search* g = (__bridge Search*)p;
+     @autoreleasepool {
+-        while (g->out.count && g->out[0].status >= MTLCommandBufferStatusCompleted) back(g);
++        while (out(g) && oldest(g).status >= MTLCommandBufferStatusCompleted) back(g);
+         [g->past removeAllObjects];
+-        return (int)g->out.count;
++        return out(g);
+     }
+ }
+ // seconds the GPU worked on the hand-overs that came back since the last call; the first call only begins to count
+diff --git a/field-marshal/crates/gpusearch/tests/pause.rs b/field-marshal/crates/gpusearch/tests/pause.rs
+new file mode 100644
+index 0000000..a0a5cd0
+--- /dev/null
++++ b/field-marshal/crates/gpusearch/tests/pause.rs
+@@ -0,0 +1,54 @@
++//! Batches wait on the GPU for the core's word (`shim.m`), and Metal breaks off what has waited for five seconds. So none may
++//! be left waiting when nothing is searched: after any pause the next batch comes back as if there had been none, and a chip
++//! can be let go at any time. Twenty seconds. Says so and passes where there is no such GPU.
++
++use std::sync::atomic::AtomicBool;
++use std::time::{Duration, Instant};
++use victris_engine::pvnet::PvNet;
++use victris_engine::pvsearch::PvConfig;
++use victris_engine::Engine;
++use victris_gpusearch::flow::{open, Flow, FlowHow};
++use victris_gpusearch::Tables;
++
++static NEVER: AtomicBool = AtomicBool::new(false);
++
++#[test]
++fn a_search_after_a_pause_is_like_any_other() {
++    let net = PvNet::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/pv/arena-21.json"))).unwrap().widened();
++    let e = Engine::shipped("arena-21");
++    let how = FlowHow::with_room(60_000);
++    let (s, cfg) = (e.new_match(1), PvConfig::default());
++    let made = || open(vec![(&net, Tables::new(&e, true).unwrap())], &how, 256, false, &NEVER);
++    let chip = match made() {
++        Ok(chip) => chip,
++        Err(why) => return println!("nothing to check on this machine: {why}"),
++    };
++    let mut f = Flow::new(chip, &how);
++    let mut roots = Vec::new();
++    // (the pauses about as long as it takes until none is left waiting, and longer than Metal waits)
++    for pause in [0.0, 0.3, 0.95, 1.0, 1.05, 1.5, 6.0, 7.0] {
++        std::thread::sleep(Duration::from_secs_f64(pause));
++        f.chip.stay_ready();
++        f.plant(0, &s, &cfg).unwrap();
++        let from = Instant::now();
++        // (one batch out and one line at a time: every search of the same position is the same)
++        f.under_way(1);
++        let lines = f.run(2_000, None, 1, None);
++        assert_eq!(lines, Ok(2_000), "after {pause} s");
++        println!("after {pause} s: 2,000 lines in {:.0} ms", from.elapsed().as_secs_f64() * 1e3);
++        roots.push(f.root().map(|l| l.iter().map(|t| t.1).collect::<Vec<_>>()));
++    }
++    assert!(roots.iter().all(|r| *r == roots[0]), "the lines went elsewhere after a pause");
++    drop(f);
++    // let go right after a search, and with nothing ever asked
++    for lines in [0, 300] {
++        let mut f = Flow::new(made().unwrap(), &how);
++        if lines > 0 {
++            f.plant(0, &s, &cfg).unwrap();
++            f.run(lines, None, 3, None).unwrap();
++        }
++        let from = Instant::now();
++        drop(f);
++        assert!(from.elapsed().as_secs_f64() < 2.0, "it took {:.1} s to let go", from.elapsed().as_secs_f64());
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+

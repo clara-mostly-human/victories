@@ -1,0 +1,111 @@
+From aac1e97707eb8df8ed1aee942cb9aefd577bb585 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 22:36:29 +0000
+Subject: [PATCH] x
+
+Only to measure: the letter x1 of compare throws lines away as before (not for main)
+---
+ field-marshal/crates/gpusearch/examples/compare.rs |  1 +
+ field-marshal/crates/gpusearch/src/cpu.cpp         |  1 +
+ field-marshal/crates/gpusearch/src/flow.h          | 10 ++++++----
+ field-marshal/crates/gpusearch/src/flow.rs         |  3 +++
+ 4 files changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/field-marshal/crates/gpusearch/examples/compare.rs b/field-marshal/crates/gpusearch/examples/compare.rs
+index e13b1f021..92fd4f61c 100644
+--- a/field-marshal/crates/gpusearch/examples/compare.rs
++++ b/field-marshal/crates/gpusearch/examples/compare.rs
+@@ -97,6 +97,7 @@ fn tree<'a>(e: &'a Engine, net: &'a PvNet, w: &str, room: usize, engine: bool, p
+     let mut f = Flow::new(chip, &how);
+     f.ahead_of(set(w, 'i', 1));
+     f.fewest = set(w, 'f', 0);
++    f.erase(set(w, 'x', 0) != 0);
+     f.under_way(how.most);
+     f.together(set(w, 't', if engine { 8 } else { 1 }), 128);
+     f.chip.look_up(how.known > 0);
+diff --git a/field-marshal/crates/gpusearch/src/cpu.cpp b/field-marshal/crates/gpusearch/src/cpu.cpp
+index 478db5352..c7b45718e 100644
+--- a/field-marshal/crates/gpusearch/src/cpu.cpp
++++ b/field-marshal/crates/gpusearch/src/cpu.cpp
+@@ -194,6 +194,7 @@ void gs_flow_together(Flow* f, unsigned many, unsigned heavy) { f->H.together =
+ // how many lines are still to come for each that went through the root, and how many of them a position must expect for what
+ // comes after it to be worked out ahead (0: all of them are)
+ void gs_flow_left(Flow* f, float left, float least) { f->left = left; f->least = least; }
++void gs_flow_erase(Flow* f, int on) { f->erase = on != 0; }
+ // no line that waits for room is counted any more
+ void gs_flow_drop(Flow* f) { flow_drop(*f); }
+ // this half's lines begin at these positions from now on, so many at each: (position, lines, the first of the pairs of turns that lead there, how many), and the pairs:
+diff --git a/field-marshal/crates/gpusearch/src/flow.h b/field-marshal/crates/gpusearch/src/flow.h
+index 65cf87536..19d1fa829 100644
+--- a/field-marshal/crates/gpusearch/src/flow.h
++++ b/field-marshal/crates/gpusearch/src/flow.h
+@@ -175,6 +175,7 @@ struct Flow {
+     std::deque<FlowHeld> held;
+     FlowHeld full;                              // (of the line that has just found no room)
+     uint again, on_hold;
++    bool erase = false;                         // (only to measure: they are given up then, as they were before)
+     std::vector<uint> walk;                     // the lines on their way down
+     std::vector<GAsk> asks;                     // wanted, not handed over yet
+     std::vector<std::pair<uint, uint>> kids;    // to be asked for when there is room: position, pair
+@@ -509,8 +510,9 @@ PART static bool flow_begin(Flow& f) {
+         top = f.starts[from].at;
+     }
+     // (those that wait for room end as well: no more begin than there are to be)
+-    uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[top].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking, held = f.on_hold;
++    uint many = f.H.walkers > 1 ? std::max(std::min(f.H.together, f.nodes[top].n / f.H.heavy), 1u) : 1, on = f.waiting + f.walking, held = f.erase ? 0 : f.on_hold;
+     size_t kept = f.walking - f.walk.size();  // (places for the lines that go down as part of another one)
++    if (f.erase) kept += HELD_MOST * f.H.most;  // (and only to measure: as much room as there was before)
+     if (f.first == 2) {
+         // (one at a time from the root on, so that each knows which pair the one before it took)
+         for (uint slot : f.walk)
+@@ -756,7 +758,7 @@ template <bool GROUP> PART static inline int flow_on(Flow& f, uint slot, bool al
+ }
+ PART static void flow_end(Flow& f, uint slot, int how, float v) {
+     FlowLine& l = f.lines[slot];
+-    if (how == L_WAITS || how == L_FULL) {
++    if (how == L_WAITS || (how == L_FULL && !f.erase)) {
+         for (; l.woven < l.len; l.woven++) f.nodes[l.step[l.woven].at].weave += l.many;
+     } else {
+         for (uint k = 0; k < l.woven; k++) f.nodes[l.step[k].at].weave -= l.many;
+@@ -847,7 +849,7 @@ PART static void flow_drop(Flow& f) {
+             GNode& d = f.nodes[s.at];
+             flow_as(f, s, 0.0f, 0.0f, (float)l.many);
+             d.n -= l.many;
+-            d.weave -= l.many;
++            d.weave -= k < l.woven ? l.many : 0;
+             f.acts[s.x].n -= l.many;
+             f.acts[s.y].n -= l.many;
+         }
+@@ -1309,7 +1311,7 @@ enum { A_VALUES = 1, A_LISTS = 2 };
+ static void flow_settle(Flow& f, const GAsk* asks, const GGot* got, uint n, uint what) {
+     bool values = (what & A_VALUES) != 0, lists = (what & A_LISTS) != 0;
+     // (one half of a search gives them up: which positions are its own changes)
+-    if (f.apart || f.direct) flow_drop(f);
++    if (f.apart || f.direct || f.erase) flow_drop(f);
+     f.again = (uint)f.held.size();
+     f.tired = 0;
+     if (n > 0 && lists) {
+diff --git a/field-marshal/crates/gpusearch/src/flow.rs b/field-marshal/crates/gpusearch/src/flow.rs
+index df5ec41fe..d9c137302 100644
+--- a/field-marshal/crates/gpusearch/src/flow.rs
++++ b/field-marshal/crates/gpusearch/src/flow.rs
+@@ -150,6 +150,7 @@ extern "C" {
+     fn gs_flow_coarse(f: *mut c_void, from: f32);
+     fn gs_flow_left(f: *mut c_void, left: f32, least: f32);
+     fn gs_flow_drop(f: *mut c_void);
++    fn gs_flow_erase(f: *mut c_void, on: i32);
+     fn gs_flow_at(f: *const c_void) -> u32;
+     fn gs_flow_child(f: *const c_void, i: u32, j: u32) -> u32;
+     fn gs_flow_root(f: *mut c_void, id: u32);
+@@ -565,6 +566,8 @@ impl<C: Chip> Flow<C> {
+     pub fn rounded_by_chance_from(&mut self, size: f32) {
+         unsafe { gs_flow_coarse(self.f, size) };
+     }
++    /// Only to measure: lines that find no room are given up, as they were before.
++    pub fn erase(&mut self, on: bool) { unsafe { gs_flow_erase(self.f, on as i32) } }
+     /// How hard the shares of the network pull the search from now on (`FlowHow::c`).
+     pub fn pulling(&mut self, c: f32) {
+         unsafe { gs_flow_pull(self.f, c) };
+-- 
+2.43.0
+

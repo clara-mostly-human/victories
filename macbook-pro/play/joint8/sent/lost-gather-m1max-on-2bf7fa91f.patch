@@ -1,0 +1,23 @@
+--- a/field-marshal/crates/gpusearch/src/gather.rs
++++ b/field-marshal/crates/gpusearch/src/gather.rs
+@@ -43,6 +43,8 @@
+         let got = g.shared(8, 1)?;
+         Ok(Gather { g, got, most, most_acts })
+     }
++    /// After a loss: whether nothing of it is with the GPU any more.
++    pub fn over(&self) -> bool { unsafe { gm_out(self.g.0) == 0 } }
+     pub fn stay_ready(&self) { unsafe { gm_ready(self.g.0) } }
+     fn steps(&self, n: u32) -> Vec<Step> {
+         let s = |k: i32, groups: u32| Step { kernel: k, args: -1, level: 0, wave: 0, groups: [groups, 1, 1], threads: [32, 1, 1], with: 0 };
+--- a/field-marshal/crates/gpusearch/src/ocean.rs
++++ b/field-marshal/crates/gpusearch/src/ocean.rs
+@@ -501,7 +501,8 @@
+         }
+     }
+     fn back(&mut self) -> bool {
+-        let mut all = unsafe { gm_out(self.maps[self.now].g.0) == 0 };
++        // (a store that was being moved together when the GPU fell silent: that work is still to come, and would go over the next tree)
++        let mut all = unsafe { gm_out(self.maps[self.now].g.0) == 0 } && self.gather.as_ref().is_none_or(|g| g.over());
+         if let (true, Some(n)) = (all, &mut self.nine) {
+             if let Some(h) = n.hand.take() { unsafe { gm_nine_done(n.q, h.0) }; }
+             all = unsafe { gm_nine_drop(n.q) == 1 };

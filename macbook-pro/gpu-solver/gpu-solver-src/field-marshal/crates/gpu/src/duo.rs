@@ -1,0 +1,227 @@
+//! Whole games of two ticks on the GPU (`duo.metal`): a position is put here once, and its worth
+//! comes back when it is done, some trips later.
+
+use crate::last::{as_told, at_place, kernel, LastGpu};
+use crate::lines::*;
+use crate::{from_g, GFlight, GState, GP};
+use victris_engine::State;
+
+/// `GDuo` for each node, the cells of their lines, the pages of those that are free, and the
+/// lines waiting (the rounds take turns with two of them)
+pub(crate) const D_DUOS: i32 = 51;
+pub(crate) const D_CELLS: i32 = 52;
+pub(crate) const D_POOL: i32 = 53;
+pub(crate) const D_NOW: i32 = 54;
+pub(crate) const D_NEXT: i32 = 55;
+const D_IN: i32 = 56;
+const D_HEAD: i32 = 57;
+const D_DONE: i32 = 58;
+const D_HELP: i32 = 59;
+const D_READY: i32 = 60;
+const D_AGAIN: i32 = 61;
+const D_PARTS: i32 = 62;
+/// parts of lists gone over in a round
+const CAP_PARTS: usize = 1 << 18;
+const TURNS: usize = 16;
+const PAGES: usize = 12;
+const PAGE: usize = 512;
+/// the most turns a side can have
+pub const MOST_TURNS: u32 = (PAGES * PAGE) as u32;
+const CAP_HELP: usize = 1024;
+/// a new game, among what a trip takes with it
+pub const NEW: u32 = 1 << 31;
+
+#[repr(C)]
+struct GDuo {
+    key: [u64; 2],
+    other: [u64; 2],
+    n_on: [u32; 2],
+    wait: u32,
+    hard: u32,
+    on: [[u32; TURNS]; 2],
+    page: [[[u32; PAGES]; TURNS]; 2],
+    // (the GPU's own)
+    v: [f32; 2],
+    n_mix: [u32; 2],
+    mix: [[u32; TURNS]; 2],
+    odds: [[[f32; 2]; TURNS]; 2],
+    chunk: [u32; 2],
+    pad: [u32; 2],
+}
+const _: () = assert!(std::mem::size_of::<GDuo>() == 2128);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Done {
+    node: u32,
+    /// the turns played most, ours and theirs, as codes
+    pub top: [u32; 2],
+    pad: u32,
+    v: u64,
+}
+impl Done {
+    pub fn node(&self) -> u32 {
+        self.node & !(1 << 31)
+    }
+    /// its worth; None: the caller has to work it out
+    pub fn worth(&self) -> Option<f64> {
+        (self.node >> 31 == 0).then(|| f64::from_bits(self.v))
+    }
+}
+
+/// A last tick the caller has to work out.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Help {
+    k: [u64; 2],
+    o: [u64; 2],
+    world_x: u32,
+    pad: u32,
+    s: GState,
+}
+impl Help {
+    pub fn key(&self) -> u128 {
+        (self.k[0] as u128) << 64 | self.k[1] as u128
+    }
+    pub fn other(&self) -> u128 {
+        (self.o[0] as u128) << 64 | self.o[1] as u128
+    }
+    /// which world, and our seat
+    pub fn world_x(&self) -> (u32, usize) {
+        (self.world_x & 127, (self.world_x >> 8 & 1) as usize)
+    }
+    pub fn state(&self) -> State {
+        from_g(&self.s)
+    }
+}
+
+/// What a trip did.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Head {
+    n_done: u32,
+    n_help: u32,
+    n_again: u32,
+    /// lines left for the next trip
+    pub waiting: u32,
+    cap_help: u32,
+    n_in: u32,
+    best: [u32; 2],
+    pub cells: u32,
+    pub lines: u32,
+    pub played: u32,
+    pub misses: u32,
+    pub ones: u32,
+    back: [u32; 2],
+    pub mixed: u32,
+    pub games: u32,
+    pub rounds: u32,
+    /// some lines had to wait for pages
+    pub no_page: u32,
+    pad: [u32; 13],
+}
+const _: () = assert!(std::mem::size_of::<Head>() == 128);
+
+pub struct DuosBack<'a> {
+    pub head: Head,
+    pub done: &'a [Done],
+    /// last ticks to put in the table, and the lines that wait for them: to go with a later trip
+    pub help: &'a [Help],
+    pub again: &'a [u32],
+}
+
+impl LastGpu {
+    /// Room for so many games at a time (nodes under `nodes`), with `pages` pages of cells.
+    pub fn duo_room(&mut self, nodes: usize, pages: usize) {
+        assert!(nodes <= 1 << 24);
+        self.n_duos = nodes;
+        self.buf_of::<GDuo>(0, D_DUOS, nodes);
+        self.buf_of::<[f32; 2]>(0, D_CELLS, pages * PAGE);
+        let pool = self.buf_of::<u32>(0, D_POOL, 16 + pages);
+        pool[0] = pages as u32;
+        pool[16..].iter_mut().zip(0..).for_each(|(p, k)| *p = k);
+        // (a game has a line of each side waiting at the most)
+        self.buf_of::<u32>(0, D_NOW, 16 + 2 * nodes)[0] = 0;
+        self.buf_of::<u32>(0, D_NEXT, 16 + 2 * nodes)[0] = 0;
+    }
+
+    /// The fingerprints the worth of node `n` is kept under.
+    pub fn put_duo(&mut self, n: u32, key: u128, other: u128) {
+        let two = |k: u128| [(k >> 64) as u64, k as u64];
+        let d = &mut self.buf_of::<GDuo>(0, D_DUOS, n as usize + 1)[n as usize];
+        (d.key, d.other) = (two(key), two(other));
+    }
+
+    /// Plays `rounds` rounds of the games that are here, with those of `what` (nodes with `NEW`,
+    /// and lines that came back in `again`). `best`: the turns to start with, as codes;
+    /// `cells`: the most pairs in a round; the rest as in `send_lines`.
+    pub fn send_duos(&mut self, slot: usize, what: &[u32], best: [u32; 2], masks: [u32; 2], cells: usize, most: usize, rounds: usize) -> Result<(), String> {
+        let nodes = self.n_duos;
+        let head = &mut self.buf_of::<Head>(slot, D_HEAD, 1)[0];
+        *head = Head { cap_help: CAP_HELP as u32, n_in: what.len() as u32, best, ..Default::default() };
+        self.buf_of::<u32>(slot, D_IN, what.len()).copy_from_slice(what);
+        self.buf_of::<Done>(slot, D_DONE, nodes);
+        self.buf_of::<Help>(slot, D_HELP, CAP_HELP);
+        self.buf_of::<u32>(slot, D_READY, nodes);
+        self.buf_of::<u32>(slot, D_AGAIN, 2 * nodes);
+        self.buf_of::<GLine>(slot, B_LINES, cells);
+        self.buf_of::<u32>(slot, B_CELL_LINE, cells + 32);
+        self.buf_of::<u32>(slot, B_BASE_LINE, cells + 32);
+        self.buf_of::<Cell>(slot, B_CELLS, cells);
+        self.buf_of::<u32>(slot, B_STANDS, cells);
+        self.buf_of::<u32>(slot, B_TO_PLAY, cells);
+        self.buf_of::<u8>(slot, B_BASES, cells * BASE);
+        self.buf_of::<u64>(slot, B_KINDS, cells);
+        self.buf_of::<u32>(slot, B_SLOTS, 3 * cells + 64);
+        self.buf_of::<Miss>(slot, B_MISSES, most);
+        self.buf_of::<GState>(slot, B_MISS_STATES, most);
+        self.buf_of::<GFlight>(slot, B_MISS_FLIGHTS, most * GP);
+        self.buf_of::<u32>(slot, B_LIM, 4).copy_from_slice(&[masks[0], masks[1], most as u32, 0]);
+        let count = self.buf_of::<u32>(slot, B_COUNT, 96);
+        count.fill(0);
+        count[53] = cells as u32;
+        count[73] = CAP_PARTS as u32;
+        self.buf_of::<[u32; 4]>(slot, D_PARTS, CAP_PARTS);
+        let chain = self.chain(slot, most);
+        let told = |word: u32| as_told(4 * word);
+        let plain: Vec<u32> = [4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 29, 30].into_iter().flat_map(|w| [at_place(w), w as u32]).collect();
+        let ours = |now: i32, next: i32| {
+            [(21, D_DUOS), (22, D_CELLS), (23, D_POOL), (24, now), (25, next), (6, D_DONE), (7, D_READY), (8, D_IN), (9, D_HELP), (11, D_HEAD), (13, D_AGAIN), (14, D_PARTS)].into_iter().flat_map(|(p, b)| [at_place(p), b as u32]).collect::<Vec<u32>>()
+        };
+        let mut runs = ours(D_NOW, D_NEXT);
+        runs.extend([kernel("duo_in"), what.len() as u32]);
+        // (an even number of rounds, so that what waits is where the next trip looks for it)
+        for k in 0..rounds.max(1).next_multiple_of(2) {
+            let (now, next) = if k % 2 == 0 { (D_NOW, D_NEXT) } else { (D_NEXT, D_NOW) };
+            runs.extend(ours(now, next));
+            runs.extend([kernel("duo_round"), 1, kernel("duo_lay"), told(54), kernel("duo_laid"), 1]);
+            runs.extend(&plain);
+            #[rustfmt::skip]
+            runs.extend([
+                kernel("line_bodies"), told(60), kernel("line_shots"), told(63), kernel("line_clear"), told(66),
+                kernel("line_same"), told(63), kernel("line_groups"), 1, kernel("play_lines"), as_told(8),
+            ]);
+            runs.extend(&chain);
+            runs.extend(&plain);
+            runs.extend(ours(now, next));
+            #[rustfmt::skip]
+            runs.extend([
+                kernel("duo_cells"), told(63), kernel("duo_help"), as_told(36), kernel("duo_count"), told(57),
+                kernel("duo_ready"), 1, kernel("duo_solve"), told(77), kernel("part_groups"), 1,
+                kernel("duo_best"), told(74), kernel("duo_go"), told(69),
+            ]);
+        }
+        runs.extend(ours(D_NOW, D_NEXT));
+        runs.extend([kernel("duo_end"), 1]);
+        self.commit(slot, &runs)
+    }
+
+    pub fn duos_back(&self, slot: usize) -> DuosBack<'_> {
+        let head = self.buf_of::<Head>(slot, D_HEAD, 1)[0];
+        DuosBack { head, done: self.buf_of(slot, D_DONE, head.n_done as usize), help: self.buf_of(slot, D_HELP, (head.n_help as usize).min(CAP_HELP)), again: self.buf_of(slot, D_AGAIN, head.n_again as usize) }
+    }
+    /// Pages nobody has (while nothing is on its way).
+    pub fn duo_pages(&self) -> usize {
+        self.buf_of::<u32>(0, D_POOL, 16)[0] as usize
+    }
+}

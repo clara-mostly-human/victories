@@ -1,0 +1,1 @@
+export RUSTUP_HOME=/Users/me/Projects/victris/scratch/rustup CARGO_HOME=/Users/me/Projects/victris/scratch/cargo-home PATH=/Users/me/Projects/victris/scratch/rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH

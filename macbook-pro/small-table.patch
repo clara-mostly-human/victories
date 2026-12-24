@@ -1,0 +1,72 @@
+diff --git a/field-marshal/crates/bot/src/bin/grow3.rs b/field-marshal/crates/bot/src/bin/grow3.rs
+index cad7114..0e02370 100644
+--- a/field-marshal/crates/bot/src/bin/grow3.rs
++++ b/field-marshal/crates/bot/src/bin/grow3.rs
+@@ -3550,42 +3550,55 @@ fn shot_worth(e: &Engine, s: &State, i: usize, r: u32) -> Option<f64> {
+ }
+ 
+ /// The table of cells of one situation, NaN where not known yet. Few cells are ever asked for,
+-/// so a thread keeps its tables and wipes only what was written.
++/// and a table can have over a hundred million, so only blocks of `BLOCK` cells with one that is
++/// known are kept: `at` says which (0: none is). A thread keeps its tables and wipes only what
++/// was written.
+ struct Cells {
++    at: Vec<u32>,
++    /// the blocks, one after the other; the first is all NaN
+     v: Vec<f64>,
+     set: Vec<u32>,
+ }
+ 
+-thread_local!(static SPARE: std::cell::RefCell<Vec<(Vec<f64>, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) });
++const BLOCK: usize = 64;
++
++thread_local!(static SPARE: std::cell::RefCell<Vec<(Vec<u32>, Vec<f64>, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) });
+ 
+ impl Cells {
+     fn new(n: usize) -> Cells {
+-        let (mut v, set) = SPARE.with(|s| s.borrow_mut().pop()).unwrap_or_default();
+-        if v.len() < n {
+-            v.resize(n, f64::NAN);
++        let (mut at, mut v, set) = SPARE.with(|s| s.borrow_mut().pop()).unwrap_or_default();
++        if at.len() < n.div_ceil(BLOCK) {
++            at.resize(n.div_ceil(BLOCK), 0);
+         }
+-        Cells { v, set }
++        v.resize(BLOCK, f64::NAN);
++        Cells { at, v, set }
+     }
+ 
+     #[inline]
+     fn get(&self, i: usize) -> f64 {
+-        self.v[i]
++        self.v[self.at[i / BLOCK] as usize * BLOCK + i % BLOCK]
+     }
+ 
+     #[inline]
+     fn put(&mut self, i: usize, v: f64) {
+-        self.v[i] = v;
+-        self.set.push(i as u32);
++        let b = i / BLOCK;
++        if self.at[b] == 0 {
++            self.at[b] = (self.v.len() / BLOCK) as u32;
++            self.v.resize(self.v.len() + BLOCK, f64::NAN);
++            self.set.push(b as u32);
++        }
++        self.v[self.at[b] as usize * BLOCK + i % BLOCK] = v;
+     }
+ }
+ 
+ impl Drop for Cells {
+     fn drop(&mut self) {
+-        for i in &self.set {
+-            self.v[*i as usize] = f64::NAN;
++        for b in &self.set {
++            self.at[*b as usize] = 0;
+         }
+         self.set.clear();
+-        let kept = (std::mem::take(&mut self.v), std::mem::take(&mut self.set));
++        self.v.truncate(BLOCK);
++        let kept = (std::mem::take(&mut self.at), std::mem::take(&mut self.v), std::mem::take(&mut self.set));
+         let _ = SPARE.try_with(|s| s.borrow_mut().push(kept));
+     }
+ }
