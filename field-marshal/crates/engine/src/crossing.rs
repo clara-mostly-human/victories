@@ -50,9 +50,10 @@ const ZONE_AHEAD: i32 = 24;
 const LATE: (f32, i32) = (7.0, 14);
 /// How many ticks a setup is played.
 const SETUP_TICKS: i32 = 3;
-const NONE: u16 = u16::MAX;
+/// In `Places::at`: not there.
+pub const NONE: u16 = u16::MAX;
 
-type Cell = [[(u16, u16); GOS]; GOS];
+pub type Cell = [[(u16, u16); GOS]; GOS];
 
 /// What a turn is worth to the rows when both play for it, and the row's likeliest move.
 fn game(rows: usize, cols: usize, worth: &dyn Fn(usize, usize) -> f32) -> (f32, usize) {
@@ -94,7 +95,7 @@ pub struct Crossing<'a> {
     /// by our tile, the tiles near enough to bump into, and where both end by our move and theirs
     near: Vec<Vec<(u16, Box<Cell>)>>,
     /// by move and tile, where it leads alone (all of these by their place in `MoveMap::tiles`)
-    pub(crate) to: Vec<Vec<u16>>,
+    pub to: Vec<Vec<u16>>,
     /// by wait: what the fighter may do (`Odds`), and the wait after standing, a step and a dash
     pub(crate) can: Vec<usize>,
     next: Vec<[usize; 3]>,
@@ -119,9 +120,9 @@ struct Layer {
 }
 
 /// The waits of a real position: those of the map, and on top those a slow or a stun brings about in the ticks looked at.
-pub(crate) struct Feet {
-    pub(crate) waits: Vec<Wait>,
-    pub(crate) can: Vec<usize>,
+pub struct Feet {
+    pub waits: Vec<Wait>,
+    pub can: Vec<usize>,
     /// by wait, the one after standing, a step, a dash and a step made in a frost
     next: Vec<[usize; 4]>,
     /// the wait of the map that comes nearest
@@ -133,7 +134,7 @@ pub(crate) struct Feet {
 }
 
 impl Feet {
-    pub(crate) fn n(&self) -> usize {
+    pub fn n(&self) -> usize {
         self.waits.len()
     }
 
@@ -215,7 +216,7 @@ impl<'a> Crossing<'a> {
     }
 
     /// The waits `s` can lead to: `who` are the fighters, the seeker first. None of either: those of the map alone.
-    pub(crate) fn feet_of(&self, e: &Engine, s: &State, who: [usize; 2]) -> Feet {
+    pub fn feet_of(&self, e: &Engine, s: &State, who: [usize; 2]) -> Feet {
         let r = &e.rules;
         let slow = r.attacks.iter().find_map(|a| if let AttackKind::Area { slow, .. } = a.kind { Some(slow) } else { None }).unwrap_or(0);
         let mut waits = self.m.waits.clone();
@@ -253,7 +254,7 @@ impl<'a> Crossing<'a> {
     }
 
     /// What fighter `who` (0: the seeker) may do on tile `a` with wait `w` in turn `t` from now, and its wait after it.
-    pub(crate) fn moves<'b>(&'b self, f: &'b Feet, who: usize, t: usize, a: usize, w: usize) -> impl Iterator<Item = (usize, usize)> + 'b {
+    pub fn moves<'b>(&'b self, f: &'b Feet, who: usize, t: usize, a: usize, w: usize) -> impl Iterator<Item = (usize, usize)> + 'b {
         let tile = self.m.tiles[a];
         let step = if f.icy(who, t, tile) { 3 } else { 1 };
         (0..GOS).filter_map(move |g| self.m.may(tile, f.like[w], g).map(|_| (g, f.next[w][if kind(g) == 1 { step } else { kind(g) }])))
@@ -425,7 +426,7 @@ impl<'a> Crossing<'a> {
     }
 
     /// The tiles near enough for one that may do `ca` on `a` and one that may do `cb` to get in each other's way.
-    fn bump(&self, a: usize, ca: usize, cb: usize) -> impl Iterator<Item = (usize, &Cell)> {
+    pub fn bump(&self, a: usize, ca: usize, cb: usize) -> impl Iterator<Item = (usize, &Cell)> {
         let reach = |can: usize| [0, 1, 3, 3][can];
         let (far, at) = (reach(ca) + reach(cb), self.m.tile(self.m.tiles[a]));
         self.near[a].iter().filter(move |x| far > 0 && chebyshev(at, self.m.tile(self.m.tiles[x.0 as usize])) <= far).map(|x| (x.0 as usize, &*x.1))
@@ -478,10 +479,10 @@ pub(crate) fn calm(e: &Engine) -> State {
 // ---------------------------------------------------------------- on the board
 
 /// The places (tile and wait) a fighter can be in after so many ticks, by wait and then tile.
-pub(crate) struct Places {
-    pub(crate) list: Vec<(u16, u8)>,
+pub struct Places {
+    pub list: Vec<(u16, u8)>,
     /// by tile and wait, its place in the list
-    pub(crate) at: Vec<u16>,
+    pub at: Vec<u16>,
 }
 
 impl Places {
@@ -543,7 +544,7 @@ impl Look {
 }
 
 impl Crossing<'_> {
-    pub(crate) fn ahead(&self, f: &Feet, who: usize, tile: usize, wait: usize, ticks: usize) -> Vec<Places> {
+    pub fn ahead(&self, f: &Feet, who: usize, tile: usize, wait: usize, ticks: usize) -> Vec<Places> {
         let w = f.n();
         let mut out: Vec<Places> = Vec::with_capacity(ticks + 1);
         let sorted = |mut list: Vec<(u16, u8)>| {

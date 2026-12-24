@@ -1,0 +1,43 @@
+//! solver MAP OUT_FILE: `vulnerable` for every tile of a map.
+//! solver PACK REPLAY TICKS SEAT OUT_DIR: `count` for turns of a replay (TICKS: 107,108), a file each, and `exposed` once in positions-MAP.json.
+use victris_engine::movemap::facts::Facts;
+use victris_engine::replay::parse_replay;
+use victris_engine::setuppack::Pack;
+use victris_engine::Engine;
+use victris_solver::{count, crossing, exposed, vulnerable};
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if let [map, file] = &a[..] {
+        let e = Engine::shipped(map);
+        let (facts, pack) = (Facts::of_feet(&e), Pack::new(&e, "").0);
+        let all = vulnerable(&crossing(&e, &facts, &pack), &e);
+        let json: Vec<_> = all.iter().map(|s| serde_json::json!({ "tile": s.tile, "sees": s.sees, "hidden": s.hidden, "slam": s.slam })).collect();
+        std::fs::write(file, serde_json::json!({ "size": [e.map.w, e.map.h], "pads": e.map.pads.iter().map(|p| (p.pos, format!("{:?}", p.kind))).collect::<Vec<_>>(), "spots": json }).to_string()).unwrap();
+        return;
+    }
+    let [pack, replay, ticks, seat, dir] = &a[..] else { panic!("solver PACK REPLAY TICKS SEAT OUT_DIR") };
+    let clock = std::time::Instant::now();
+    let r = parse_replay(&std::fs::read_to_string(replay).unwrap()).unwrap();
+    let e = &r.engine;
+    let pack = Pack::from_bytes(e, &std::fs::read(pack).unwrap()).unwrap();
+    println!("setups read: {:.1} s", clock.elapsed().as_secs_f64());
+    let facts = Facts::of_feet(e);
+    let c = crossing(e, &facts, &pack);
+    println!("map ready: {:.1} s", clock.elapsed().as_secs_f64());
+    let file = format!("{dir}/positions-{}.json", e.map.name);
+    let table: Vec<f32> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| {
+        let t = exposed(&c, e);
+        std::fs::write(&file, serde_json::json!(t).to_string()).unwrap();
+        t
+    });
+    println!("positions ready: {:.1} s", clock.elapsed().as_secs_f64());
+    for t0 in ticks.split(',').map(|t| t.parse::<usize>().unwrap()) {
+        let mut s = e.new_match(r.seed);
+        r.ticks[..t0].iter().for_each(|t| { e.step(&mut s, &t.turns); });
+        let all = count(&c, e, &s, seat.parse().unwrap(), &table);
+        let json: Vec<_> = all.iter().map(|k| serde_json::json!({ "go": k.go, "by": k.setups.map(|b| b.to_vec()), "after": k.after })).collect();
+        std::fs::write(format!("{dir}/setups-{t0}.json"), serde_json::json!(json).to_string()).unwrap();
+        println!("tick {t0}: {:.1} s", clock.elapsed().as_secs_f64());
+    }
+}

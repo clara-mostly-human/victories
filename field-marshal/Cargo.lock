@@ -800,6 +800,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "victris-solver"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "victris-engine",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

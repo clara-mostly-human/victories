@@ -17,6 +17,8 @@ field-marshal/
   crates/conformance/   conformance: replay verifier and benchmark (binary + tests)
   crates/bot/           marshal: state tracker, policy, session and the ladder client;
                         arena: two playbooks against each other, Rust only
+  crates/solver/        what either side can reach after each move, and how vulnerable each tile is; a crate of its
+                        own so that a change builds in seconds: cargo build --profile quick -p victris-solver
   tools/fuzz-oracle.mjs random games played by the OFFICIAL engine, for the verifier
   tools/gauntlet.ts     local ladder: plays marshal over a WebSocket against local opponents
   tools/grow-corpus.py  downloads public ladder replays into ../replays/corpus
