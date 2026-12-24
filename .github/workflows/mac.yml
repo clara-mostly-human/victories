@@ -37,3 +37,6 @@ jobs:
         run: cargo test --locked -p marshal --test whole
       - name: The kernels against the engine
         run: cargo test --locked -p victris-gpusearch --test kernels --test metal -- --nocapture
+      # (it has its own code for Apple's processors, which the Linux job never runs)
+      - name: The search's new loop against the one it replaces
+        run: cargo test --locked -p victris-gpusearch --test lines -- --nocapture
