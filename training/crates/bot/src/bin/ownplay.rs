@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 use victris_engine::events::{visible_events, Event};
 use victris_engine::observe::{can_see, move_options, View};
@@ -427,6 +427,11 @@ fn calm(id: u64, i: usize, tick: i32) -> bool {
     mix(of ^ ((tick as u64 + of % STRETCH) / STRETCH * 2 + i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)) & 1 == 1
 }
 
+/// Where the turns of games that last to tick `LATE_FROM` go, a line a game (MAP ID SEED TURN,TURN ...), for `padstarts` to make late boards of: ROOT/late/wWORKER.txt,
+/// if there is a folder ROOT/late. Few games of a map get there, so few lessons are about it.
+static LATE: OnceLock<PathBuf> = OnceLock::new();
+const LATE_FROM: i32 = 440;
+
 /// `calmer`: the playbooks without drawn turns, for the stretches in which a fighter plays its best ones.
 fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Option<&[Playbook; 2]>, solved: Option<&Solved>, scramble: bool, control: bool, start: Option<&Start>, stop: Option<i32>) -> Played {
     let begun = Instant::now();
@@ -434,6 +439,8 @@ fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Opti
     PV_TRUTH.with(|o| *o.borrow_mut() = None);
     let mut s = engine.new_match(seed);
     let mut trackers = [0, 1].map(|i| Tracker::for_engine(engine.clone(), i, seed));
+    // (the turns of the whole game, for `LATE`; a game begun on a board has its first part from another one)
+    let mut told = (start.is_none() && LATE.get().is_some()).then(|| format!("{} {id} {seed}", engine.map.name));
     // (what the other did out of sight, worked out from what is shown afterwards; the live bot does not do it yet)
     [0, 1].iter().for_each(|i| trackers[*i].unseen_deeds = books[*i].name.starts_with("own"));
     // (what a pad gives an opponent out of sight; "own-plain": a match against the way it was before)
@@ -619,6 +626,7 @@ fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Opti
         let at = [s.fighters[0].pos, s.fighters[1].pos];
         let (at, tick) = ([s.fighters[0].pos, s.fighters[1].pos], s.tick);
         let away = [s.fighters[0].cd_dash > 6, s.fighters[1].cd_dash > 6];
+        if let Some(t) = &mut told { t.push_str(&format!(" {:x},{:x}", turns[0].pack().unwrap_or(0), turns[1].pack().unwrap_or(0))); }
         engine.step_events(&mut s, &turns, &mut events);
         if std::env::var("WHYLOST").is_ok() {
             PAST.with(|p| {
@@ -679,6 +687,12 @@ fn play(engine: &Engine, id: u64, seed: i64, books: [&Playbook; 2], calmer: Opti
     }
     // (0 too where the game was stopped)
     let z = victris_engine::pvsearch::outcome(&s).unwrap_or(0.0) as i8;
+    if let (Some(mut t), Some(to), true) = (told, LATE.get(), s.tick >= LATE_FROM && s.result.is_some()) {
+        use std::io::Write;
+        t.push('\n');
+        // (one write for one line: the threads of a machine share the file, no two machines do)
+        if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(to).and_then(|mut f| f.write_all(t.as_bytes())) { eprintln!("{to:?}: {e}"); }
+    }
     let sum = |k: usize| did[0][k] + did[1][k];
     let line = format!(
         "{id} result {z} ticks {} seen {} unseen {} no-turn {} looked-up {} found {} as-solved {} off {} shot-lost {} idled {} narrowed {} settled {} level {} kin-narrowed {} kin-settled {} kin-level {} mismatch {lost} shots {} unseen-shots {} frost {} burst {} dash {} health {} power {} zone {},{}/{},{} stay {}/{} pads {},{}/{},{} dealt {} {} dark {}/{} secs {:.1} end {}",
@@ -761,6 +775,7 @@ fn main() {
     GROUP.store(a.iter().any(|x| x == "--group"), Relaxed);
     PICTURE.store(!a.iter().any(|x| x == "--no-picture"), Relaxed);
     let carry = !a.iter().any(|x| x == "--no-carry");
+    if root.join("late").is_dir() && !a.iter().any(|x| x == "--out") { let _ = LATE.set(root.join(format!("late/w{worker}.txt"))); }
     let control = a.iter().any(|x| x == "--control");
     let alike = a.iter().any(|x| x == "--alike");
     let games: Option<u64> = opt("--games").map(|v| v.parse().unwrap());

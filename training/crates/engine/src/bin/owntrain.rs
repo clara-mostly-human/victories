@@ -328,6 +328,8 @@ fn main() {
     // `--mix-odds F`: where the mixed final move drew the turn, the lesson in moves is that draw's odds (a share F of it, the rest the search's own shares): `drawn-at` in the games' lines
     let mix_odds: f32 = arg(&args, "--mix-odds", 0.0);
     let mut drawn_turns = 0;
+    let rival_side = args.iter().any(|a| a == "--rival-side");
+    let mut left_out = 0;
     for f in &files {
         let drawn = if mix_odds > 0.0 { drawn_odds(&std::fs::read_to_string(f.replace(".own", ".txt")).unwrap_or_default()) } else { Default::default() };
         for mut g in Game::read_all(&std::fs::read(f).unwrap_or_else(|_| panic!("cannot read {f}"))) {
@@ -344,6 +346,14 @@ fn main() {
             let mut h = Rng::new(g.id ^ 0x5bd1);
             let to = if h.unit() < holdout { &mut held } else { &mut train };
             g.with_since(&e);
+            // a side that never says what its search made of a turn is an attacker (`ownplay`, rivals.txt) or another bot: it plays by other rules on purpose, and all it
+            // would teach is who won, the same for each of its turns. Only our own side is a lesson (`--rival-side`: both, as until Dec 24)
+            if !rival_side {
+                let ours = [0, 1].map(|i| g.recs.iter().any(|r| r.me == i && r.q.is_some()));
+                let before = g.recs.len();
+                g.recs.retain(|r| ours[r.me as usize]);
+                left_out += before - g.recs.len();
+            }
             if ahead > 0.0 {
                 look_ahead(&mut g, (-1.0 / ahead).exp());
             }
@@ -351,6 +361,7 @@ fn main() {
         }
     }
     assert!(!train.is_empty(), "no positions to learn from");
+    if left_out > 0 { println!("{left_out} turns of attackers are no lesson") }
     if mix_odds > 0.0 { println!("the mix's odds are the lesson in {drawn_turns} turns") }
     let versus: String = arg(&args, "--versus", String::new());
     if !versus.is_empty() {

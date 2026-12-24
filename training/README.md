@@ -11,7 +11,7 @@ the training games, this folder can go.
 | program | what it does |
 | --- | --- |
 | `ownplay MAP DIR WORKER THREADS` | plays lesson games with the newest network in DIR/nets until stopped; `--versus NET` plays a match instead |
-| `owntrain` | teaches the network on the newest games |
+| `owntrain` | teaches the network on the newest games; an attacker's side is no lesson (`--rival-side`: it is, as until Dec 24) |
 | `ownleak` | looks in finished games for a side that knew more than it saw |
 | `owndiff` | compares two games files, turn by turn |
 | `choices MAP NET LINES MANY OUT FILE.own...` | writes positions with every turn's lines, mean and table share, for another search to be checked against |
@@ -36,6 +36,7 @@ the training games, this folder can go.
 | `mix.txt` | 12000 | 12000 | the final move is drawn from the solved mix |
 | `rivals.txt` | 30 of 100 games | 20 of 100 | attackers as the other side |
 | `starts.txt` | columns 35 of 100 | 40 of 100 | games that begin before a pad refills or in a low-hp fight; late boards come after columns 270 and pillars 230 |
+| `late/` | on | on | a folder: the turns of every game that lasts to tick 440 are kept there, for late boards (`padstarts`) |
 
 Never put a network, a game log or a real opponent's replay in this folder.
 
