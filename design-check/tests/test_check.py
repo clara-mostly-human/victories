@@ -69,6 +69,7 @@ class Check(unittest.TestCase):
         self.assertTrue(self.refused())
         self.assertTrue(self.refused("mcp__hearthbot__start_remote_control"))
         self.assertFalse(self.refused("mcp__hearthbot__request_decision"))
+        self.assertFalse(self.refused("ReadNotifications"))
         # A second, clean answer doesn't lift it.
         self.assertEqual(self.answer([DEEP])["permissionDecision"], "deny")
         self.say("how far are you?")

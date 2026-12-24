@@ -191,7 +191,7 @@ def on_batch(state, data):
 
 
 def may_talk(tool):
-    return tool == "ToolSearch" or (tool.startswith("mcp__hearthbot__") and "remote_control" not in tool)
+    return tool in ("ToolSearch", "ReadNotifications") or (tool.startswith("mcp__hearthbot__") and "remote_control" not in tool)
 
 
 def on_tool(state, data):
