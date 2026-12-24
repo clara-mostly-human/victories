@@ -1,4 +1,4 @@
-//! solver MAP OUT_FILE: `vulnerable` for every tile of a map.
+//! solver MAP OUT_DIR: `vulnerable` for every tile of a map, a file each for both dashes ready, ours alone, theirs alone, neither.
 //! solver PACK REPLAY TICKS SEAT OUT_DIR: `count` for turns of a replay (TICKS: 107,108), a file each, and `exposed` once in positions-MAP.json.
 use victris_engine::movemap::facts::Facts;
 use victris_engine::replay::parse_replay;
@@ -8,12 +8,16 @@ use victris_solver::{count, crossing, exposed, vulnerable};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    if let [map, file] = &a[..] {
+    if let [map, dir] = &a[..] {
         let e = Engine::shipped(map);
         let (facts, pack) = (Facts::of_feet(&e), Pack::new(&e, "").0);
-        let all = vulnerable(&crossing(&e, &facts, &pack), &e);
-        let json: Vec<_> = all.iter().map(|s| serde_json::json!({ "tile": s.tile, "sees": s.sees, "hidden": s.hidden, "slam": s.slam, "caught": s.caught, "cornered": s.cornered })).collect();
-        std::fs::write(file, serde_json::json!({ "size": [e.map.w, e.map.h], "pads": e.map.pads.iter().map(|p| (p.pos, format!("{:?}", p.kind))).collect::<Vec<_>>(), "spots": json }).to_string()).unwrap();
+        let c = crossing(&e, &facts, &pack);
+        for (name, dash) in [("both", [true, true]), ("ours", [true, false]), ("theirs", [false, true]), ("neither", [false, false])] {
+            let all = vulnerable(&c, &e, dash);
+            let json: Vec<_> = all.iter().map(|s| serde_json::json!({ "tile": s.tile, "sees": s.sees, "hidden": s.hidden, "slam": s.slam, "caught": s.caught, "cornered": s.cornered })).collect();
+            let pads: Vec<_> = e.map.pads.iter().map(|p| (p.pos, format!("{:?}", p.kind))).collect();
+            std::fs::write(format!("{dir}/vulnerable-{map}-dash-{name}.json"), serde_json::json!({ "size": [e.map.w, e.map.h], "pads": pads, "spots": json }).to_string()).unwrap();
+        }
         return;
     }
     let [pack, replay, ticks, seat, dir] = &a[..] else { panic!("solver PACK REPLAY TICKS SEAT OUT_DIR") };

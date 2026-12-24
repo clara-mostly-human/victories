@@ -81,16 +81,15 @@ pub fn reach(c: &Crossing, e: &Engine, s: &State, x: usize, ticks: usize) -> (Ve
 /// By our tile and theirs (`MoveMap::tiles`), everything ready for both: the hp one turn, a move with the gun or the push, takes from the other where
 /// it stands. The same for every turn of every game on the map.
 pub fn exposed(c: &Crossing, e: &Engine) -> Vec<f32> {
-    let [gun, push] = one_turn(c, e);
+    let [gun, push] = one_turn(c, &open(e, [true; 2]), e);
     gun.iter().zip(&push).map(|(a, b)| a.max(*b)).collect()
 }
 
 /// The same for the gun and for the push.
-fn one_turn(c: &Crossing, e: &Engine) -> [Vec<f32>; 2] {
+fn one_turn(c: &Crossing, open: &State, e: &Engine) -> [Vec<f32>; 2] {
     let (m, n, kinds) = (c.m, c.m.tiles.len(), weapons(e));
-    let open = open(e);
     let hit = |i: usize, j: usize, attack: usize| {
-        let mut s = open;
+        let mut s = *open;
         (s.fighters[0].pos, s.fighters[1].pos) = (m.tile(m.tiles[i]), m.tile(m.tiles[j]));
         let left = |t: RawTurn| {
             let mut n = s;
@@ -104,7 +103,7 @@ fn one_turn(c: &Crossing, e: &Engine) -> [Vec<f32>; 2] {
     [kinds[0], kinds[1]].map(|k| parallel(n, |i| (0..n).map(|j| if i == j { 0.0 } else { hit(i, j, k) }).collect::<Vec<_>>()).concat())
 }
 
-/// How vulnerable a tile is with everything ready: the tiles the other can be on from which it gets at a fighter there too fast to be answered.
+/// How vulnerable a tile is: the tiles the other can be on from which it gets at a fighter there too fast to be answered.
 pub struct Spot {
     pub tile: [i32; 2],
     /// the floor tiles in sight
@@ -119,11 +118,14 @@ pub struct Spot {
     pub cornered: Vec<[i32; 2]>,
 }
 
-/// A start with everything ready and nothing on the pads.
-fn open(e: &Engine) -> State {
+/// A start with nothing on the pads and everything ready, but the dash of the fighters that have none: those have just come out of one.
+fn open(e: &Engine, dash: [bool; 2]) -> State {
     let mut s = e.new_match(0);
     s.tick = 100;
     s.pads.iter_mut().for_each(|p| (p.available, p.respawn_tick) = (false, 500));
+    for f in (0..2).filter(|i| !dash[*i]) {
+        s.fighters[f].cd_dash = e.rules.dash_cooldown - 1 - e.rules.dash_recovery;
+    }
     s
 }
 
@@ -145,12 +147,13 @@ fn no_way_out(e: &Engine, s: &State) -> bool {
     })
 }
 
-/// Every tile of the map (`MoveMap::tiles`).
-pub fn vulnerable(c: &Crossing, e: &Engine) -> Vec<Spot> {
+/// Every tile of the map (`MoveMap::tiles`), everything ready but the dashes that are not: `dash` says it of the fighter there and of the other.
+pub fn vulnerable(c: &Crossing, e: &Engine, dash: [bool; 2]) -> Vec<Spot> {
     let (m, n, push) = (c.m, c.m.tiles.len(), weapons(e)[1]);
-    let ([gun, pushed], open) = (one_turn(c, e), open(e));
+    let open = open(e, [dash[1], dash[0]]);
+    let [gun, pushed] = one_turn(c, &open, e);
     let bare = e.rules.attacks[push].damage as f32;
-    let ready = m.waits.iter().position(|w| (w.held, w.step, w.dash) == (0, 0, 0)).unwrap();
+    let ready = m.waits.iter().position(|w| *w == wait_of(&open, 1)).unwrap();
     parallel(n, |i| {
         let at = m.tile(m.tiles[i]);
         let late = c.facts.hit_from((m.tiles[i], ready));
@@ -259,17 +262,21 @@ mod tests {
         let (pack, _) = Pack::new(&e, "");
         let facts = Facts::of_feet(&e);
         let c = crossing(&e, &facts, &pack);
-        let all = vulnerable(&c, &e);
+        let all = vulnerable(&c, &e, [true; 2]);
         let spot = |t: [i32; 2]| all.iter().find(|s| s.tile == t).unwrap();
         // (songbird's push of tick 109: from a step north of [8, 9])
         assert!(spot([9, 7]).slam.contains(&[8, 9]));
         // (with everything ready there is a safe move once the other is seen; without a step or a dash there is none)
         assert!(all.iter().all(|s| s.cornered.is_empty()));
-        let mut s = open(&e);
+        let mut s = open(&e, [true; 2]);
         (s.fighters[0].pos, s.fighters[1].pos) = ([8, 9], [9, 7]);
         assert!(!no_way_out(&e, &s));
-        (s.fighters[1].cd_move, s.fighters[1].cd_dash) = (s.tick + 5, s.tick + 5);
+        (s.fighters[1].cd_move, s.fighters[1].cd_dash) = (5, 5);
         assert!(no_way_out(&e, &s));
+        // (a dash less for the other is no worse anywhere, one less for the fighter no better)
+        let hurt = |dash| vulnerable(&c, &e, dash).iter().map(|s| s.caught.len()).collect::<Vec<_>>();
+        let (both, ours, theirs) = (hurt([true, true]), hurt([true, false]), hurt([false, true]));
+        assert!((0..all.len()).all(|k| ours[k] <= both[k] && both[k] <= theirs[k]));
         for s in &all {
             assert!(s.hidden.iter().all(|b| !can_see(&e.rules, &e.map, s.tile, *b)));
             assert!(s.slam.iter().all(|b| (0..2).all(|k| (b[k] - s.tile[k]).abs() <= e.rules.dash_distance + 1)));
